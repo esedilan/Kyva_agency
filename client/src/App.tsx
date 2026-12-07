@@ -1,0 +1,895 @@
+// KYVA AGENCY — app shell: header, mode switch (cliente / profesional),
+// appearance (auto / light / dark) and language (es / en) preferences with
+// local persistence + account sync, and routing between the marketplace,
+// KYVA AI MATCH, dashboards, KYVA CONNECT, KYVA PAY, bookings, memberships
+// and KYVA ADMIN.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+ArrowLeftRight, ArrowRight, Bell, Briefcase, CalendarClock, ChevronDown, CreditCard, Heart, HelpCircle, Home,
+LayoutDashboard, LogOut, MessageCircle, PlusCircle, Search, Settings,
+ShieldCheck, Sparkles, Trash2, TriangleAlert, User, Wallet, FileText, X,
+} from "lucide-react";
+import { api } from "./api";
+import type { Route, Shell } from "./types";
+import { Avatar, Logo, fmtDate, type SessionUser } from "./ui";
+import { getLang, setLang as setLangModule, t, type Lang, type ThemePref } from "./i18n";
+import { LanguageToggle, ThemeToggle, applyTheme, loadThemePref } from "./appearance";
+import {
+Explore, Help, Landing, Login, Plans, ProfessionalPage, Register,
+RequestDetail, RequestsBoard, SupportPage,
+} from "./views-public";
+import {
+Account, Admin, Bookings, Chat, Checkout, Contracts, Dashboard, Favorites,
+Membership, MyPayments, Notifications, ProfileEdit, PublishRequest,
+Verification, WalletView,
+} from "./views-app";
+import { AiMatch } from "./views-new";
+import { kubi } from "./catimg";
+
+const STORAGE_KEY = "kyva-user-id";
+const SPLASH_KEY = "kyva-splash-seen";
+
+/**
+ * First-visit splash: KUBI + the KYVA logotype assembling letter by letter
+ * over a loading bar. Shows once per browser session (the first entry to
+ * the site), dismisses itself, and can be tapped away. Reduced-motion
+ * visitors get a near-instant fade.
+ */
+function Splash({ leaving, onDismiss }: { leaving: boolean; onDismiss: () => void }) {
+  return (
+    <div
+      className={`splash fixed inset-0 z-[100] grid place-items-center overflow-hidden ${leaving ? "splash-exit" : ""}`}
+      style={{
+        background:
+          "radial-gradient(40rem 26rem at 85% -10%, rgba(36,107,253,0.22), transparent 60%), radial-gradient(36rem 24rem at -10% 90%, rgba(32,164,122,0.16), transparent 60%), var(--bg)",
+      }}
+      role="status"
+      aria-label={t("splash.loading")}
+      onClick={onDismiss}
+    >
+      <div className="flex flex-col items-center px-6 text-center">
+        <div className="splash-kubi relative">
+          <span className="spin-slow absolute -inset-3 rounded-full border border-dashed border-[var(--accent)]/40" aria-hidden="true" />
+          <img
+            src={kubi}
+            alt=""
+            aria-hidden="true"
+            className="kyva-float h-28 w-28 rounded-full object-cover shadow-[0_24px_48px_rgba(22,59,92,0.35)] ring-4 ring-white/50"
+          />
+        </div>
+        <p className="mt-7 text-[42px] font-extrabold leading-none tracking-[0.06em] text-[var(--text)]" aria-hidden="true">
+          {["K", "Y", "V", "Λ"].map((ch, i) => (
+            <span key={i} className="splash-letter" style={{ animationDelay: `${0.15 + i * 0.11}s` }}>
+              {ch}
+            </span>
+          ))}
+        </p>
+        <p className="splash-fade mt-2 text-[11px] font-bold tracking-[0.55em] text-[var(--faint)]" style={{ animationDelay: "0.65s" }} aria-hidden="true">
+          AGENCY
+        </p>
+        <p className="splash-fade mt-4 max-w-xs text-sm font-semibold text-[var(--dim)]" style={{ animationDelay: "0.8s" }}>
+          {t("splash.tagline")}
+        </p>
+        <div className="splash-fade mt-7 h-1.5 w-56 overflow-hidden rounded-full bg-[var(--surface-2)]" style={{ animationDelay: "0.35s" }} aria-hidden="true">
+          <div className="splash-bar h-full w-full rounded-full bg-[var(--accent)]" />
+        </div>
+        <p className="splash-fade mt-5 text-[11px] font-semibold text-[var(--faint)]" style={{ animationDelay: "1s" }}>
+          {t("splash.skip")}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Role-switch dialog — the per-role membership rule, enforced with total
+ * clarity BEFORE anything happens. A member who only paid for the role
+ * they are leaving cannot silently switch: they either (1) also activate
+ * the other role's membership and keep everything, or (2) switch for
+ * free while the server permanently erases the previous role's data —
+ * behind a second, explicit confirmation that names exactly what will
+ * be deleted and states it cannot be recovered.
+ */
+function RoleSwitchModal({
+  userId,
+  from,
+  target,
+  fromPlanEnd,
+  onClose,
+  onGoPay,
+  onDone,
+}: {
+  userId: number;
+  from: "client" | "professional";
+  target: "client" | "professional";
+  fromPlanEnd: string | null;
+  onClose: () => void;
+  onGoPay: () => void;
+  onDone: () => void;
+}) {
+  const qc = useQueryClient();
+  const [step, setStep] = useState<"choose" | "confirm">("choose");
+  const [ack, setAck] = useState(false);
+  const [error, setError] = useState("");
+  const fromName = from === "professional" ? "KYVA PROFESSIONAL" : "KYVA CLIENT";
+  const targetName = target === "professional" ? "KYVA PROFESSIONAL" : "KYVA CLIENT";
+
+  const erase = useMutation({
+    mutationFn: async () => await api.switchRole({ userId, targetRole: target, confirmErase: true }),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      onDone();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : t("roleswitch.errorGeneric")),
+  });
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !erase.isPending) onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, erase.isPending]);
+
+  return (
+    <div className="fixed inset-0 z-[80] grid place-items-center px-3 py-6" role="dialog" aria-modal="true" aria-labelledby="roleswitch-title">
+      <button type="button" aria-label={t("roleswitch.cancel")} onClick={onClose} disabled={erase.isPending} className="backdrop-in absolute inset-0 h-full w-full cursor-default bg-[#0b1220]/50 backdrop-blur-[3px]" />
+      <div className="menu-in relative max-h-[calc(100dvh-3rem)] w-full max-w-lg overflow-y-auto rounded-[28px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_32px_80px_rgba(9,13,19,0.4)] sm:p-7">
+        <button
+          type="button"
+          onClick={onClose}
+          disabled={erase.isPending}
+          aria-label={t("roleswitch.cancel")}
+          className="absolute right-4 top-4 grid h-9 w-9 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+        >
+          <X size={18} aria-hidden="true" />
+        </button>
+
+        {step === "choose" ? (
+          <>
+            <p className="flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.22em] text-[var(--accent)]">
+              <ArrowLeftRight size={14} aria-hidden="true" /> {t("roleswitch.kicker")}
+            </p>
+            <h2 id="roleswitch-title" className="mt-2 pr-8 text-[22px] font-extrabold leading-tight tracking-tight text-[var(--text)]">
+              {t("roleswitch.title")}
+            </h2>
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">{t("roleswitch.body")}</p>
+            <p className="mt-3 inline-flex flex-wrap items-center gap-x-2 gap-y-1 rounded-full bg-[var(--accent-soft)] px-3.5 py-1.5 text-xs font-bold text-[var(--accent-strong)]">
+              <ShieldCheck size={13} aria-hidden="true" />
+              {fromName}
+              {fromPlanEnd ? <span className="font-semibold">· {t("roleswitch.activeUntil")} {fmtDate(fromPlanEnd)}</span> : null}
+            </p>
+
+            <div className="mt-5 rounded-3xl border-2 border-[var(--accent)] bg-[var(--surface)] p-5">
+              <p className="text-[15px] font-extrabold text-[var(--text)]">{t("roleswitch.optATitle")}</p>
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{t("roleswitch.optABody")}</p>
+              <button
+                type="button"
+                onClick={onGoPay}
+                className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99]"
+              >
+                <CreditCard size={17} aria-hidden="true" />
+                {t("roleswitch.optAButton")}
+                <ArrowRight size={15} aria-hidden="true" />
+              </button>
+              <p className="mt-2 text-center text-[11px] font-semibold text-[var(--faint)]">{targetName}</p>
+            </div>
+
+            <div className="mt-3.5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5">
+              <p className="text-[15px] font-extrabold text-[var(--text)]">{t("roleswitch.optBTitle")}</p>
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                {from === "professional" ? t("roleswitch.optBBodyPro") : t("roleswitch.optBBodyClient")}
+              </p>
+              <button
+                type="button"
+                onClick={() => { setStep("confirm"); setError(""); }}
+                className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--red)] px-4 py-3 text-sm font-extrabold text-[var(--red)] transition hover:bg-[var(--red-soft)] active:scale-[0.99]"
+              >
+                <Trash2 size={16} aria-hidden="true" />
+                {t("roleswitch.optBButton")}
+              </button>
+            </div>
+
+            <button type="button" onClick={onClose} className="mt-4 w-full rounded-xl px-4 py-2.5 text-sm font-bold text-[var(--dim)] transition hover:text-[var(--text)]">
+              {t("roleswitch.cancel")}
+            </button>
+          </>
+        ) : (
+          <>
+            <p className="flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.22em] text-[var(--red)]">
+              <TriangleAlert size={14} aria-hidden="true" /> {t("roleswitch.kicker")}
+            </p>
+            <h2 id="roleswitch-title" className="mt-2 pr-8 text-[22px] font-extrabold leading-tight tracking-tight text-[var(--text)]">
+              {t("roleswitch.warnTitle")}
+            </h2>
+            <div className="mt-4 rounded-2xl bg-[var(--red-soft)] px-4 py-3.5 text-sm font-medium leading-relaxed text-[var(--red)]">
+              {from === "professional" ? t("roleswitch.warnBodyPro") : t("roleswitch.warnBodyClient")}
+            </div>
+            <label className="mt-4 flex cursor-pointer items-start gap-2.5 text-sm font-semibold leading-relaxed text-[var(--text)]">
+              <input
+                type="checkbox"
+                checked={ack}
+                onChange={(e) => setAck(e.target.checked)}
+                className="mt-0.5 h-5 w-5 shrink-0 accent-[#c0392b]"
+              />
+              {t("roleswitch.confirmCheck")}
+            </label>
+            {error && <p className="mt-3 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+            <button
+              type="button"
+              disabled={!ack || erase.isPending}
+              onClick={() => erase.mutate()}
+              className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--red)] px-4 py-3.5 text-sm font-extrabold text-white transition enabled:hover:opacity-90 enabled:active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Trash2 size={16} aria-hidden="true" />
+              {t("roleswitch.confirmButton")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setStep("choose")}
+              disabled={erase.isPending}
+              className="mt-2.5 w-full rounded-xl px-4 py-2.5 text-sm font-bold text-[var(--dim)] transition hover:text-[var(--text)]"
+            >
+              {t("roleswitch.back")}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function App() {
+  const qc = useQueryClient();
+  const [route, setRoute] = useState<Route>({ name: "home" });
+  const [mode, setMode] = useState<"client" | "professional">("client");
+  const [theme, setThemeState] = useState<ThemePref>(() => loadThemePref());
+  const [lang, setLangState] = useState<Lang>(() => getLang());
+  const [userId, setUserId] = useState<number>(() => {
+    try {
+      return Number(localStorage.getItem(STORAGE_KEY) ?? 0) || 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [menuOpen, setMenuOpen] = useState(false);
+  const prefsSyncedFor = useRef(0);
+
+  // The account hub closes with Escape, like a native sheet.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMenuOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [menuOpen]);
+
+  // Reading progress: a slim accent line at the very top that fills as
+  // the page scrolls. It is driven through a REF straight to the DOM —
+  // never through React state — so scrolling does not re-render the app
+  // on every frame (that re-render storm was the mobile scroll jank).
+  // The same handler drives the condensing header, with hysteresis
+  // (condenses past 56px, releases under 12px) so it can never flicker
+  // or oscillate around a single threshold while the user scrolls.
+  const progressRef = useRef<HTMLDivElement | null>(null);
+  const [scrolled, setScrolled] = useState(false);
+  useEffect(() => {
+    let raf = 0;
+    const onScroll = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        const el = document.documentElement;
+        const max = el.scrollHeight - el.clientHeight;
+        const pct = max > 0 ? Math.min(1, Math.max(0, el.scrollTop / max)) : 0;
+        if (progressRef.current) {
+          progressRef.current.style.transform = `scaleX(${pct})`;
+        }
+        setScrolled((prev) => (prev ? el.scrollTop > 12 : el.scrollTop > 56));
+      });
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+      cancelAnimationFrame(raf);
+    };
+  }, [route]);
+
+  // The header's real height is published as a CSS variable so sticky
+  // bars below it (the Explore filter bar) dock exactly under it in
+  // BOTH header states — measured, never hand-tuned pixel guesses.
+  const headerRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    const publish = () => {
+      document.documentElement.style.setProperty("--kyva-header-h", `${Math.round(el.getBoundingClientRect().height)}px`);
+    };
+    publish();
+    const ro = new ResizeObserver(publish);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // First-visit splash: only the first entry of this browser session.
+  const [splash, setSplash] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem(SPLASH_KEY) !== "1";
+    } catch {
+      return true;
+    }
+  });
+  const [splashLeaving, setSplashLeaving] = useState(false);
+  const dismissSplash = useCallback(() => setSplashLeaving(true), []);
+  useEffect(() => {
+    if (!splash) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const leaveAt = splashLeaving ? 0 : reduced ? 350 : 1650;
+    const t1 = window.setTimeout(() => setSplashLeaving(true), leaveAt);
+    const t2 = window.setTimeout(
+      () => {
+        setSplash(false);
+        try { sessionStorage.setItem(SPLASH_KEY, "1"); } catch { /* noop */ }
+      },
+      leaveAt + 480,
+    );
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [splash, splashLeaving]);
+
+  const session = useQuery({
+    queryKey: ["session", userId],
+    queryFn: () => api.getSession({ userId }),
+    enabled: userId > 0,
+    retry: false,
+    // Live badges: unread message / notification counters refresh on
+    // their own, so new KYVA CONNECT messages surface without a reload.
+    refetchInterval: 10000,
+  });
+
+  useEffect(() => {
+    if (session.error) {
+      setUserId(0);
+      try { localStorage.removeItem(STORAGE_KEY); } catch { /* noop */ }
+    }
+  }, [session.error]);
+
+  const user: SessionUser | null = session.data?.user ?? null;
+
+  // Apply the account's saved preferences once per sign-in (cross-device sync).
+  useEffect(() => {
+    if (!user || prefsSyncedFor.current === user.id) return;
+    prefsSyncedFor.current = user.id;
+    const tp = user.themePref as ThemePref;
+    if (tp === "auto" || tp === "light" || tp === "dark") {
+      setThemeState(tp);
+      applyTheme(tp);
+    }
+    if (user.langPref === "es" || user.langPref === "en") {
+      setLangState(user.langPref);
+      setLangModule(user.langPref);
+    }
+  }, [user]);
+
+  // "Auto" appearance follows live OS changes.
+  useEffect(() => {
+    if (theme !== "auto") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => applyTheme("auto");
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [theme]);
+
+  const persistPrefs = useCallback(
+    (tp: ThemePref, lg: Lang) => {
+      if (userId > 0) {
+        api.savePreferences({ userId, themePref: tp, langPref: lg }).catch(() => { /* local copy already saved */ });
+      }
+    },
+    [userId],
+  );
+
+  const setTheme = useCallback(
+    (p: ThemePref) => {
+      setThemeState(p);
+      applyTheme(p);
+      persistPrefs(p, lang);
+    },
+    [lang, persistPrefs],
+  );
+
+  const setLang = useCallback(
+    (l: Lang) => {
+      setLangState(l);
+      setLangModule(l);
+      persistPrefs(theme, l);
+    },
+    [theme, persistPrefs],
+  );
+
+  const go = useCallback((r: Route) => {
+    const apply = () => {
+      setRoute(r);
+      setMenuOpen(false);
+      requestAnimationFrame(() => window.scrollTo({ top: 0 }));
+    };
+    const doc = document as Document & {
+      startViewTransition?: (cb: () => void) => unknown;
+    };
+    if (
+      typeof doc.startViewTransition === "function" &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      doc.startViewTransition(() => flushSync(apply));
+    } else {
+      apply();
+    }
+  }, []);
+
+  // Role switching under the per-role membership rule: leaving a role
+  // whose membership you PAID for, toward a role you have NOT paid for,
+  // never happens silently — the RoleSwitchModal explains the two
+  // options first (pay the other membership too, or switch free while
+  // the previous role's data is permanently erased). With both
+  // memberships — or none — the switch is free and instant.
+  const [roleSwitchTarget, setRoleSwitchTarget] = useState<"client" | "professional" | null>(null);
+  const hasActivePlan = useCallback(
+    (plan: "client" | "professional") =>
+      (session.data?.subscriptions ?? []).some(
+        (s) => s.plan === plan && s.status === "active" && new Date(s.currentPeriodEnd).getTime() > Date.now(),
+      ),
+    [session.data],
+  );
+  const switchMode = useCallback(
+    (target: "client" | "professional") => {
+      if (target !== mode && user && user.accountType !== "admin" && hasActivePlan(mode) && !hasActivePlan(target)) {
+        setMenuOpen(false);
+        setRoleSwitchTarget(target);
+        return;
+      }
+      setMode(target);
+      setMenuOpen(false);
+      go({ name: "dashboard" });
+    },
+    [mode, user, hasActivePlan, go],
+  );
+
+  const setUser = useCallback(
+    (u: SessionUser | null) => {
+      if (u) {
+        setUserId(u.id);
+        prefsSyncedFor.current = 0;
+        try { localStorage.setItem(STORAGE_KEY, String(u.id)); } catch { /* noop */ }
+        qc.invalidateQueries();
+      } else {
+        setUserId(0);
+        prefsSyncedFor.current = 0;
+        try { localStorage.removeItem(STORAGE_KEY); } catch { /* noop */ }
+        qc.clear();
+        setRoute({ name: "home" });
+      }
+    },
+    [qc],
+  );
+
+  const requireAuth = useCallback(() => {
+    if (user) return true;
+    go({ name: "login" });
+    return false;
+  }, [user, go]);
+
+  const shell: Shell = useMemo(
+    () => ({
+      user,
+      profile: session.data?.profile ?? null,
+      subscriptions: session.data?.subscriptions ?? [],
+      mode,
+      setMode: switchMode,
+      go,
+      requireAuth,
+      setUser,
+      hasPlan: (plan) =>
+        (session.data?.subscriptions ?? []).some(
+          (s) => s.plan === plan && s.status === "active" && new Date(s.currentPeriodEnd).getTime() > Date.now(),
+        ),
+      top: () => window.scrollTo({ top: 0 }),
+      theme,
+      setTheme,
+      lang,
+      setLang,
+    }),
+    [user, session.data, mode, switchMode, go, requireAuth, setUser, theme, setTheme, lang, setLang],
+  );
+
+  const unreadN = session.data?.unreadNotifications ?? 0;
+  const unreadM = session.data?.unreadMessages ?? 0;
+
+  // Per-screen document title (SEO + shared-link clarity). The home keeps
+  // the full slogan title from index.html.
+  useEffect(() => {
+    const brand = "KYVA AGENCY — El lugar donde la oferta encuentra su demanda";
+    const titles: Partial<Record<Route["name"], string>> = {
+      explore: t("nav.explore"),
+      requests: t("nav.requests"),
+      aimatch: t("nav.aimatch"),
+      plans: t("nav.plans"),
+      support: t("nav.support"),
+      help: t("nav.help"),
+      dashboard: t("menu.dashboard"),
+      chat: t("menu.messages"),
+      contracts: t("menu.contracts"),
+      bookings: t("menu.bookings"),
+      wallet: t("menu.wallet"),
+      favorites: t("menu.favorites"),
+      payments: t("menu.payments"),
+      membership: t("menu.membership"),
+    };
+    const label = titles[route.name];
+    document.title = label ? `${label} | KYVA AGENCY` : brand;
+  }, [route, lang]);
+  const isAdmin = user?.accountType === "admin";
+  // Immersive detail routes carry their own bottom action bar, so the app
+  // navigation slides away instead of covering it (Fever-style detail).
+  const isDetailRoute = route.name === "professional" || route.name === "request";
+  // The account hub sheet lives inside the header's stacking context, so
+  // the root-level bottom navigation would paint over its lower rows
+  // (language, logout). While the hub is open the nav slides away too —
+  // the sheet owns the whole screen until it is dismissed.
+  const navHidden = isDetailRoute || menuOpen;
+
+  const navLink = (label: string, r: Route, active: boolean) => (
+    <button
+      key={label}
+      type="button"
+      onClick={() => go(r)}
+      aria-current={active ? "page" : undefined}
+      className={`rounded-lg px-3 py-2 text-sm font-bold transition ${active ? "text-[var(--accent)]" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
+    >
+      {label}
+    </button>
+  );
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[var(--bg)]">
+      {splash && <Splash leaving={splashLeaving} onDismiss={dismissSplash} />}
+      {roleSwitchTarget && user && (
+        <RoleSwitchModal
+          userId={user.id}
+          from={mode}
+          target={roleSwitchTarget}
+          fromPlanEnd={
+            (session.data?.subscriptions ?? []).find(
+              (s) => s.plan === mode && s.status === "active",
+            )?.currentPeriodEnd ?? null
+          }
+          onClose={() => setRoleSwitchTarget(null)}
+          onGoPay={() => {
+            const target = roleSwitchTarget;
+            setRoleSwitchTarget(null);
+            go({
+              name: "checkout",
+              kind: "plan",
+              plan: target,
+              title: target === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL",
+              amount: 50,
+            });
+          }}
+          onDone={() => {
+            const target = roleSwitchTarget;
+            setRoleSwitchTarget(null);
+            setMode(target);
+            go({ name: "dashboard" });
+          }}
+        />
+      )}
+      <div className="pointer-events-none fixed inset-x-0 top-0 z-[60] h-[3px]" aria-hidden="true">
+        <div
+          ref={progressRef}
+          className="scroll-progress h-full bg-[var(--accent)] shadow-[0_0_10px_rgba(36,107,253,0.55)]"
+          style={{ transform: "scaleX(0)" }}
+        />
+      </div>
+      <header
+        ref={headerRef}
+        className={`site-header sticky top-0 z-40 border-b pt-safe backdrop-blur-[22px] backdrop-saturate-[1.7] ${scrolled ? "border-[var(--border)] bg-[var(--glass-bg-strong)] shadow-[0_16px_40px_rgba(16,24,32,0.17)]" : "border-[var(--glass-border)] bg-[var(--glass-bg)] shadow-[0_6px_24px_rgba(16,24,32,0.06)]"}`}
+      >
+        {/* Padding condenses ONLY on desktop (lg+): on mobile the header
+            height is constant in both states, so scrolling can never push
+            the page content up or down — the condense there is purely
+            visual (logo scale, deeper glass, accent hairline). */}
+        <div className={`header-inner mx-auto flex max-w-6xl items-center gap-2 px-4 ${scrolled ? "py-2 lg:py-1" : "py-2 lg:py-2.5"}`}>
+          <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="shrink-0 rounded-lg px-1 py-1">
+            <span className="header-logo block" style={{ transform: scrolled ? "scale(0.78)" : "scale(1)" }}>
+              <Logo />
+            </span>
+          </button>
+          <nav className="ml-2 hidden items-center lg:flex" aria-label={t("nav.main")}>
+            {navLink(t("nav.home"), { name: "home" }, route.name === "home")}
+            {navLink(t("nav.explore"), { name: "explore" }, route.name === "explore")}
+            {navLink(t("nav.professionals"), { name: "explore" }, route.name === "professional")}
+            {navLink(t("nav.requests"), { name: "requests" }, route.name === "requests" || route.name === "request")}
+            {navLink(t("nav.aimatch"), { name: "aimatch" }, route.name === "aimatch")}
+            {navLink(t("nav.plans"), { name: "plans" }, route.name === "plans")}
+            {navLink(t("nav.help"), { name: "help" }, route.name === "help")}
+          </nav>
+          <div className="ml-auto flex items-center gap-1.5">
+            <span className="hidden md:inline-flex">
+              <ThemeToggle value={theme} onChange={setTheme} />
+            </span>
+            <span className="hidden sm:inline-flex">
+              <LanguageToggle value={lang} onChange={setLang} />
+            </span>
+            {user ? (
+              <>
+                <div className="mr-1 hidden items-center rounded-full border border-[var(--border)] bg-[var(--surface-2)] p-1 sm:flex" role="group" aria-label={t("mode.label")}>
+                  <button
+                    type="button"
+                    onClick={() => switchMode("client")}
+                    aria-pressed={mode === "client"}
+                    className={`rounded-full px-3 py-1.5 text-xs font-extrabold ${mode === "client" ? "bg-[var(--navy)] text-white" : "text-[var(--dim)]"}`}
+                  >
+                    {t("mode.client")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchMode("professional")}
+                    aria-pressed={mode === "professional"}
+                    className={`rounded-full px-3 py-1.5 text-xs font-extrabold ${mode === "professional" ? "bg-[var(--navy)] text-white" : "text-[var(--dim)]"}`}
+                  >
+                    {t("mode.professional")}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => go({ name: "chat" })}
+                  className="relative grid h-10 w-10 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                  aria-label={`${t("header.messages")}${unreadM > 0 ? `, ${unreadM} ${t("header.unread")}` : ""}`}
+                >
+                  <MessageCircle size={20} aria-hidden="true" />
+                  {unreadM > 0 && <span className="absolute right-1 top-1 grid h-4.5 min-w-4.5 place-items-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-extrabold text-white">{unreadM}</span>}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => go({ name: "notifications" })}
+                  className="relative grid h-10 w-10 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                  aria-label={`${t("header.notifications")}${unreadN > 0 ? `, ${unreadN} ${t("header.unread")}` : ""}`}
+                >
+                  <Bell size={20} aria-hidden="true" />
+                  {unreadN > 0 && <span className="absolute right-1 top-1 grid h-4.5 min-w-4.5 place-items-center rounded-full bg-[var(--red)] px-1 text-[10px] font-extrabold text-white">{unreadN}</span>}
+                </button>
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setMenuOpen(!menuOpen)}
+                    className="flex items-center gap-1.5 rounded-full py-1 pl-1 pr-2 transition hover:bg-[var(--surface-2)]"
+                    aria-expanded={menuOpen}
+                    aria-haspopup="menu"
+                    aria-label={`${t("menu.of")} ${user.name}`}
+                  >
+                    <span className="rounded-full ring-2 ring-[var(--accent)]/50 ring-offset-1 ring-offset-[var(--surface)]">
+                      <Avatar name={user.name} size={34} src={user.avatarUrl} />
+                    </span>
+                    <ChevronDown size={15} className={`text-[var(--faint)] transition-transform duration-300 ${menuOpen ? "rotate-180" : ""}`} aria-hidden="true" />
+                  </button>
+                  {menuOpen && (
+                    <div className="fixed inset-0 z-[70]">
+                      <button
+                        type="button"
+                        aria-label={t("menu.close")}
+                        onClick={() => setMenuOpen(false)}
+                        className="backdrop-in absolute inset-0 h-full w-full cursor-default bg-[#0b1220]/35 backdrop-blur-[3px]"
+                      />
+                      <div
+                        className="menu-in absolute right-3 top-[calc(0.75rem+env(safe-area-inset-top))] flex max-h-[calc(100dvh-1.5rem-env(safe-area-inset-top))] w-[min(92vw,350px)] flex-col overflow-hidden rounded-[28px] border border-[var(--border)] bg-[var(--surface)] shadow-[0_32px_80px_rgba(9,13,19,0.35)] sm:right-5"
+                        role="menu"
+                      >
+                        <div className="overflow-y-auto">
+                          <div className="relative overflow-hidden px-5 pb-4 pt-5" style={{ background: "linear-gradient(135deg, var(--navy), #1d4e79 60%, var(--accent))" }}>
+                            <div className="flex items-center gap-3.5">
+                              <span className="rounded-full shadow-[0_10px_24px_rgba(0,0,0,0.35)] ring-[3px] ring-white/60">
+                                <Avatar name={user.name} size={52} src={user.avatarUrl} />
+                              </span>
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate text-[17px] font-extrabold leading-tight text-white">{user.name}</span>
+                                <span className="block truncate text-xs font-medium text-white/70">{user.email}</span>
+                                <span className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">
+                                  <ShieldCheck size={11} aria-hidden="true" />
+                                  {user.accountType === "admin" ? "KYVA ADMIN" : mode === "client" ? t("mode.client") : t("mode.professional")}
+                                </span>
+                              </span>
+                            </div>
+                            <div className="mt-4 grid grid-cols-2 gap-1 rounded-full bg-black/25 p-1" role="group" aria-label={t("mode.label")}>
+                              <button type="button" onClick={() => switchMode("client")} aria-pressed={mode === "client"} className={`rounded-full px-3 py-2 text-xs font-extrabold transition ${mode === "client" ? "bg-white text-[#163b5c] shadow" : "text-white/75"}`}>{t("mode.client")}</button>
+                              <button type="button" onClick={() => switchMode("professional")} aria-pressed={mode === "professional"} className={`rounded-full px-3 py-2 text-xs font-extrabold transition ${mode === "professional" ? "bg-white text-[#163b5c] shadow" : "text-white/75"}`}>{t("mode.professional")}</button>
+                            </div>
+                          </div>
+
+                          <p className="px-5 pb-1 pt-4 text-[10px] font-extrabold uppercase tracking-[0.18em] text-[var(--faint)]">{t("menu.quick")}</p>
+                          <div className="grid grid-cols-4 gap-1 px-3 pb-1">
+                            {[
+                              { label: t("menu.dashboard"), Icon: LayoutDashboard, r: { name: "dashboard" } as Route },
+                              { label: t("menu.publish"), Icon: PlusCircle, r: { name: "publish" } as Route },
+                              { label: t("menu.messages"), Icon: MessageCircle, r: { name: "chat" } as Route, badge: unreadM },
+                              { label: t("menu.contracts"), Icon: Briefcase, r: { name: "contracts" } as Route },
+                            ].map(({ label, Icon, r, badge }) => (
+                              <button key={label} type="button" role="menuitem" onClick={() => go(r)} className="group relative flex flex-col items-center gap-1.5 rounded-2xl px-1 py-3 text-center transition hover:bg-[var(--surface-2)] active:scale-95">
+                                <span className="relative grid h-11 w-11 place-items-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] transition group-hover:scale-105">
+                                  <Icon size={19} aria-hidden="true" />
+                                  {badge ? <span className="absolute -right-1.5 -top-1.5 grid h-4.5 min-w-4.5 place-items-center rounded-full bg-[var(--red)] px-1 text-[9px] font-extrabold text-white">{badge}</span> : null}
+                                </span>
+                                <span className="w-full truncate text-[10px] font-bold leading-tight text-[var(--dim)]">{label}</span>
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="px-2 py-1">
+                            {[
+                              { label: t("menu.bookings"), Icon: CalendarClock, r: { name: "bookings" } as Route },
+                              { label: t("menu.favorites"), Icon: Heart, r: { name: "favorites" } as Route },
+                              { label: t("menu.payments"), Icon: FileText, r: { name: "payments" } as Route },
+                              { label: t("menu.wallet"), Icon: Wallet, r: { name: "wallet" } as Route },
+                              { label: t("menu.profile"), Icon: User, r: { name: "profileEdit" } as Route },
+                              { label: t("menu.membership"), Icon: ShieldCheck, r: { name: "membership" } as Route },
+                              { label: t("menu.verified"), Icon: ShieldCheck, r: { name: "verification" } as Route },
+                              { label: t("menu.account"), Icon: Settings, r: { name: "account" } as Route },
+                              ...(isAdmin ? [{ label: t("menu.admin"), Icon: ShieldCheck, r: { name: "admin" } as Route }] : []),
+                            ].map(({ label, Icon, r }) => (
+                              <button key={label} type="button" role="menuitem" onClick={() => go(r)} className="flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left text-sm font-semibold text-[var(--text)] transition hover:bg-[var(--surface-2)] active:scale-[0.99]">
+                                <Icon size={17} className="shrink-0 text-[var(--dim)]" aria-hidden="true" /> {label}
+                                <ChevronDown size={14} className="ml-auto -rotate-90 text-[var(--faint)]" aria-hidden="true" />
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="mx-5 mb-1 mt-1 space-y-2.5 border-t border-[var(--border)] pt-3.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-[var(--dim)]">{t("theme.label")}</span>
+                              <ThemeToggle value={theme} onChange={setTheme} />
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-[var(--dim)]">{t("lang.label")}</span>
+                              <LanguageToggle value={lang} onChange={setLang} />
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => { setMenuOpen(false); setUser(null); }}
+                            className="flex w-full items-center gap-3 border-t border-[var(--border)] px-5 py-3.5 pb-safe text-left text-sm font-bold text-[var(--red)] transition hover:bg-[var(--red-soft)]"
+                          >
+                            <LogOut size={16} aria-hidden="true" /> {t("menu.logout")}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <button type="button" onClick={() => go({ name: "login" })} className="rounded-lg px-3 py-2 text-sm font-bold text-[var(--dim)] transition hover:text-[var(--text)]">
+                  {t("nav.login")}
+                </button>
+                <button type="button" onClick={() => go({ name: "register" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90">
+                  {t("nav.register")}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        {/* Accent hairline: sweeps in along the bottom edge exactly when
+            the header condenses — the visible signature of the shrink. */}
+        <span
+          aria-hidden="true"
+          className="header-accent pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-[linear-gradient(90deg,var(--accent),#20a47a_55%,var(--accent))]"
+          style={{ transform: scrolled ? "scaleX(1)" : "scaleX(0)", opacity: scrolled ? 1 : 0 }}
+        />
+      </header>
+
+      <main className="clip-x flex-1 pb-32 lg:pb-0">
+        {route.name === "home" && <Landing shell={shell} />}
+        {route.name === "aimatch" && <AiMatch shell={shell} />}
+        {route.name === "explore" && <Explore shell={shell} initialQuery={route.query ?? ""} initialCategory={route.category ?? ""} key={`${route.query ?? ""}|${route.category ?? ""}`} />}
+        {route.name === "professional" && <ProfessionalPage shell={shell} profileId={route.profileId} />}
+        {route.name === "requests" && <RequestsBoard shell={shell} initialCategory={route.category ?? ""} />}
+        {route.name === "request" && <RequestDetail shell={shell} requestId={route.requestId} />}
+        {route.name === "plans" && <Plans shell={shell} />}
+        {route.name === "support" && <SupportPage shell={shell} />}
+        {route.name === "help" && <Help shell={shell} />}
+        {route.name === "login" && <Login shell={shell} />}
+        {route.name === "register" && <Register shell={shell} />}
+        {route.name === "publish" && <PublishRequest shell={shell} />}
+        {route.name === "dashboard" && (user ? <Dashboard shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "chat" && (user ? <Chat shell={shell} conversationId={route.conversationId} /> : <Login shell={shell} />)}
+        {route.name === "contracts" && (user ? <Contracts shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "bookings" && (user ? <Bookings shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "payments" && (user ? <MyPayments shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "wallet" && (user ? <WalletView shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "favorites" && (user ? <Favorites shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "notifications" && (user ? <Notifications shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "membership" && (user ? <Membership shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "checkout" && (user ? <Checkout shell={shell} kind={route.kind} contractId={route.contractId} plan={route.plan} title={route.title} amount={route.amount} /> : <Login shell={shell} />)}
+        {route.name === "profileEdit" && (user ? <ProfileEdit shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "verification" && (user ? <Verification shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "account" && (user ? <Account shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "admin" && (user ? <Admin shell={shell} /> : <Login shell={shell} />)}
+      </main>
+
+      <footer className="border-t border-[var(--border)] bg-[var(--navy)] text-white">
+        <div className="mx-auto grid max-w-6xl gap-8 px-4 py-10 sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <Logo light />
+            <p className="mt-3 text-sm leading-relaxed text-white/65">{t("footer.tagline")}</p>
+          </div>
+          <nav aria-label={t("footer.marketplace")}>
+            <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-white/50">{t("footer.marketplace")}</p>
+            <ul className="mt-3 space-y-2 text-sm font-semibold">
+              <li><button type="button" onClick={() => go({ name: "explore" })} className="py-1 text-white/80 hover:text-white">{t("footer.explore")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "requests" })} className="py-1 text-white/80 hover:text-white">{t("footer.requests")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "publish" })} className="py-1 text-white/80 hover:text-white">{t("footer.publish")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "plans" })} className="py-1 text-white/80 hover:text-white">{t("footer.plans")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "aimatch" })} className="py-1 text-white/80 hover:text-white">KYVA AI MATCH</button></li>
+            </ul>
+          </nav>
+          <nav aria-label={t("footer.trust")}>
+            <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-white/50">{t("footer.trust")}</p>
+            <ul className="mt-3 space-y-2 text-sm font-semibold">
+              <li><button type="button" onClick={() => go({ name: "support" })} className="py-1 text-white/80 hover:text-white">{t("footer.support")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "verification" })} className="py-1 text-white/80 hover:text-white">{t("footer.verified")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "help" })} className="py-1 text-white/80 hover:text-white">{t("footer.payHelp")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "help" })} className="py-1 text-white/80 hover:text-white">{t("footer.helpCenter")}</button></li>
+            </ul>
+          </nav>
+          <div>
+            <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-white/50">{t("footer.prefs")}</p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <ThemeToggle value={theme} onChange={setTheme} dark />
+              <LanguageToggle value={lang} onChange={setLang} dark />
+            </div>
+            <p className="mt-4 text-sm leading-relaxed text-white/65">{t("footer.aboutBody")}</p>
+          </div>
+        </div>
+        <div className="border-t border-white/10 py-4 text-center text-xs text-white/45">
+          {t("footer.rights")}
+        </div>
+      </footer>
+
+      {/* Mobile floating glass navigation — slides away on detail routes,
+          whose own action bar owns the bottom edge */}
+      <nav
+        className={`fixed inset-x-0 bottom-0 z-40 px-3 pb-3 pb-safe transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden ? "pointer-events-none translate-y-[135%] opacity-0" : ""}`}
+        aria-label={t("nav.mobile")}
+        aria-hidden={navHidden}
+        inert={navHidden}
+      >
+        <div className="glass-strong mx-auto grid h-14 max-w-[26rem] grid-cols-5 items-center rounded-full px-1.5 shadow-[0_18px_40px_rgba(16,24,32,0.22)]">
+          {[
+            { label: t("navm.home"), Icon: Home, r: { name: "home" } as Route, active: route.name === "home" },
+            { label: t("navm.explore"), Icon: Search, r: { name: "explore" } as Route, active: route.name === "explore" },
+            { label: "AI MATCH", Icon: Sparkles, r: { name: "aimatch" } as Route, active: route.name === "aimatch" },
+            { label: t("navm.messages"), Icon: MessageCircle, r: { name: "chat" } as Route, active: route.name === "chat", badge: unreadM },
+            { label: user ? t("navm.panel") : t("navm.help"), Icon: user ? LayoutDashboard : HelpCircle, r: (user ? { name: "dashboard" } : { name: "help" }) as Route, active: route.name === "dashboard" || (!user && route.name === "help") },
+          ].map(({ label, Icon, r, active, badge }) => (
+            <button
+              key={label}
+              type="button"
+              onClick={() => go(r)}
+              aria-current={active ? "page" : undefined}
+              aria-label={label}
+              className={`relative flex h-11 flex-col items-center justify-center gap-[3px] rounded-full px-0.5 transition active:scale-95 ${active ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "text-[var(--faint)]"}`}
+            >
+              <Icon size={19} aria-hidden="true" />
+              <span className="max-w-full truncate whitespace-nowrap text-[10px] font-bold leading-none">{label}</span>
+              {badge ? <span className="absolute right-[18%] top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--accent)] px-1 text-[9px] font-extrabold text-white">{badge}</span> : null}
+            </button>
+          ))}
+        </div>
+      </nav>
+    </div>
+  );
+}

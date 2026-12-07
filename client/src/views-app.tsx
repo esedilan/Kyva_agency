@@ -1,0 +1,2695 @@
+// Signed-in surfaces: publish flow, dashboards (client + professional),
+// KYVA CONNECT chat, contracts, KYVA PAY checkout, wallet, membership,
+// verification center, account settings and KYVA ADMIN.
+
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Bell, Briefcase, CalendarClock, Camera, Check, CreditCard, Crown, FileCheck2,
+HandHeart, Heart, ImagePlus, Landmark, MessageCircle, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
+} from "lucide-react";
+import { fileToBase64 } from "@hatch/space-sdk/client";
+import { api, type ApiResponse } from "./api";
+import type { Shell } from "./types";
+import {
+Avatar, Chip, EmptyState, FIELDS, RatingSummary, Stars, VerifiedBadges,
+contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort,
+proposalStatus, urgencyLabel,
+} from "./ui";
+import { t } from "./i18n";
+import { LanguageToggle, ThemeToggle } from "./appearance";
+
+const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
+const labelCls = "text-sm font-bold text-[var(--text)]";
+
+function PageTitle({ title, sub }: { title: string; sub?: string }) {
+  return (
+    <div>
+      <h1 className="text-3xl font-extrabold text-[var(--text)]">{title}</h1>
+      {sub && <p className="mt-1 text-sm text-[var(--dim)]">{sub}</p>}
+    </div>
+  );
+}
+
+// ---------------- Publish request (multi-step) ----------------
+
+export function PublishRequest({ shell }: { shell: Shell }) {
+  const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
+  const [step, setStep] = useState(1);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState<{ id: number; matched: number } | null>(null);
+  const [form, setForm] = useState({
+    title: "", category: "", specialty: "", description: "", budget: "",
+    location: "", modality: "ambos" as "presencial" | "remoto" | "ambos",
+    urgency: "media" as "baja" | "media" | "alta", desiredDate: "",
+  });
+
+  const create = useMutation({
+    mutationFn: async () =>
+      await api.createRequest({
+        clientId: shell.user!.id,
+        title: form.title,
+        category: form.category,
+        specialty: form.specialty,
+        description: form.description,
+        budget: Number(form.budget || 0),
+        location: form.location,
+        modality: form.modality,
+        urgency: form.urgency,
+        desiredDate: form.desiredDate,
+      }),
+    onSuccess: (r) => setDone({ id: r.id, matched: r.matchedProfessionals }),
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo publicar la solicitud."),
+  });
+
+  // KYVA BRIEF — structured intake that drafts the request for the user.
+  const [briefMode, setBriefMode] = useState(false);
+  const [brief, setBrief] = useState({
+    description: "", objectives: "", budget: "", desiredDate: "", deliverables: "",
+    requirements: "", location: "", modality: "ambos" as "presencial" | "remoto" | "ambos", category: "",
+  });
+  const briefGen = useMutation({
+    mutationFn: async () =>
+      await api.briefAssist({
+        description: brief.description,
+        objectives: brief.objectives,
+        budget: Number(brief.budget || 0),
+        desiredDate: brief.desiredDate,
+        deliverables: brief.deliverables,
+        requirements: brief.requirements,
+        location: brief.location,
+        modality: brief.modality,
+        category: brief.category,
+        lang: shell.lang,
+        userId: shell.user?.id ?? 0,
+      }),
+    onSuccess: (r) => {
+      setForm({
+        title: r.title,
+        category: brief.category,
+        specialty: r.specialty,
+        description: r.description,
+        budget: brief.budget,
+        location: brief.location,
+        modality: brief.modality,
+        urgency: "media",
+        desiredDate: brief.desiredDate,
+      });
+      setBriefMode(false);
+      setError("");
+      setStep(4);
+      shell.top();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo generar el borrador."),
+  });
+
+  if (!shell.user) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-12">
+        <EmptyState title="Inicia sesión para publicar" body="Publicar una solicitud es gratis. Solo necesitas tu cuenta KYVA.">
+          <button type="button" onClick={() => shell.go({ name: "login" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Iniciar sesión</button>
+          <button type="button" onClick={() => shell.go({ name: "register" })} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Crear cuenta gratis</button>
+        </EmptyState>
+      </div>
+    );
+  }
+
+  if (done) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-12">
+        <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+          <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[var(--green-soft)] text-[var(--green)]"><Check size={28} aria-hidden="true" /></span>
+          <h1 className="mt-4 text-2xl font-extrabold text-[var(--text)]">¡Solicitud publicada!</h1>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+            Tu solicitud ya aparece en el marketplace y {done.matched > 0 ? `avisamos a ${done.matched} profesionales de esta categoría` : "los profesionales de la categoría podrán encontrarla"}.
+            Cuando lleguen propuestas, te notificaremos para que las compares.
+          </p>
+          <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+            <button type="button" onClick={() => shell.go({ name: "request", requestId: done.id })} className="rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white">Ver mi solicitud</button>
+            <button type="button" onClick={() => shell.go({ name: "dashboard" })} className="rounded-xl border border-[var(--border)] px-5 py-3 text-sm font-bold text-[var(--text)]">Ir a mi panel</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const steps = ["Categoría", "Tu necesidad", "Presupuesto y detalles", "Vista previa"];
+
+  return (
+    <div className="mx-auto max-w-2xl px-4 py-8">
+      <PageTitle title="Publicar una solicitud" sub="Gratis, siempre. Describe tu necesidad y recibe propuestas de profesionales." />
+      <ol className="mt-6 flex flex-wrap gap-2" aria-label="Progreso">
+        {steps.map((s, i) => (
+          <li key={s} className={`rounded-full px-3.5 py-1.5 text-xs font-extrabold ${step === i + 1 ? "bg-[var(--navy)] text-white" : step > i + 1 ? "bg-[var(--green-soft)] text-[#14704f]" : "bg-[var(--surface-2)] text-[var(--faint)]"}`}>
+            {i + 1}. {s}
+          </li>
+        ))}
+      </ol>
+
+      <div className="glass mt-5 rounded-[26px] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="flex items-center gap-2 font-extrabold text-[var(--text)]">
+            <Sparkles size={17} className="text-[var(--accent)]" aria-hidden="true" /> KYVA BRIEF
+          </p>
+          <button
+            type="button"
+            onClick={() => setBriefMode(!briefMode)}
+            aria-expanded={briefMode}
+            className={`rounded-full px-4 py-2 text-sm font-extrabold transition active:scale-95 ${briefMode ? "bg-[var(--navy)] text-white" : "bg-[var(--accent)] text-white"}`}
+          >
+            {t("brief.cta")}
+          </button>
+        </div>
+        <p className="mt-1.5 text-sm text-[var(--dim)]">{t("brief.body")}</p>
+        {briefMode && (
+          <form
+            className="mt-4 grid gap-4 sm:grid-cols-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (brief.description.trim().length < 10) { setError(t("brief.needDesc")); return; }
+              briefGen.mutate();
+            }}
+          >
+            <div className="sm:col-span-2">
+              <label htmlFor="bf-desc" className={labelCls}>{t("brief.description")}</label>
+              <textarea id="bf-desc" {...FIELDS.briefAssist.description} value={brief.description} onChange={(e) => setBrief({ ...brief, description: e.target.value })} rows={3} className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="bf-obj" className={labelCls}>{t("brief.objectives")}</label>
+              <input id="bf-obj" {...FIELDS.briefAssist.objectives} value={brief.objectives} onChange={(e) => setBrief({ ...brief, objectives: e.target.value })} className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="bf-cat" className={labelCls}>{t("brief.category")}</label>
+              <select id="bf-cat" value={brief.category} onChange={(e) => setBrief({ ...brief, category: e.target.value })} className={inputCls}>
+                <option value="">—</option>
+                {boot.data?.categories.map((c) => <option key={c.id} value={c.name}>{c.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="bf-budget" className={labelCls}>{t("brief.budget")}</label>
+              <input id="bf-budget" {...FIELDS.briefAssist.budget} type="number" inputMode="numeric" value={brief.budget} onChange={(e) => setBrief({ ...brief, budget: e.target.value })} className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="bf-date" className={labelCls}>{t("brief.date")}</label>
+              <input id="bf-date" type="date" value={brief.desiredDate} onChange={(e) => setBrief({ ...brief, desiredDate: e.target.value })} className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="bf-deliv" className={labelCls}>{t("brief.deliverables")}</label>
+              <input id="bf-deliv" {...FIELDS.briefAssist.deliverables} value={brief.deliverables} onChange={(e) => setBrief({ ...brief, deliverables: e.target.value })} className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="bf-req" className={labelCls}>{t("brief.requirements")}</label>
+              <input id="bf-req" {...FIELDS.briefAssist.requirements} value={brief.requirements} onChange={(e) => setBrief({ ...brief, requirements: e.target.value })} className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="bf-loc" className={labelCls}>{t("brief.location")}</label>
+              <input id="bf-loc" {...FIELDS.briefAssist.location} value={brief.location} onChange={(e) => setBrief({ ...brief, location: e.target.value })} className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="bf-mod" className={labelCls}>{t("brief.modality")}</label>
+              <select id="bf-mod" value={brief.modality} onChange={(e) => setBrief({ ...brief, modality: e.target.value as typeof brief.modality })} className={inputCls}>
+                <option value="presencial">{t("modality.presencial")}</option>
+                <option value="remoto">{t("modality.remoto")}</option>
+                <option value="ambos">{t("modality.ambos")}</option>
+              </select>
+            </div>
+            <button type="submit" disabled={briefGen.isPending} className="justify-self-start rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50 sm:col-span-2">
+              {briefGen.isPending ? t("brief.generating") : t("brief.generate")}
+            </button>
+          </form>
+        )}
+      </div>
+
+      <form
+        className="mt-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (step < 4) { setError(""); setStep(step + 1); return; }
+          create.mutate();
+        }}
+      >
+        {step === 1 && (
+          <fieldset>
+            <legend className="text-lg font-extrabold text-[var(--text)]">¿Qué categoría describe tu necesidad?</legend>
+            <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {boot.data?.categories.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setForm({ ...form, category: c.name })}
+                  aria-pressed={form.category === c.name}
+                  className={`rounded-xl border px-3 py-3 text-left text-sm font-bold ${form.category === c.name ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}
+                >
+                  {c.name}
+                </button>
+              ))}
+            </div>
+            <div className="mt-4">
+              <label htmlFor="pub-specialty" className={labelCls}>Especialidad (opcional)</label>
+              <input id="pub-specialty" {...FIELDS.createRequest.specialty} value={form.specialty} onChange={(e) => setForm({ ...form, specialty: e.target.value })} placeholder="Ej. Derecho familiar, Ansiedad, Tiendas en línea" className={inputCls} />
+            </div>
+          </fieldset>
+        )}
+
+        {step === 2 && (
+          <div className="grid gap-4">
+            <div>
+              <label htmlFor="pub-title" className={labelCls}>Título de tu solicitud</label>
+              <input id="pub-title" {...FIELDS.createRequest.title} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="Ej. Necesito un abogado de arrendamiento para un conflicto con mi arrendador" className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="pub-desc" className={labelCls}>Describe tu necesidad</label>
+              <textarea id="pub-desc" {...FIELDS.createRequest.description} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} rows={5} placeholder="Explica tu situación, qué esperas del servicio y cualquier detalle importante. No compartas documentos personales ni datos sensibles en la publicación." className={inputCls} />
+              <p className="mt-1.5 text-xs text-[var(--faint)]">Tu publicación es pública: no incluyas datos personales sensibles. Los documentos se comparten después, dentro de la conversación privada.</p>
+            </div>
+          </div>
+        )}
+
+        {step === 3 && (
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="pub-budget" className={labelCls}>Presupuesto estimado (MXN)</label>
+              <input id="pub-budget" {...FIELDS.createRequest.budget} type="number" inputMode="numeric" value={form.budget} onChange={(e) => setForm({ ...form, budget: e.target.value })} placeholder="0 = a cotizar" className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="pub-location" className={labelCls}>Ubicación</label>
+              <input id="pub-location" {...FIELDS.createRequest.location} value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} placeholder="Ciudad, Estado" className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="pub-modality" className={labelCls}>Modalidad</label>
+              <select id="pub-modality" value={form.modality} onChange={(e) => setForm({ ...form, modality: e.target.value as typeof form.modality })} className={inputCls}>
+                <option value="ambos">Presencial o remoto</option>
+                <option value="presencial">Presencial</option>
+                <option value="remoto">Remoto / en línea</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="pub-urgency" className={labelCls}>Urgencia</label>
+              <select id="pub-urgency" value={form.urgency} onChange={(e) => setForm({ ...form, urgency: e.target.value as typeof form.urgency })} className={inputCls}>
+                <option value="baja">Sin prisa</option>
+                <option value="media">Normal</option>
+                <option value="alta">Urgente</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="pub-date" className={labelCls}>Fecha deseada (opcional)</label>
+              <input id="pub-date" {...FIELDS.createRequest.desiredDate} value={form.desiredDate} onChange={(e) => setForm({ ...form, desiredDate: e.target.value })} placeholder="Ej. Antes del 20 de enero" className={inputCls} />
+            </div>
+          </div>
+        )}
+
+        {step === 4 && (
+          <div>
+            <h2 className="text-lg font-extrabold text-[var(--text)]">Vista previa</h2>
+            <p className="mt-1 text-sm text-[var(--dim)]">Así verán tu solicitud los profesionales:</p>
+            <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-5">
+              <div className="flex flex-wrap gap-1.5">
+                <Chip tone="blue">{form.category || "Sin categoría"}</Chip>
+                {form.specialty && <Chip>{form.specialty}</Chip>}
+                <Chip>{modalityLabel(form.modality)}</Chip>
+                <Chip tone={form.urgency === "alta" ? "red" : "neutral"}>{urgencyLabel(form.urgency)}</Chip>
+              </div>
+              <p className="mt-3 text-lg font-extrabold leading-snug text-[var(--text)]">{form.title}</p>
+              <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-[var(--dim)]">{form.description}</p>
+              <p className="mt-3 border-t border-[var(--border)] pt-3 text-sm">
+                <span className="font-semibold text-[var(--faint)]">Presupuesto: </span>
+                <span className="font-extrabold text-[var(--text)]">{Number(form.budget || 0) > 0 ? money(Number(form.budget)) : "A cotizar"}</span>
+                <span className="text-[var(--dim)]"> · {form.location || "Sin ubicación"}{form.desiredDate ? ` · ${form.desiredDate}` : ""}</span>
+              </p>
+            </div>
+          </div>
+        )}
+
+        {error && <p className="mt-4 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+        <div className="mt-6 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            disabled={step === 1}
+            onClick={() => setStep(step - 1)}
+            className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)] disabled:opacity-40"
+          >
+            Atrás
+          </button>
+          {step < 4 ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (step === 1 && !form.category) { setError("Elige una categoría para continuar."); return; }
+                if (step === 2 && (form.title.trim().length < 10 || form.description.trim().length < 20)) {
+                  setError("El título necesita al menos 10 caracteres y la descripción al menos 20.");
+                  return;
+                }
+                setError("");
+                setStep(step + 1);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white"
+            >
+              Continuar <ArrowRight size={16} aria-hidden="true" />
+            </button>
+          ) : (
+            <button type="submit" disabled={create.isPending} className="rounded-xl bg-[var(--green)] px-5 py-2.5 text-sm font-bold text-white">
+              {create.isPending ? "Publicando…" : "Publicar solicitud gratis"}
+            </button>
+          )}
+        </div>
+      </form>
+    </div>
+  );
+}
+
+// ---------------- Dashboards ----------------
+
+type Contract = ApiResponse<typeof api, "listContracts">["contracts"][number];
+
+export function Dashboard({ shell }: { shell: Shell }) {
+  if (!shell.user) return null;
+  return shell.mode === "professional" ? <ProDashboard shell={shell} /> : <ClientDashboard shell={shell} />;
+}
+
+function ClientDashboard({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const myReqs = useQuery({ queryKey: ["myRequests", userId], queryFn: () => api.myRequests({ userId }) });
+  const contracts = useQuery({ queryKey: ["contracts", userId], queryFn: () => api.listContracts({ userId }) });
+  const payments = useQuery({ queryKey: ["myPayments", userId], queryFn: () => api.myPayments({ userId }) });
+  const clientContracts = (contracts.data?.contracts ?? []).filter((c) => c.role === "client");
+  const activeSub = shell.subscriptions.find((s) => s.plan === "client" && s.status === "active");
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8">
+      <PageTitle title={`Hola, ${shell.user!.name.split(" ")[0]}`} sub="Modo cliente: tus solicitudes, propuestas, contrataciones y pagos." />
+      {!activeSub && (
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#f0d9a8] bg-[var(--amber-soft)] px-5 py-4">
+          <p className="text-sm font-semibold text-[var(--text)]">
+            Tu KYVA CLIENT no está activo: puedes explorar y publicar gratis, pero la mensajería privada requiere la membresía ($50 MXN/mes).
+          </p>
+          <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Activar KYVA CLIENT</button>
+        </div>
+      )}
+      <div className="mt-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {[
+          { label: "Solicitudes publicadas", value: myReqs.data?.requests.length ?? "—" },
+          { label: "Propuestas recibidas", value: myReqs.data?.requests.reduce((a, r) => a + r.proposalCount, 0) ?? "—" },
+          { label: "Contrataciones", value: clientContracts.length },
+          { label: "Total pagado", value: moneyShort((payments.data?.payments ?? []).filter((p) => p.kind === "service").reduce((a, p) => a + p.amount, 0)) },
+        ].map((s) => (
+          <div key={s.label} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+            <p className="text-2xl font-extrabold text-[var(--text)]">{s.value}</p>
+            <p className="mt-0.5 text-xs font-semibold text-[var(--faint)]">{s.label}</p>
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-6 flex flex-wrap gap-2.5">
+        <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Nueva solicitud</button>
+        <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Explorar profesionales</button>
+        <button type="button" onClick={() => shell.go({ name: "favorites" })} className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"><Heart size={15} aria-hidden="true" /> Favoritos</button>
+        <button type="button" onClick={() => shell.go({ name: "payments" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Mis pagos</button>
+      </div>
+
+      <section aria-labelledby="myreq-h" className="mt-9">
+        <h2 id="myreq-h" className="text-xl font-extrabold text-[var(--text)]">Mis solicitudes</h2>
+        {myReqs.data && myReqs.data.requests.length === 0 && (
+          <div className="mt-4"><EmptyState title="Todavía no publicas solicitudes" body="Publica tu primera necesidad gratis y empieza a recibir propuestas de profesionales verificados.">
+            <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Publicar solicitud</button>
+          </EmptyState></div>
+        )}
+        <ul className="mt-4 space-y-3">
+          {myReqs.data?.requests.map((r) => (
+            <li key={r.id}>
+              <button type="button" onClick={() => shell.go({ name: "request", requestId: r.id })} className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-left transition hover:border-[var(--accent)]" aria-label={`Ver solicitud: ${r.title}`}>
+                <span className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-extrabold text-[var(--text)]">{r.title}</span>
+                  <Chip tone={r.status === "open" ? "green" : r.status === "in_progress" ? "blue" : "neutral"}>
+                    {r.status === "open" ? "Abierta" : r.status === "in_progress" ? "En contratación" : "Cerrada"}
+                  </Chip>
+                </span>
+                <span className="mt-1 block text-sm text-[var(--dim)]">{r.category} · {r.proposalCount} propuestas · {fmtDate(r.createdAt)}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="mycon-h" className="mt-9">
+        <h2 id="mycon-h" className="text-xl font-extrabold text-[var(--text)]">Contrataciones recientes</h2>
+        {clientContracts.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">Aún no tienes contrataciones. Cuando aceptes una propuesta o contrates un servicio, aparecerá aquí con su seguimiento.</p>}
+        <ul className="mt-4 space-y-3">
+          {clientContracts.slice(0, 4).map((c) => <ContractRow key={c.id} shell={shell} contract={c} />)}
+        </ul>
+        {clientContracts.length > 0 && (
+          <button type="button" onClick={() => shell.go({ name: "contracts" })} className="mt-4 inline-flex items-center gap-1 text-sm font-bold text-[var(--accent)]">Ver todas mis contrataciones <ArrowRight size={15} aria-hidden="true" /></button>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function ProDashboard({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const stats = useQuery({ queryKey: ["proStats", userId], queryFn: () => api.proStats({ userId }) });
+  const opps = useQuery({ queryKey: ["requests", { category: "", query: "" }], queryFn: () => api.listRequests({ category: "", query: "", modality: "" }) });
+  const myProps = useQuery({ queryKey: ["myProposals", userId], queryFn: () => api.myProposals({ userId }) });
+  const activeSub = shell.subscriptions.find((s) => s.plan === "professional" && s.status === "active");
+  const matching = shell.profile
+    ? (opps.data?.requests ?? []).filter((r) => r.category === shell.profile!.category)
+    : (opps.data?.requests ?? []);
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8">
+      <PageTitle title={`Panel profesional`} sub={shell.profile ? `${shell.profile.businessName || shell.user!.name} · ${shell.profile.category}` : "Modo profesional: oportunidades, propuestas, clientes e ingresos."} />
+      {!shell.profile && (
+        <div className="mt-5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-5 py-4">
+          <p className="font-bold text-[var(--text)]">Aún no tienes perfil profesional</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">Crea tu perfil para aparecer en el marketplace, publicar servicios y recibir oportunidades.</p>
+          <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="mt-3 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Crear mi perfil profesional</button>
+        </div>
+      )}
+      {shell.profile && !activeSub && (
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#f0d9a8] bg-[var(--amber-soft)] px-5 py-4">
+          <p className="text-sm font-semibold text-[var(--text)]">Activa KYVA PROFESSIONAL ($50 MXN/mes) para enviar propuestas, conversar con clientes y cobrar con KYVA PAY.</p>
+          <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Ver planes</button>
+        </div>
+      )}
+      <div className="mt-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {[
+          { label: "Ingresos recibidos", value: moneyShort(stats.data?.earnings ?? 0) },
+          { label: "Contrataciones activas", value: stats.data?.contractsActive ?? "—" },
+          { label: "Propuestas enviadas", value: stats.data?.proposalsSent ?? "—" },
+          { label: "Calificación", value: stats.data?.rating ? `${stats.data.rating.toFixed(1)} ★` : "Sin reseñas" },
+        ].map((s) => (
+          <div key={s.label} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+            <p className="text-2xl font-extrabold text-[var(--text)]">{s.value}</p>
+            <p className="mt-0.5 text-xs font-semibold text-[var(--faint)]">{s.label}</p>
+          </div>
+        ))}
+      </div>
+      <div className="mt-6 flex flex-wrap gap-2.5">
+        <button type="button" onClick={() => shell.go({ name: "requests" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Explorar oportunidades</button>
+        <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Mi perfil y servicios</button>
+        <button type="button" onClick={() => shell.go({ name: "wallet" })} className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"><Wallet size={15} aria-hidden="true" /> KYVA WALLET</button>
+        <button type="button" onClick={() => shell.go({ name: "verification" })} className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"><ShieldCheck size={15} aria-hidden="true" /> KYVA VERIFIED</button>
+      </div>
+
+      {/* KYVA INSIGHTS — every number comes from real platform activity */}
+      {shell.profile && stats.data && (
+        <section aria-labelledby="insights-h" className="glass mt-8 rounded-[26px] p-5 sm:p-6">
+          <h2 id="insights-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+            <TrendingUp size={19} className="text-[var(--accent)]" aria-hidden="true" /> KYVA INSIGHTS
+          </h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">{t("insights.note")}</p>
+          <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+            {[
+              { label: t("insights.views"), value: stats.data.profileViews },
+              { label: t("insights.requests"), value: stats.data.requestsReceived },
+              { label: t("insights.proposals"), value: stats.data.proposalsSent },
+              { label: t("insights.conversion"), value: `${stats.data.conversionPct}%` },
+            ].map((s) => (
+              <div key={s.label} className="rounded-2xl bg-[var(--surface-2)] p-4">
+                <p className="text-2xl font-extrabold text-[var(--text)]">{s.value}</p>
+                <p className="mt-0.5 text-xs font-semibold text-[var(--faint)]">{s.label}</p>
+              </div>
+            ))}
+          </div>
+          <p className="mt-5 text-sm font-bold text-[var(--text)]">{t("insights.monthly")}</p>
+          <div className="mt-2.5 flex h-28 items-end gap-2" role="img" aria-label={t("insights.monthly")}>
+            {stats.data.monthly.map((m) => {
+              const max = Math.max(1, ...stats.data.monthly.map((x) => x.earnings));
+              const monthLabel = new Date(`${m.month}-01T00:00:00`).toLocaleDateString(shell.lang === "en" ? "en-US" : "es-MX", { month: "short" });
+              return (
+                <div key={m.month} className="flex flex-1 flex-col items-center gap-1.5">
+                  <span className="text-[10px] font-bold text-[var(--dim)]">{m.earnings > 0 ? moneyShort(m.earnings) : ""}</span>
+                  <div
+                    className="w-full rounded-t-lg bg-[var(--accent)] transition-all duration-700"
+                    style={{ height: `${Math.max(4, (m.earnings / max) * 72)}px`, opacity: m.earnings > 0 ? 1 : 0.25 }}
+                    title={`${monthLabel}: ${money(m.earnings)} · ${m.contracts} ${t("insights.contractsWord")}`}
+                  />
+                  <span className="text-[10px] font-bold capitalize text-[var(--faint)]">{monthLabel}</span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      <section aria-labelledby="opp-h" className="mt-9">
+        <h2 id="opp-h" className="text-xl font-extrabold text-[var(--text)]">{shell.profile ? `Oportunidades en ${shell.profile.category}` : "Oportunidades recientes"}</h2>
+        {matching.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">No hay solicitudes abiertas en tu categoría por ahora. Explora todas las categorías desde el tablero de solicitudes.</p>}
+        <ul className="mt-4 space-y-3">
+          {matching.slice(0, 5).map((r) => (
+            <li key={r.id}>
+              <button type="button" onClick={() => shell.go({ name: "request", requestId: r.id })} className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-left transition hover:border-[var(--accent)]" aria-label={`Ver oportunidad: ${r.title}`}>
+                <span className="font-extrabold text-[var(--text)]">{r.title}</span>
+                <span className="mt-1 block text-sm text-[var(--dim)]">{r.location} · {r.budget > 0 ? `Presupuesto ${money(r.budget)}` : "Presupuesto a cotizar"} · {r.proposalCount} propuestas</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="sent-h" className="mt-9">
+        <h2 id="sent-h" className="text-xl font-extrabold text-[var(--text)]">Propuestas enviadas</h2>
+        {myProps.data && myProps.data.proposals.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">Todavía no envías propuestas. Abre una oportunidad y cotiza con alcance, precio y tiempos claros.</p>}
+        <ul className="mt-4 space-y-3">
+          {myProps.data?.proposals.slice(0, 6).map((p) => {
+            const st = proposalStatus(p.status);
+            return (
+              <li key={p.id}>
+                <button type="button" onClick={() => shell.go({ name: "request", requestId: p.requestId })} className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-left transition hover:border-[var(--accent)]" aria-label={`Ver propuesta: ${p.serviceName}`}>
+                  <span className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-extrabold text-[var(--text)]">{p.serviceName}</span>
+                    <Chip tone={st.tone}>{st.label}</Chip>
+                  </span>
+                  <span className="mt-1 block text-sm text-[var(--dim)]">Para “{p.requestTitle}” · {money(p.price)} · {fmtDate(p.createdAt)}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+    </div>
+  );
+}
+
+// ---------------- Contracts ----------------
+
+function ContractRow({ shell, contract }: { shell: Shell; contract: Contract }) {
+  const st = contractStatus(contract.status);
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={() => shell.go({ name: "contracts" })}
+        className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-left transition hover:border-[var(--accent)]"
+        aria-label={`Ver contratación: ${contract.title}`}
+      >
+        <span className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-extrabold text-[var(--text)]">{contract.title}</span>
+          <Chip tone={st.tone}>{st.label}</Chip>
+        </span>
+        <span className="mt-1 block text-sm text-[var(--dim)]">
+          {contract.role === "client" ? `Profesional: ${contract.professionalName}` : `Cliente: ${contract.clientName}`} · {money(contract.amount)} · {fmtDate(contract.createdAt)}
+        </span>
+      </button>
+    </li>
+  );
+}
+
+// ---------------- KYVA WORKSPACE + KYVA RESOLVE (per contract) ----------------
+
+function WorkspacePanel({ contractId, userId, role }: { contractId: number; userId: number; role: "client" | "professional" }) {
+  const qc = useQueryClient();
+  const ws = useQuery({ queryKey: ["workspace", contractId, userId], queryFn: () => api.getWorkspace({ contractId, userId }) });
+  const disputes = useQuery({ queryKey: ["disputes", userId], queryFn: () => api.listDisputes({ userId }) });
+  const [taskTitle, setTaskTitle] = useState("");
+  const [deliv, setDeliv] = useState({ title: "", note: "" });
+  const [dispute, setDispute] = useState({ reason: "", evidence: "" });
+  const [notice, setNotice] = useState("");
+  const inv = () => { qc.invalidateQueries({ queryKey: ["workspace", contractId] }); qc.invalidateQueries({ queryKey: ["disputes", userId] }); qc.invalidateQueries({ queryKey: ["contracts", userId] }); };
+
+  const addTask = useMutation({
+    mutationFn: async () => await api.addProjectTask({ contractId, userId, title: taskTitle }),
+    onSuccess: () => { setTaskTitle(""); inv(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo agregar la tarea."),
+  });
+  const toggleTask = useMutation({
+    mutationFn: async (args: { taskId: number; done: boolean }) => await api.toggleProjectTask({ taskId: args.taskId, userId, done: args.done }),
+    onSuccess: inv,
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar la tarea."),
+  });
+  const addDeliv = useMutation({
+    mutationFn: async () => await api.addProjectDeliverable({ contractId, userId, title: deliv.title, note: deliv.note }),
+    onSuccess: () => { setDeliv({ title: "", note: "" }); inv(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo registrar el entregable."),
+  });
+  const reviewDeliv = useMutation({
+    mutationFn: async (args: { deliverableId: number; status: "approved" | "changes_requested" }) =>
+      await api.setDeliverableStatus({ deliverableId: args.deliverableId, userId, status: args.status }),
+    onSuccess: inv,
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar el entregable."),
+  });
+  const openDispute = useMutation({
+    mutationFn: async () => await api.createDispute({ contractId, userId, reason: dispute.reason, evidence: dispute.evidence }),
+    onSuccess: () => { setDispute({ reason: "", evidence: "" }); setNotice(t("resolve.opened")); inv(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo abrir el caso."),
+  });
+
+  const dstatus = (s: string) => (s === "open" ? t("dstatus.open") : s === "in_review" ? t("dstatus.in_review") : t("dstatus.resolved"));
+  const delivStatus = (s: string) => (s === "delivered" ? t("workspace.delivered") : s === "approved" ? t("workspace.approved") : s === "changes_requested" ? t("workspace.changes") : t("workspace.pending"));
+  const myCases = (disputes.data?.disputes ?? []).filter((d) => d.contractId === contractId);
+
+  return (
+    <div className="mt-7 space-y-6 border-t border-[var(--border)] pt-6">
+      {notice && <p className="rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+
+      <section aria-label={t("workspace.title")}>
+        <h3 className="font-extrabold text-[var(--text)]">{t("workspace.title")}</h3>
+        <div className="mt-3 grid gap-5 lg:grid-cols-2">
+          <div>
+            <p className="text-sm font-bold text-[var(--text)]">{t("workspace.tasks")}</p>
+            <ul className="mt-2 space-y-2">
+              {(ws.data?.tasks ?? []).map((task) => (
+                <li key={task.id} className="flex items-center gap-2.5 rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
+                  <input
+                    type="checkbox"
+                    checked={task.done}
+                    onChange={(e) => toggleTask.mutate({ taskId: task.id, done: e.target.checked })}
+                    className="h-5 w-5 shrink-0 accent-[#246bfd]"
+                    aria-label={task.title}
+                  />
+                  <span className={`flex-1 text-sm font-semibold ${task.done ? "text-[var(--faint)] line-through" : "text-[var(--text)]"}`}>{task.title}</span>
+                  <span className="text-[11px] font-semibold text-[var(--faint)]">{fmtDate(task.createdAt)}</span>
+                </li>
+              ))}
+              {ws.data && ws.data.tasks.length === 0 && <li className="text-sm text-[var(--dim)]">{t("workspace.noTasks")}</li>}
+            </ul>
+            <form
+              className="mt-2.5 flex gap-2"
+              onSubmit={(e) => { e.preventDefault(); if (taskTitle.trim().length >= 2) addTask.mutate(); else setNotice(t("workspace.taskMin")); }}
+            >
+              <label htmlFor={`task-${contractId}`} className="sr-only">{t("workspace.addTask")}</label>
+              <input id={`task-${contractId}`} {...FIELDS.addProjectTask.title} value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} placeholder={t("workspace.addTask")} className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+              <button type="submit" disabled={addTask.isPending} className="shrink-0 rounded-lg bg-[var(--navy)] px-3.5 py-2 text-sm font-bold text-white">+</button>
+            </form>
+          </div>
+          <div>
+            <p className="text-sm font-bold text-[var(--text)]">{t("workspace.deliverables")}</p>
+            <ul className="mt-2 space-y-2">
+              {(ws.data?.deliverables ?? []).map((d) => (
+                <li key={d.id} className="rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
+                  <p className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-[var(--text)]">{d.title}</span>
+                    <Chip tone={d.status === "approved" ? "green" : d.status === "changes_requested" ? "amber" : "blue"}>{delivStatus(d.status)}</Chip>
+                  </p>
+                  {d.note && <p className="mt-0.5 text-xs text-[var(--dim)]">{d.note}</p>}
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {role === "client" && d.status === "delivered" && (
+                      <>
+                        <button type="button" disabled={reviewDeliv.isPending} onClick={() => reviewDeliv.mutate({ deliverableId: d.id, status: "approved" })} className="rounded-lg bg-[var(--green)] px-3 py-1.5 text-xs font-bold text-white">{t("workspace.approve")}</button>
+                        <button type="button" disabled={reviewDeliv.isPending} onClick={() => reviewDeliv.mutate({ deliverableId: d.id, status: "changes_requested" })} className="rounded-lg bg-[var(--surface)] px-3 py-1.5 text-xs font-bold text-[var(--text)]">{t("workspace.requestChanges")}</button>
+                      </>
+                    )}
+                  </div>
+                </li>
+              ))}
+              {ws.data && ws.data.deliverables.length === 0 && <li className="text-sm text-[var(--dim)]">{t("workspace.noDeliverables")}</li>}
+            </ul>
+            <form
+              className="mt-2.5 grid gap-2"
+              onSubmit={(e) => { e.preventDefault(); if (deliv.title.trim().length >= 2) addDeliv.mutate(); else setNotice(t("workspace.taskMin")); }}
+            >
+              <label htmlFor={`deliv-${contractId}`} className="sr-only">{t("workspace.addDeliverable")}</label>
+              <input id={`deliv-${contractId}`} {...FIELDS.addProjectDeliverable.title} value={deliv.title} onChange={(e) => setDeliv({ ...deliv, title: e.target.value })} placeholder={t("workspace.addDeliverable")} className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+              <div className="flex gap-2">
+                <label htmlFor={`deliv-note-${contractId}`} className="sr-only">{t("workspace.deliverableNote")}</label>
+                <input id={`deliv-note-${contractId}`} {...FIELDS.addProjectDeliverable.note} value={deliv.note} onChange={(e) => setDeliv({ ...deliv, note: e.target.value })} placeholder={t("workspace.deliverableNote")} className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+                <button type="submit" disabled={addDeliv.isPending} className="shrink-0 rounded-lg bg-[var(--navy)] px-3.5 py-2 text-sm font-bold text-white">+</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <section aria-label={t("resolve.title")} className="rounded-2xl border border-[var(--border)] p-4">
+        <h3 className="font-extrabold text-[var(--text)]">{t("resolve.title")}</h3>
+        <p className="mt-1 text-sm text-[var(--dim)]">{t("resolve.body")}</p>
+        {myCases.length > 0 && (
+          <ul className="mt-3 space-y-2">
+            {myCases.map((d) => (
+              <li key={d.id} className="rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5 text-sm">
+                <span className="font-bold text-[var(--text)]">#{d.id} · {dstatus(d.status)}</span>
+                <span className="block text-[var(--dim)]">{d.reason}</span>
+                {d.resolution && <span className="mt-1 block font-semibold text-[var(--green)]">{d.resolution}</span>}
+              </li>
+            ))}
+          </ul>
+        )}
+        <form
+          className="mt-3 grid gap-2.5"
+          onSubmit={(e) => { e.preventDefault(); if (dispute.reason.trim().length >= 10) openDispute.mutate(); else setNotice(t("resolve.needReason")); }}
+        >
+          <div>
+            <label htmlFor={`disp-reason-${contractId}`} className="text-sm font-bold text-[var(--text)]">{t("resolve.reason")}</label>
+            <textarea id={`disp-reason-${contractId}`} {...FIELDS.createDispute.reason} value={dispute.reason} onChange={(e) => setDispute({ ...dispute, reason: e.target.value })} rows={2} className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor={`disp-ev-${contractId}`} className="text-sm font-bold text-[var(--text)]">{t("resolve.evidence")}</label>
+            <input id={`disp-ev-${contractId}`} {...FIELDS.createDispute.evidence} value={dispute.evidence} onChange={(e) => setDispute({ ...dispute, evidence: e.target.value })} className={inputCls} />
+          </div>
+          <button type="submit" disabled={openDispute.isPending} className="justify-self-start rounded-xl bg-[var(--red)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
+            {t("resolve.open")}
+          </button>
+        </form>
+      </section>
+    </div>
+  );
+}
+
+export function Contracts({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const contracts = useQuery({ queryKey: ["contracts", userId], queryFn: () => api.listContracts({ userId }) });
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [notice, setNotice] = useState("");
+  const [review, setReview] = useState({ quality: 5, communication: 5, professionalism: 5, punctuality: 5, comment: "" });
+
+  const act = useMutation({
+    mutationFn: async (args: { contractId: number; action: "start" | "deliver" | "complete" | "cancel" | "refund" | "dispute" }) =>
+      await api.updateContractStatus({ contractId: args.contractId, userId, action: args.action }),
+    onSuccess: () => { setNotice("Estado actualizado. Avisamos a la otra parte."); qc.invalidateQueries({ queryKey: ["contracts", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar."),
+  });
+  const sendReview = useMutation({
+    mutationFn: async (contractId: number) =>
+      await api.createReview({ contractId, clientId: userId, ...review }),
+    onSuccess: () => { setNotice("¡Gracias! Tu reseña ya aparece en el perfil del profesional."); qc.invalidateQueries({ queryKey: ["contracts", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo enviar la reseña."),
+  });
+
+  const list = contracts.data?.contracts ?? [];
+  const selected = list.find((c) => c.id === selectedId) ?? list[0];
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8">
+      <PageTitle title="Mis contrataciones" sub="Seguimiento completo: alcance, importe, pagos, estado y reseñas." />
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      {contracts.data && list.length === 0 && (
+        <div className="mt-6"><EmptyState title="Sin contrataciones todavía" body="Contrata un servicio desde un perfil o acepta una propuesta en una de tus solicitudes para empezar.">
+          <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Explorar profesionales</button>
+        </EmptyState></div>
+      )}
+      <div className="mt-6 grid gap-5 lg:grid-cols-[380px_1fr]">
+        <ul className="space-y-3" aria-label="Lista de contrataciones">
+          {list.map((c) => (
+            <li key={c.id}>
+              <button
+                type="button"
+                onClick={() => setSelectedId(c.id)}
+                aria-pressed={selected?.id === c.id}
+                className={`w-full rounded-[var(--radius)] border bg-[var(--surface)] p-4 text-left transition ${selected?.id === c.id ? "border-[var(--accent)] shadow-[0_8px_24px_rgba(22,59,92,0.10)]" : "border-[var(--border)]"}`}
+              >
+                <span className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-extrabold text-[var(--text)]">{c.title}</span>
+                  <Chip tone={contractStatus(c.status).tone}>{contractStatus(c.status).label}</Chip>
+                </span>
+                <span className="mt-1 block text-sm text-[var(--dim)]">{c.role === "client" ? c.professionalName : c.clientName} · {money(c.amount)}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+
+        {selected && (
+          <article className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6" aria-label="Detalle de contratación">
+            <h2 className="text-xl font-extrabold text-[var(--text)]">{selected.title}</h2>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              Cliente: {selected.clientName} · Profesional: {selected.professionalName} · Creada el {fmtDate(selected.createdAt)} · Actualizada el {fmtDateTime(selected.updatedAt)}
+            </p>
+            <div className="mt-4 grid gap-3 sm:grid-cols-3">
+              <div className="rounded-xl bg-[var(--surface-2)] p-3.5">
+                <p className="text-xs font-bold text-[var(--faint)]">Importe acordado</p>
+                <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{money(selected.amount)}</p>
+              </div>
+              <div className="rounded-xl bg-[var(--surface-2)] p-3.5">
+                <p className="text-xs font-bold text-[var(--faint)]">Estado</p>
+                <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{contractStatus(selected.status).label}</p>
+              </div>
+              <div className="rounded-xl bg-[var(--surface-2)] p-3.5">
+                <p className="text-xs font-bold text-[var(--faint)]">Tu rol</p>
+                <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{selected.role === "client" ? "Cliente" : "Profesional"}</p>
+              </div>
+            </div>
+            {selected.status !== "pending_payment" && selected.status !== "cancelled" && (
+              <div className="mt-4 rounded-xl border border-[var(--border)] p-4">
+                <h3 className="text-sm font-extrabold text-[var(--text)]">Desglose del pago · KYVA PAY</h3>
+                <dl className="mt-2.5 space-y-1.5 text-sm">
+                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Importe del servicio (cobrado al cliente)</dt><dd className="font-bold text-[var(--text)]">{money(selected.amount)}</dd></div>
+                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Comisión KYVA (5%) — solo se conserva si la contratación se completa</dt><dd className="font-bold text-[var(--text)]">{money(Math.round(selected.amount * 0.05))}</dd></div>
+                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">El profesional recibe (95%), a su cuenta bancaria vía Stripe Connect</dt><dd className="font-bold text-[var(--text)]">{money(selected.amount - Math.round(selected.amount * 0.05))}</dd></div>
+                </dl>
+                <p className="mt-2.5 text-xs leading-relaxed text-[var(--faint)]">Entorno de pruebas: ningún cargo real. El mismo desglose quedó registrado en el comprobante de pago de ambas partes.</p>
+              </div>
+            )}
+            {selected.status === "refund_requested" && (
+              <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[var(--amber)]" role="status">
+                <RotateCcw size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+                Reembolso en revisión por KYVA ADMIN. Si se aprueba, el cliente recibe el 100% del importe de vuelta y KYVA devuelve también su comisión del 5%, porque la comisión solo se conserva en contrataciones completadas. Ambas partes serán notificadas con el desglose.
+              </p>
+            )}
+            {selected.status === "refunded" && (
+              <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[#14704f]" role="status">
+                <BadgeCheck size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+                Reembolso completado (entorno de pruebas): se devolvió el 100% del importe al cliente, se revirtió el 95% del profesional y KYVA devolvió su comisión del 5%. El comprobante conserva la referencia original del pago.
+              </p>
+            )}
+            {selected.scope && (
+              <>
+                <h3 className="mt-5 text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">Alcance contratado</h3>
+                <p className="mt-1.5 whitespace-pre-line text-sm leading-relaxed text-[var(--dim)]">{selected.scope}</p>
+              </>
+            )}
+            <div className="mt-6 flex flex-wrap gap-2">
+              {selected.status === "pending_payment" && selected.role === "client" && (
+                <button type="button" onClick={() => shell.go({ name: "checkout", kind: "contract", contractId: selected.id, title: selected.title, amount: selected.amount })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">
+                  Pagar con KYVA PAY
+                </button>
+              )}
+              {selected.status === "paid" && selected.role === "professional" && (
+                <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "start" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Iniciar el servicio</button>
+              )}
+              {(selected.status === "in_progress" || selected.status === "paid") && selected.role === "professional" && (
+                <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "deliver" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Marcar como entregado</button>
+              )}
+              {selected.status === "delivered" && selected.role === "client" && (
+                <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "complete" })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">Confirmar recepción y completar</button>
+              )}
+              <button type="button" onClick={() => shell.go({ name: "chat" })} className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">
+                <MessageCircle size={15} aria-hidden="true" /> Abrir conversación
+              </button>
+              {(selected.status === "pending_payment" || selected.status === "paid") && (
+                <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "cancel" })} className="rounded-xl px-3 py-2.5 text-sm font-semibold text-[var(--red)]">Cancelar</button>
+              )}
+              {selected.role === "client" && ["paid", "in_progress", "delivered"].includes(selected.status) && (
+                <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "refund" })} className="rounded-xl px-3 py-2.5 text-sm font-semibold text-[var(--amber)]">Solicitar reembolso</button>
+              )}
+              {["paid", "in_progress", "delivered", "completed"].includes(selected.status) && (
+                <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "dispute" })} className="rounded-xl px-3 py-2.5 text-sm font-semibold text-[var(--red)]">Abrir disputa</button>
+              )}
+            </div>
+
+            <WorkspacePanel contractId={selected.id} userId={userId} role={selected.role === "client" ? "client" : "professional"} />
+
+            {selected.status === "completed" && selected.role === "client" && !selected.hasReview && (
+              <form
+                className="mt-7 border-t border-[var(--border)] pt-6"
+                onSubmit={(e) => { e.preventDefault(); sendReview.mutate(selected.id); }}
+              >
+                <h3 className="font-extrabold text-[var(--text)]">Califica al profesional</h3>
+                <p className="mt-1 text-sm text-[var(--dim)]">Tu reseña queda vinculada a esta contratación verificada.</p>
+                <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                  {([
+                    ["quality", "Calidad"],
+                    ["communication", "Comunicación"],
+                    ["professionalism", "Profesionalismo"],
+                    ["punctuality", "Puntualidad"],
+                  ] as const).map(([key, label]) => (
+                    <div key={key} className="flex items-center justify-between gap-3 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5">
+                      <span className="text-sm font-bold text-[var(--text)]">{label}</span>
+                      <span className="inline-flex gap-1" role="group" aria-label={`${label}: ${review[key]} de 5`}>
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <button key={n} type="button" onClick={() => setReview({ ...review, [key]: n })} aria-label={`${label}: ${n} estrellas`} aria-pressed={review[key] === n} className="p-0.5">
+                            <Star size={19} className={n <= review[key] ? "fill-[#e8a33d] text-[#e8a33d]" : "text-[var(--faint)]"} aria-hidden="true" />
+                          </button>
+                        ))}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <label htmlFor="review-comment" className="mt-4 block text-sm font-bold text-[var(--text)]">Comentario</label>
+                <textarea id="review-comment" {...FIELDS.createReview.comment} value={review.comment} onChange={(e) => setReview({ ...review, comment: e.target.value })} rows={3} className={inputCls} placeholder="Cuenta cómo fue tu experiencia…" />
+                <button type="submit" disabled={sendReview.isPending} className="mt-4 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white">Publicar reseña</button>
+              </form>
+            )}
+            {selected.status === "completed" && selected.hasReview && (
+              <p className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-sm font-bold text-[#14704f]"><BadgeCheck size={16} aria-hidden="true" /> Reseña registrada para esta contratación.</p>
+            )}
+          </article>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------- KYVA BOOKING ----------------
+
+export function Bookings({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const data = useQuery({ queryKey: ["bookings", userId], queryFn: () => api.listBookings({ userId }) });
+  const [notice, setNotice] = useState("");
+  const [reschedule, setReschedule] = useState<Record<number, { date: string; time: string }>>({});
+
+  const update = useMutation({
+    mutationFn: async (args: { bookingId: number; action: "confirm" | "cancel" | "reschedule"; date?: string; time?: string }) =>
+      await api.updateBooking({ bookingId: args.bookingId, userId, action: args.action, date: args.date ?? "", time: args.time ?? "" }),
+    onSuccess: () => { setNotice(t("booking.updated")); qc.invalidateQueries({ queryKey: ["bookings", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar la reserva."),
+  });
+
+  const bstatus = (s: string) =>
+    s === "confirmed" ? t("bstatus.confirmed") : s === "cancelled" ? t("bstatus.cancelled") : s === "rescheduled" ? t("bstatus.rescheduled") : s === "completed" ? t("bstatus.completed") : t("bstatus.pending");
+  const list = data.data?.bookings ?? [];
+
+  return (
+    <div className="mx-auto max-w-4xl px-4 py-8">
+      <PageTitle title={t("booking.myTitle")} sub={t("booking.mySub")} />
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      {data.data && list.length === 0 && (
+        <div className="mt-6">
+          <EmptyState title={t("booking.emptyT")} body={t("booking.emptyB")}>
+            <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">{t("cta.explore")}</button>
+          </EmptyState>
+        </div>
+      )}
+      <ul className="mt-6 space-y-3.5">
+        {list.map((b) => {
+          const rs = reschedule[b.id] ?? { date: b.date, time: b.time };
+          return (
+            <li key={b.id} className="glass lift rounded-[24px] p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <p className="flex items-center gap-2 font-extrabold text-[var(--text)]">
+                    <CalendarClock size={16} className="text-[var(--accent)]" aria-hidden="true" />
+                    {b.date} · {b.time} · {b.durationMin} min
+                  </p>
+                  <p className="mt-0.5 text-sm text-[var(--dim)]">
+                    {b.role === "client" ? `${t("booking.withPro")} ${b.professionalName}` : `${t("booking.withClient")} ${b.clientName}`}
+                    {` · ${b.modality === "remoto" ? t("booking.virtual") : t("booking.inPerson")}`}
+                  </p>
+                  {b.note && <p className="mt-1 text-sm text-[var(--dim)]">{b.note}</p>}
+                </div>
+                <Chip tone={b.status === "confirmed" ? "green" : b.status === "cancelled" ? "neutral" : "amber"}>{bstatus(b.status)}</Chip>
+              </div>
+              {b.status !== "cancelled" && b.status !== "completed" && (
+                <div className="mt-3.5 flex flex-wrap items-end gap-2">
+                  {b.role === "professional" && b.status === "pending" && (
+                    <button type="button" disabled={update.isPending} onClick={() => update.mutate({ bookingId: b.id, action: "confirm" })} className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-sm font-bold text-white">{t("booking.confirm")}</button>
+                  )}
+                  <span className="flex items-end gap-1.5">
+                    <span>
+                      <label htmlFor={`rs-date-${b.id}`} className="sr-only">{t("booking.date")}</label>
+                      <input id={`rs-date-${b.id}`} type="date" value={rs.date} onChange={(e) => setReschedule({ ...reschedule, [b.id]: { ...rs, date: e.target.value } })} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm text-[var(--text)]" />
+                    </span>
+                    <span>
+                      <label htmlFor={`rs-time-${b.id}`} className="sr-only">{t("booking.time")}</label>
+                      <input id={`rs-time-${b.id}`} type="time" value={rs.time} onChange={(e) => setReschedule({ ...reschedule, [b.id]: { ...rs, time: e.target.value } })} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm text-[var(--text)]" />
+                    </span>
+                    <button type="button" disabled={update.isPending || !rs.date} onClick={() => update.mutate({ bookingId: b.id, action: "reschedule", date: rs.date, time: rs.time })} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">{t("booking.reschedule")}</button>
+                  </span>
+                  <button type="button" disabled={update.isPending} onClick={() => update.mutate({ bookingId: b.id, action: "cancel" })} className="rounded-lg px-3 py-2 text-sm font-semibold text-[var(--red)]">{t("booking.cancel")}</button>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+// ---------------- KYVA CONNECT ----------------
+
+export function Chat({ shell, conversationId }: { shell: Shell; conversationId?: number }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const convs = useQuery({
+    queryKey: ["conversations", userId],
+    queryFn: () => api.listConversations({ userId }),
+    // Real-time inbox: the conversation list refreshes itself, and every
+    // incoming message also lands as a KYVA notification (server-side).
+    refetchInterval: 4000,
+  });
+  const [activeId, setActiveId] = useState<number | null>(conversationId ?? null);
+  // Mobile: the inbox and the open thread are two full-screen views.
+  const [threadOpen, setThreadOpen] = useState<boolean>(Boolean(conversationId));
+  const [draft, setDraft] = useState("");
+  const [notice, setNotice] = useState("");
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const active = activeId ?? convs.data?.conversations[0]?.id ?? null;
+  const thread = useQuery({
+    queryKey: ["messages", active, userId],
+    queryFn: () => api.getMessages({ conversationId: active!, userId }),
+    enabled: active !== null,
+    // Real-time thread: new messages and read receipts land on their own.
+    refetchInterval: 2500,
+  });
+
+  useEffect(() => {
+    if (conversationId) {
+      setActiveId(conversationId);
+      setThreadOpen(true);
+    }
+  }, [conversationId]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [thread.data?.messages.length, threadOpen]);
+
+  const send = useMutation({
+    mutationFn: async () => await api.sendMessage({ conversationId: active!, senderId: userId, body: draft }),
+    onSuccess: () => {
+      setDraft("");
+      qc.invalidateQueries({ queryKey: ["messages", active, userId] });
+      qc.invalidateQueries({ queryKey: ["conversations", userId] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo enviar el mensaje."),
+  });
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!draft.trim() || active === null) return;
+    setNotice("");
+    send.mutate();
+  };
+
+  const openThread = (id: number) => {
+    setActiveId(id);
+    setThreadOpen(true);
+  };
+
+  const activeConv = convs.data?.conversations.find((c) => c.id === active);
+
+  return (
+    <div className="mx-auto max-w-6xl px-0 sm:px-4 sm:py-8">
+      <div className={`px-4 pt-5 sm:px-0 sm:pt-0 ${threadOpen ? "hidden lg:block" : ""}`}>
+        <PageTitle title="KYVA CONNECT" sub="Mensajería privada entre clientes y profesionales. Los mensajes nuevos llegan en vivo y también como notificación." />
+      </div>
+      {convs.data && convs.data.conversations.length === 0 && (
+        <div className="mt-6 px-4 sm:px-0"><EmptyState title="Sin conversaciones todavía" body="Abre un perfil y toca «Iniciar conversación», o acepta una propuesta: la conversación se crea automáticamente con la contratación.">
+          <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Explorar profesionales</button>
+        </EmptyState></div>
+      )}
+      {convs.data && convs.data.conversations.length > 0 && (
+        <div className="grid overflow-hidden border-[var(--border)] bg-[var(--surface)] sm:mt-6 sm:rounded-[28px] sm:border lg:grid-cols-[330px_1fr] lg:shadow-[0_24px_60px_rgba(16,24,32,0.10)]">
+          {/* INBOX — full screen on mobile, rail on desktop */}
+          <ul
+            className={`max-h-[calc(100dvh-11rem)] divide-y divide-[var(--border)] overflow-y-auto lg:max-h-[600px] lg:border-r lg:border-[var(--border)] ${threadOpen ? "hidden lg:block" : ""}`}
+            aria-label="Conversaciones"
+          >
+            {convs.data.conversations.map((c) => (
+              <li key={c.id}>
+                <button
+                  type="button"
+                  onClick={() => openThread(c.id)}
+                  aria-pressed={active === c.id}
+                  className={`flex w-full items-center gap-3 px-4 py-3.5 text-left transition active:bg-[var(--surface-2)] ${active === c.id ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-2)]"}`}
+                >
+                  <span className="relative shrink-0">
+                    <Avatar name={c.otherName} size={46} src={c.otherAvatarUrl} />
+                    {c.unread > 0 && <span className="absolute -right-1 -top-1 grid h-5 min-w-5 place-items-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-extrabold text-white ring-2 ring-[var(--surface)]">{c.unread}</span>}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-baseline justify-between gap-2">
+                      <span className="truncate text-sm font-extrabold text-[var(--text)]">{c.otherName}</span>
+                      <span className="shrink-0 text-[10px] font-semibold text-[var(--faint)]">{new Date(c.lastAt).toLocaleDateString("es-MX", { day: "numeric", month: "short" })}</span>
+                    </span>
+                    <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>{c.lastMessage || c.otherHeadline || "Conversación iniciada"}</span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+
+          {/* THREAD — immersive full-screen view on mobile */}
+          <div className={`thread-in flex-col lg:flex ${threadOpen ? "flex" : "hidden"} h-[calc(100dvh-8.25rem)] sm:h-[560px] lg:h-[600px]`}>
+            <div className="relative flex items-center gap-2.5 overflow-hidden px-3 py-3 text-white sm:px-5" style={{ background: "linear-gradient(120deg, var(--navy), #1d4e79 65%, var(--accent))" }}>
+              <button
+                type="button"
+                onClick={() => setThreadOpen(false)}
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-white/12 text-white transition hover:bg-white/20 active:scale-90 lg:hidden"
+                aria-label="Volver a conversaciones"
+              >
+                <ArrowLeft size={19} aria-hidden="true" />
+              </button>
+              <Avatar name={thread.data?.otherName ?? activeConv?.otherName ?? "?"} size={40} src={thread.data?.otherAvatarUrl ?? activeConv?.otherAvatarUrl ?? ""} />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[15px] font-extrabold leading-tight">{thread.data?.otherName ?? activeConv?.otherName ?? "Conversación"}</p>
+                <p className="flex items-center gap-1.5 text-[11px] font-semibold text-white/75">
+                  <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#3ddc97] opacity-75" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-[#3ddc97]" />
+                  </span>
+                  {thread.data?.contractId ? "Conversación de una contratación" : "KYVA CONNECT"} · En vivo
+                </p>
+              </div>
+              {thread.data?.contractId && (
+                <button type="button" onClick={() => shell.go({ name: "contracts" })} className="shrink-0 rounded-full bg-white/15 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-white/25">Ver contratación</button>
+              )}
+            </div>
+
+            <div
+              ref={scrollRef}
+              className="flex-1 space-y-2 overflow-y-auto px-3.5 py-4 sm:px-5"
+              style={{ background: "radial-gradient(rgba(36,107,253,0.07) 1px, transparent 1.2px)", backgroundSize: "22px 22px", backgroundColor: "var(--bg)" }}
+            >
+              {thread.isPending && <p className="text-sm text-[var(--dim)]">Cargando mensajes…</p>}
+              {thread.data?.messages.length === 0 && (
+                <div className="grid h-full place-items-center">
+                  <p className="max-w-[240px] text-center text-sm leading-relaxed text-[var(--faint)]">Todavía no hay mensajes. Escribe el primero y la otra parte recibirá una notificación al instante.</p>
+                </div>
+              )}
+              {thread.data?.messages.map((m) => (
+                <div key={m.id} className={`msg-in flex ${m.mine ? "justify-end" : "justify-start"}`}>
+                  <div
+                    className={`max-w-[82%] px-3.5 py-2.5 shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
+                      m.mine
+                        ? "rounded-[20px] rounded-br-md text-white"
+                        : "rounded-[20px] rounded-bl-md border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
+                    }`}
+                    style={m.mine ? { background: "linear-gradient(135deg, var(--accent), #1d4e79)" } : undefined}
+                  >
+                    <p className="whitespace-pre-line text-sm leading-relaxed">{m.body}</p>
+                    <p className={`mt-1 text-right text-[10px] font-semibold ${m.mine ? "text-white/70" : "text-[var(--faint)]"}`}>
+                      {new Date(m.createdAt).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" })}
+                      {m.mine && (m.read ? " · Leído" : " · Enviado")}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 pb-safe sm:px-5">
+              {thread.data && !thread.data.canSend ? (
+                <div className="rounded-2xl bg-[var(--amber-soft)] px-4 py-3.5">
+                  <p className="text-sm font-bold text-[var(--text)]">La mensajería privada requiere {thread.data.needsPlan} activo</p>
+                  <p className="mt-0.5 text-sm text-[var(--dim)]">$50 MXN al mes. Leer la conversación siempre es gratis; la membresía desbloquea escribir y responder.</p>
+                  <button type="button" onClick={() => shell.go({ name: "plans" })} className="mt-2.5 rounded-lg bg-[var(--navy)] px-4 py-2 text-sm font-bold text-white">Activar mi membresía</button>
+                </div>
+              ) : (
+                <form onSubmit={submit} className="flex items-end gap-2">
+                  <label htmlFor="chat-input" className="sr-only">Escribe un mensaje</label>
+                  <input
+                    id="chat-input"
+                    {...FIELDS.sendMessage.body}
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    placeholder="Escribe un mensaje…"
+                    className="min-w-0 flex-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-4.5 py-3 text-sm text-[var(--text)] shadow-inner outline-none transition focus:border-[var(--accent)]"
+                  />
+                  <button type="submit" disabled={send.isPending || !draft.trim()} className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-white shadow-[0_10px_22px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-90 disabled:opacity-40" style={{ background: "linear-gradient(135deg, var(--accent), #1d4e79)" }} aria-label="Enviar mensaje">
+                    <Send size={18} aria-hidden="true" />
+                  </button>
+                </form>
+              )}
+              {notice && <p className="mt-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{notice}</p>}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------- Payments / Wallet ----------------
+
+export function MyPayments({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const payments = useQuery({ queryKey: ["myPayments", userId], queryFn: () => api.myPayments({ userId }) });
+  const rows = payments.data?.payments ?? [];
+  return (
+    <div className="mx-auto max-w-4xl px-4 py-8">
+      <PageTitle title="Mis pagos" sub="Historial de KYVA PAY: contrataciones y membresías, con comprobante y referencia única." />
+      <p className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold text-[var(--amber)]">
+        Entorno de pruebas de KYVA PAY: los pagos listados son registros de prueba; ningún cargo real se ha realizado.
+      </p>
+      {payments.data && rows.length === 0 && (
+        <div className="mt-6"><EmptyState title="Sin pagos registrados" body="Cuando pagues una contratación o actives una membresía, su comprobante aparecerá aquí." /></div>
+      )}
+      <ul className="mt-6 space-y-3">
+        {rows.map((p) => (
+          <li key={p.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+            <span className="grid h-11 w-11 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+              {p.kind === "service" ? <Briefcase size={20} aria-hidden="true" /> : <BadgeCheck size={20} aria-hidden="true" />}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate font-extrabold text-[var(--text)]">
+                {p.kind === "service" ? p.contractTitle || "Pago de servicio" : p.plan === "client" ? "Membresía KYVA CLIENT" : "Membresía KYVA PROFESSIONAL"}
+              </span>
+              <span className="block text-xs text-[var(--faint)]">
+                {p.counterpartyName && `Para ${p.counterpartyName} · `}{fmtDateTime(p.createdAt)} · {p.method === "card" ? "Tarjeta" : "SPEI"} · Ref. {p.reference}
+              </span>
+              {p.kind === "service" && (
+                <span className="block text-xs text-[var(--faint)]">
+                  Reparto: el profesional recibe {money(p.proNetMxn > 0 ? p.proNetMxn : p.amount - Math.round(p.amount * 0.05))} (95%) · Comisión KYVA {money(p.commissionMxn > 0 ? p.commissionMxn : Math.round(p.amount * 0.05))} (5%)
+                </span>
+              )}
+            </span>
+            <span className="text-right">
+              <span className="block font-extrabold text-[var(--text)]">{money(p.amount)}</span>
+              <Chip tone="green">Confirmado (prueba)</Chip>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export function WalletView({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const wallet = useQuery({ queryKey: ["wallet", userId], queryFn: () => api.wallet({ userId }) });
+  const [notice, setNotice] = useState("");
+  const requestPayout = useMutation({
+    mutationFn: async () => await api.requestStripeOnboarding({ userId }),
+    onSuccess: () => { setNotice("Solicitud registrada. Te avisaremos cuando puedas completar tu registro seguro en Stripe."); qc.invalidateQueries({ queryKey: ["wallet", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo registrar la solicitud."),
+  });
+  const [depAmount, setDepAmount] = useState("");
+  const [depMethod, setDepMethod] = useState<"card" | "spei">("card");
+  const [depNotice, setDepNotice] = useState("");
+  const deposit = useMutation({
+    mutationFn: async () => await api.depositWallet({ userId, amount: Number(depAmount || 0), method: depMethod }),
+    onSuccess: (r) => {
+      setDepAmount("");
+      setDepNotice(`Depósito registrado (prueba): se acreditaron ${money(r.netMxn)} a tu wallet. Comprobante ${r.reference}.`);
+      qc.invalidateQueries({ queryKey: ["wallet", userId] });
+      qc.invalidateQueries({ queryKey: ["session", userId] });
+    },
+    onError: (e) => setDepNotice(e instanceof Error ? e.message : "No se pudo registrar el depósito."),
+  });
+  const depGross = Number(depAmount || 0);
+  const depFee = Math.round(depGross * 0.02);
+  const depNet = depGross - depFee;
+  const rows = wallet.data?.received ?? [];
+  const payout = wallet.data?.payout;
+  return (
+    <div className="mx-auto max-w-4xl px-4 py-8">
+      <PageTitle title="KYVA WALLET" sub="Tus ingresos como profesional: pagos recibidos, liquidaciones y comprobantes." />
+      <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-xs font-semibold text-[var(--accent-strong)]">
+        Los saldos de KYVA WALLET son informativos: muestran los pagos registrados con su reparto (95% para ti, 5% de comisión KYVA). KYVA no custodia fondos de los usuarios: las liquidaciones las procesa Stripe Connect.
+      </p>
+      <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="rounded-[var(--radius)] bg-[var(--navy)] p-5 text-white">
+          <p className="text-xs font-bold text-white/60">Tu neto recibido · 95%</p>
+          <p className="mt-1 text-3xl font-extrabold">{money(wallet.data?.totalReceived ?? 0)}</p>
+        </div>
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+          <p className="text-xs font-bold text-[var(--faint)]">Bruto contratado</p>
+          <p className="mt-1 text-3xl font-extrabold text-[var(--text)]">{money(wallet.data?.totalGross ?? 0)}</p>
+        </div>
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+          <p className="text-xs font-bold text-[var(--faint)]">Comisión KYVA · 5%</p>
+          <p className="mt-1 text-3xl font-extrabold text-[var(--text)]">{money(wallet.data?.totalCommission ?? 0)}</p>
+        </div>
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+          <p className="text-xs font-bold text-[var(--faint)]">Contrataciones por cobrar</p>
+          <p className="mt-1 text-3xl font-extrabold text-[var(--text)]">{wallet.data?.pendingContracts ?? 0}</p>
+        </div>
+      </div>
+
+      <section aria-labelledby="wallet-payout-h" className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h2 id="wallet-payout-h" className="text-base font-extrabold text-[var(--text)]">Liquidaciones con Stripe Connect</h2>
+        <dl className="mt-3 space-y-1.5 text-sm">
+          <div className="flex flex-wrap justify-between gap-2"><dt className="text-[var(--dim)]">Proveedor de pagos</dt><dd className="font-bold text-[var(--text)]">{payout?.provider ?? "Stripe Connect"}</dd></div>
+          <div className="flex flex-wrap justify-between gap-2"><dt className="text-[var(--dim)]">Cuenta de la plataforma</dt><dd className="font-bold text-[var(--text)]">{payout?.providerConnected ? "Conectada" : "Sin conectar"}</dd></div>
+          <div className="flex flex-wrap justify-between gap-2"><dt className="text-[var(--dim)]">Cobro real</dt><dd className="font-bold text-[var(--text)]">{payout?.liveCharges ? "Activo" : "Modo de pruebas (sin cargos reales)"}</dd></div>
+          <div className="flex flex-wrap justify-between gap-2"><dt className="text-[var(--dim)]">Tu cuenta de liquidación</dt><dd className="font-bold text-[var(--text)]">{payout?.payoutsEnabled ? "Vinculada y activa" : payout?.requested ? "Solicitud registrada" : "Pendiente de vincular"}</dd></div>
+        </dl>
+        <p className="mt-3 text-xs leading-relaxed text-[var(--faint)]">
+          Tu dinero se liquida a tu propia cuenta mediante Stripe Connect. El registro y tus datos bancarios se capturan siempre en páginas seguras de Stripe: KYVA nunca te pedirá tu tarjeta o tu cuenta bancaria por chat o correo.
+        </p>
+        {!payout?.payoutsEnabled && !payout?.requested && (
+          <button type="button" disabled={requestPayout.isPending} onClick={() => requestPayout.mutate()} className="mt-3 rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
+            Solicitar conexión de cobros
+          </button>
+        )}
+        {notice && <p className="mt-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      </section>
+
+      <section aria-labelledby="wallet-balance-h" className="mt-6 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+        <div className="flex flex-wrap items-center gap-4 px-5 py-5 text-white" style={{ background: "linear-gradient(120deg, var(--navy), #1d4e79 65%, var(--accent))" }}>
+          <span className="grid h-12 w-12 place-items-center rounded-2xl bg-white/15"><Wallet size={22} aria-hidden="true" /></span>
+          <div className="min-w-0 flex-1">
+            <h2 id="wallet-balance-h" className="text-xs font-bold uppercase tracking-wide text-white/70">Saldo en tu KYVA WALLET</h2>
+            <p className="mt-0.5 text-3xl font-extrabold">{money(wallet.data?.balance ?? 0)}</p>
+          </div>
+          <p className="max-w-[240px] text-[11px] font-medium leading-relaxed text-white/70">Saldo informativo en entorno de pruebas. KYVA no custodia fondos: las liquidaciones reales las procesa Stripe Connect.</p>
+        </div>
+        <form
+          className="grid gap-4 p-5 sm:grid-cols-[1fr_170px]"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (depGross < 50) { setDepNotice("El depósito mínimo es de $50 MXN."); return; }
+            setDepNotice("");
+            deposit.mutate();
+          }}
+        >
+          <div>
+            <label htmlFor="dep-amount" className={labelCls}>Meter dinero a mi wallet (MXN)</label>
+            <input id="dep-amount" {...FIELDS.depositWallet.amount} type="number" inputMode="numeric" value={depAmount} onChange={(e) => setDepAmount(e.target.value)} placeholder="Ej. 1000" className={inputCls} />
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Al depositar se cobra un cargo por depósito del 2% para KYVA. El resto se acredita íntegro a tu saldo.</p>
+          </div>
+          <div>
+            <label htmlFor="dep-method" className={labelCls}>Método</label>
+            <select id="dep-method" value={depMethod} onChange={(e) => setDepMethod(e.target.value as "card" | "spei")} className={inputCls}>
+              <option value="card">Tarjeta</option>
+              <option value="spei">SPEI</option>
+            </select>
+          </div>
+          {depGross > 0 && (
+            <dl className="space-y-1.5 rounded-2xl bg-[var(--surface-2)] p-4 text-sm sm:col-span-2">
+              <div className="flex justify-between gap-2"><dt className="text-[var(--dim)]">Depósito</dt><dd className="font-bold text-[var(--text)]">{money(depGross)}</dd></div>
+              <div className="flex justify-between gap-2"><dt className="text-[var(--dim)]">Cargo por depósito KYVA · 2%</dt><dd className="font-bold text-[var(--text)]">−{money(depFee)}</dd></div>
+              <div className="flex justify-between gap-2 border-t border-[var(--border)] pt-1.5"><dt className="font-bold text-[var(--text)]">Se acredita a tu wallet</dt><dd className="font-extrabold text-[var(--accent-strong)]">{money(depNet)}</dd></div>
+            </dl>
+          )}
+          <div className="sm:col-span-2">
+            <button type="submit" disabled={deposit.isPending || depGross < 50} className="rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-40">{deposit.isPending ? "Registrando…" : "Depositar a mi wallet"}</button>
+            {depNotice && <p className="mt-2.5 text-sm font-semibold text-[var(--accent-strong)]" role="status">{depNotice}</p>}
+          </div>
+        </form>
+        {(wallet.data?.deposits.length ?? 0) > 0 && (
+          <div className="border-t border-[var(--border)] px-5 py-4">
+            <h3 className="text-sm font-extrabold text-[var(--text)]">Mis depósitos {wallet.data && wallet.data.totalDepositFees > 0 ? `· cargos 2% acumulados: ${money(wallet.data.totalDepositFees)}` : ""}</h3>
+            <ul className="mt-3 space-y-2">
+              {wallet.data?.deposits.map((d) => (
+                <li key={d.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5 text-sm">
+                  <span className="text-[var(--dim)]">{fmtDateTime(d.createdAt)} · {d.method === "card" ? "Tarjeta" : "SPEI"} · Ref. {d.reference}</span>
+                  <span className="font-bold text-[var(--text)]">+{money(d.netMxn)} <span className="font-semibold text-[var(--faint)]">(depósito {money(d.grossMxn)} − 2% {money(d.feeMxn)})</span></span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
+
+      <h2 className="mt-8 text-lg font-extrabold text-[var(--text)]">Pagos recibidos y liquidaciones</h2>
+      {wallet.data && rows.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">Aún no recibes pagos. Cuando un cliente pague una contratación tuya con KYVA PAY, la liquidación aparecerá aquí.</p>}
+      <ul className="mt-4 space-y-3">
+        {rows.map((p) => (
+          <li key={p.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+            <span className="grid h-11 w-11 place-items-center rounded-xl bg-[var(--green-soft)] text-[#14704f]"><TrendingUp size={20} aria-hidden="true" /></span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate font-extrabold text-[var(--text)]">{p.contractTitle || "Servicio"}</span>
+              <span className="block text-xs text-[var(--faint)]">Cliente: {p.clientName} · {fmtDateTime(p.createdAt)} · {p.method === "card" ? "Tarjeta" : "SPEI"} · Ref. {p.reference}</span>
+              <span className="block text-xs text-[var(--faint)]">Bruto {money(p.amount)} · Comisión KYVA 5%: −{money(p.commissionMxn)}</span>
+            </span>
+            <span className="text-right">
+              <span className="block font-extrabold text-[var(--text)]">+{money(p.proNetMxn)}</span>
+              <Chip tone="green">Neto 95% (prueba)</Chip>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// ---------------- Favorites / Notifications ----------------
+
+export function Favorites({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const favs = useQuery({ queryKey: ["favorites", userId], queryFn: () => api.listFavorites({ userId }) });
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8">
+      <PageTitle title="Favoritos" sub="Profesionales que guardaste para contratarlos cuando los necesites." />
+      {favs.data && favs.data.professionals.length === 0 && (
+        <div className="mt-6"><EmptyState title="Sin favoritos todavía" body="Toca «Guardar favorito» en cualquier perfil profesional y aparecerá aquí.">
+          <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Explorar profesionales</button>
+        </EmptyState></div>
+      )}
+      <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {favs.data?.professionals.map((p) => (
+          <button key={p.id} type="button" onClick={() => shell.go({ name: "professional", profileId: p.id })} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5 text-left transition hover:border-[var(--accent)]" aria-label={`Ver perfil de ${p.businessName || p.ownerName}`}>
+            <span className="flex items-center gap-3">
+              <Avatar name={p.businessName || p.ownerName} size={48} />
+              <span className="min-w-0">
+                <span className="block truncate font-extrabold text-[var(--text)]">{p.businessName || p.ownerName}</span>
+                <span className="block truncate text-sm text-[var(--dim)]">{p.headline}</span>
+              </span>
+              <Heart size={18} className="ml-auto shrink-0 fill-[var(--red)] text-[var(--red)]" aria-hidden="true" />
+            </span>
+            <span className="mt-3 block"><RatingSummary profile={p} /></span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function Notifications({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const notifs = useQuery({
+    queryKey: ["notifications", userId],
+    queryFn: () => api.listNotifications({ userId }),
+    // Live notification center: new events appear without a reload.
+    refetchInterval: 8000,
+  });
+  const mark = useMutation({
+    mutationFn: async () => await api.markNotificationsRead({ userId }),
+    onSuccess: () => qc.invalidateQueries(),
+  });
+  const iconFor = (kind: string) =>
+    kind === "payment" ? <Wallet size={18} aria-hidden="true" /> :
+    kind === "message" ? <MessageCircle size={18} aria-hidden="true" /> :
+    kind === "verification" ? <ShieldCheck size={18} aria-hidden="true" /> :
+    kind === "review" ? <Star size={18} aria-hidden="true" /> :
+    <Bell size={18} aria-hidden="true" />;
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-8">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <PageTitle title="Notificaciones" sub="Propuestas, mensajes, pagos, verificaciones y tu membresía." />
+        <button type="button" disabled={mark.isPending} onClick={() => mark.mutate()} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Marcar todo como leído</button>
+      </div>
+      {notifs.data && notifs.data.notifications.length === 0 && (
+        <div className="mt-6"><EmptyState title="Sin notificaciones" body="Aquí verás nuevas propuestas, mensajes, pagos confirmados y avisos de tu membresía." /></div>
+      )}
+      <ul className="mt-6 space-y-2.5">
+        {notifs.data?.notifications.map((n) => (
+          <li key={n.id} className={`flex items-start gap-3 rounded-[var(--radius)] border p-4 ${n.read ? "border-[var(--border)] bg-[var(--surface)]" : "border-[var(--accent)] bg-[var(--accent-soft)]"}`}>
+            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--accent)]">{iconFor(n.kind)}</span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-semibold leading-relaxed text-[var(--text)]">{n.text}</span>
+              <span className="mt-0.5 block text-xs text-[var(--faint)]">{fmtDateTime(n.createdAt)}</span>
+            </span>
+            {!n.read && <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--accent)]" aria-label="No leída" />}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// ---------------- Membership ----------------
+
+export function Membership({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const payments = useQuery({ queryKey: ["myPayments", userId], queryFn: () => api.myPayments({ userId }) });
+  const [notice, setNotice] = useState("");
+  const cancel = useMutation({
+    mutationFn: async (subscriptionId: number) => await api.cancelSubscription({ userId, subscriptionId }),
+    onSuccess: () => { setNotice("Membresía cancelada. Seguirá activa hasta el fin del periodo pagado."); qc.invalidateQueries(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo cancelar."),
+  });
+  const subPayments = (payments.data?.payments ?? []).filter((p) => p.kind === "subscription");
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-8">
+      <PageTitle title="Mi membresía" sub="Administra KYVA CLIENT y KYVA PROFESSIONAL: vigencia, renovación y cancelación." />
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      <div className="mt-6 space-y-4">
+        {(["client", "professional"] as const).map((plan) => {
+          const sub = shell.subscriptions.find((s) => s.plan === plan);
+          const name = plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL";
+          return (
+            <div key={plan} className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-sm font-extrabold tracking-[0.18em] text-[var(--accent)]">{name}</p>
+                {sub ? (
+                  <Chip tone={sub.status === "active" ? "green" : "amber"}>{sub.status === "active" ? "Activa" : sub.status === "cancelled" ? "Cancelada (vigente hasta el fin del periodo)" : "Pago pendiente"}</Chip>
+                ) : (
+                  <Chip>Sin membresía</Chip>
+                )}
+              </div>
+              {sub ? (
+                <>
+                  <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-3">
+                    <div><dt className="font-bold text-[var(--faint)]">Precio</dt><dd className="font-extrabold text-[var(--text)]">$50 MXN / mes</dd></div>
+                    <div><dt className="font-bold text-[var(--faint)]">Inicio</dt><dd className="font-semibold text-[var(--text)]">{fmtDate(sub.startedAt)}</dd></div>
+                    <div><dt className="font-bold text-[var(--faint)]">Vigente hasta</dt><dd className="font-semibold text-[var(--text)]">{fmtDate(sub.currentPeriodEnd)}</dd></div>
+                  </dl>
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {sub.status === "active" && (
+                      <button type="button" disabled={cancel.isPending} onClick={() => cancel.mutate(sub.id)} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--red)]">Cancelar membresía</button>
+                    )}
+                    {sub.status === "cancelled" && (
+                      <button type="button" onClick={() => shell.go({ name: "checkout", kind: "plan", plan, title: name, amount: 50 })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Reactivar</button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="mt-3 text-sm text-[var(--dim)]">Actívala por $50 MXN al mes y desbloquea la mensajería privada y tus herramientas de gestión.</p>
+                  <button type="button" onClick={() => shell.go({ name: "checkout", kind: "plan", plan, title: name, amount: 50 })} className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Activar {name}</button>
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {/* Role switching — the rule, stated where the memberships live.
+          The button goes through the same gated switch as the header:
+          with a paid membership on the current role only, the dialog
+          with the two options opens before anything changes. */}
+      <div className="mt-8 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+        <h2 className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+          <ArrowLeftRight size={19} className="text-[var(--accent)]" aria-hidden="true" /> Cambiar de rol
+        </h2>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+          Tu membresía es por rol y <strong className="font-bold text-[var(--text)]">no se transfiere</strong>. Si tienes pagada
+          la membresía de tu rol actual y quieres usar el otro rol, KYVA te mostrará dos opciones antes de cambiar:
+          pagar también la membresía del otro rol y conservar todo, o cambiar gratis borrando de forma permanente
+          los datos de tu rol anterior (perfil y servicios de proveedor, o tus solicitudes abiertas como cliente),
+          que <strong className="font-bold text-[var(--text)]">no podrán recuperarse</strong>. Si tienes ambas membresías — o ninguna — el cambio es libre e inmediato.
+        </p>
+        <button
+          type="button"
+          onClick={() => shell.setMode(shell.mode === "professional" ? "client" : "professional")}
+          className="mt-4 inline-flex items-center gap-2 rounded-xl bg-[var(--navy)] px-5 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99]"
+        >
+          <ArrowLeftRight size={16} aria-hidden="true" />
+          {shell.mode === "professional" ? "Usar KYVA como cliente" : "Usar KYVA como profesional"}
+        </button>
+      </div>
+      <h2 className="mt-8 text-lg font-extrabold text-[var(--text)]">Historial de membresías</h2>
+      {subPayments.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin cargos de membresía registrados.</p>}
+      <ul className="mt-3 space-y-2.5">
+        {subPayments.map((p) => (
+          <li key={p.id} className="flex items-center justify-between gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm">
+            <span className="font-semibold text-[var(--text)]">{p.plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL"} · {fmtDate(p.createdAt)} · Ref. {p.reference}</span>
+            <span className="font-extrabold text-[var(--text)]">{money(p.amount)}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// ---------------- KYVA PAY checkout ----------------
+
+export function Checkout({ shell, kind, contractId, plan, title, amount }: {
+  shell: Shell;
+  kind: "contract" | "plan";
+  contractId?: number;
+  plan?: "client" | "professional";
+  title: string;
+  amount: number;
+}) {
+  const userId = shell.user!.id;
+  const contracts = useQuery({ queryKey: ["contracts", userId], queryFn: () => api.listContracts({ userId }), enabled: kind === "contract" });
+  const contract = contracts.data?.contracts.find((c) => c.id === contractId);
+  const total = kind === "contract" ? (contract?.amount ?? 0) : amount;
+  const displayTitle = kind === "contract" ? (contract?.title ?? title) : title;
+  const [method, setMethod] = useState<"card" | "spei">("card");
+  const [card, setCard] = useState({ number: "", name: "", expiry: "", cvc: "" });
+  const [done, setDone] = useState<{ reference: string } | null>(null);
+  const [error, setError] = useState("");
+
+  const payContract = useMutation({
+    mutationFn: async () => await api.payContract({ contractId: contractId!, userId, method }),
+    onSuccess: (r) => setDone({ reference: r.reference }),
+    onError: (e) => setError(e instanceof Error ? e.message : "El pago no pudo procesarse."),
+  });
+  const subscribe = useMutation({
+    mutationFn: async () => await api.subscribe({ userId, plan: plan!, method }),
+    onSuccess: (r) => setDone({ reference: r.reference }),
+    onError: (e) => setError(e instanceof Error ? e.message : "La activación no pudo procesarse."),
+  });
+
+  if (done) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-12">
+        <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+          <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[var(--green-soft)] text-[var(--green)]"><Check size={28} aria-hidden="true" /></span>
+          <h1 className="mt-4 text-2xl font-extrabold text-[var(--text)]">{kind === "contract" ? "Pago confirmado" : "Membresía activa"}</h1>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+            {kind === "contract"
+              ? "El pago quedó registrado con KYVA PAY y el profesional fue notificado. Tu comprobante está en Mis pagos."
+              : "Tu membresía quedó activa por 30 días. El comprobante está en Mis pagos y la vigencia en Mi membresía."}
+          </p>
+          <p className="mt-3 text-sm font-bold text-[var(--text)]">Referencia: {done.reference}</p>
+          <p className="mt-1 text-xs text-[var(--faint)]">Operación registrada en el entorno de pruebas de KYVA PAY: no se realizó ningún cargo real.</p>
+          <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+            {kind === "contract" ? (
+              <button type="button" onClick={() => shell.go({ name: "contracts" })} className="rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white">Ver mi contratación</button>
+            ) : (
+              <button type="button" onClick={() => shell.go({ name: "dashboard" })} className="rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white">Ir a mi panel</button>
+            )}
+            <button type="button" onClick={() => shell.go({ name: "payments" })} className="rounded-xl border border-[var(--border)] px-5 py-3 text-sm font-bold text-[var(--text)]">Ver comprobante</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const busy = payContract.isPending || subscribe.isPending;
+  return (
+    <div className="mx-auto max-w-xl px-4 py-8">
+      <PageTitle title="KYVA PAY" sub="Pago seguro dentro de KYVA, sin salir de la plataforma." />
+      <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">
+        <ShieldCheck size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+        KYVA PAY procesa este pago con Stripe Connect. La activación del cobro en vivo es el paso final del despliegue y depende de las llaves de producción de la cuenta del propietario: hasta ese momento la operación se registra con su comprobante y ningún cargo es real. KYVA nunca guarda números de tarjeta ni de cuenta bancaria.
+      </p>
+      <div className="mt-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+        <div className="flex items-start justify-between gap-3 border-b border-[var(--border)] pb-4">
+          <div>
+            <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{kind === "contract" ? "Servicio contratado" : "Membresía"}</p>
+            <p className="mt-1 font-extrabold text-[var(--text)]">{displayTitle}</p>
+            {kind === "contract" && contract && <p className="text-sm text-[var(--dim)]">Profesional: {contract.professionalName}</p>}
+            {kind === "plan" && <p className="text-sm text-[var(--dim)]">Renovación mensual · Cancela cuando quieras</p>}
+          </div>
+          <p className="text-2xl font-extrabold text-[var(--text)]">{money(total)}</p>
+        </div>
+        <dl className="space-y-1.5 py-4 text-sm">
+          <div className="flex justify-between"><dt className="text-[var(--dim)]">{kind === "contract" ? "Precio del servicio" : "Membresía mensual"}</dt><dd className="font-bold text-[var(--text)]">{money(total)}</dd></div>
+          {kind === "contract" ? (
+            <>
+              <div className="flex justify-between"><dt className="text-[var(--dim)]">El profesional recibe (95%)</dt><dd className="font-bold text-[var(--text)]">{money(total - Math.round(total * 0.05))}</dd></div>
+              <div className="flex justify-between"><dt className="text-[var(--dim)]">Comisión KYVA (5%, vía Stripe Connect)</dt><dd className="font-bold text-[var(--text)]">{money(Math.round(total * 0.05))}</dd></div>
+            </>
+          ) : (
+            <div className="flex justify-between"><dt className="text-[var(--dim)]">Destino</dt><dd className="font-bold text-[var(--text)]">Íntegra a KYVA, sin reparto</dd></div>
+          )}
+          <div className="flex justify-between border-t border-[var(--border)] pt-2"><dt className="font-extrabold text-[var(--text)]">Total a pagar</dt><dd className="font-extrabold text-[var(--text)]">{money(total)}</dd></div>
+        </dl>
+
+        <div className="grid grid-cols-2 gap-2" role="group" aria-label="Método de pago">
+          <button type="button" onClick={() => setMethod("card")} aria-pressed={method === "card"} className={`inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-sm font-bold ${method === "card" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
+            <CreditCard size={17} aria-hidden="true" /> Tarjeta
+          </button>
+          <button type="button" onClick={() => setMethod("spei")} aria-pressed={method === "spei"} className={`inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-sm font-bold ${method === "spei" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
+            <Landmark size={17} aria-hidden="true" /> SPEI
+          </button>
+        </div>
+
+        <form
+          className="mt-4 grid gap-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setError("");
+            if (method === "card" && (card.number.replace(/\s/g, "").length < 12 || !card.name.trim())) {
+              setError("Revisa los datos de la tarjeta.");
+              return;
+            }
+            if (kind === "contract") payContract.mutate(); else subscribe.mutate();
+          }}
+        >
+          {method === "card" ? (
+            <>
+              <div>
+                <label htmlFor="cc-number" className={labelCls}>Número de tarjeta</label>
+                <input id="cc-number" value={card.number} onChange={(e) => setCard({ ...card, number: e.target.value })} maxLength={23} inputMode="numeric" className={inputCls} autoComplete="cc-number" placeholder="1234 5678 9012 3456" />
+              </div>
+              <div>
+                <label htmlFor="cc-name" className={labelCls}>Nombre en la tarjeta</label>
+                <input id="cc-name" value={card.name} onChange={(e) => setCard({ ...card, name: e.target.value })} maxLength={60} className={inputCls} autoComplete="cc-name" placeholder="Como aparece en el plástico" />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="cc-exp" className={labelCls}>Vencimiento</label>
+                  <input id="cc-exp" value={card.expiry} onChange={(e) => setCard({ ...card, expiry: e.target.value })} maxLength={5} className={inputCls} autoComplete="cc-exp" placeholder="MM/AA" />
+                </div>
+                <div>
+                  <label htmlFor="cc-cvc" className={labelCls}>CVC</label>
+                  <input id="cc-cvc" value={card.cvc} onChange={(e) => setCard({ ...card, cvc: e.target.value })} maxLength={4} inputMode="numeric" className={inputCls} autoComplete="cc-csc" placeholder="123" />
+                </div>
+              </div>
+            </>
+          ) : (
+            <p className="rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm text-[var(--dim)]">
+              Al confirmar generaremos tu referencia SPEI de prueba. En producción, KYVA PAY mostrará la CLABE y confirmará la transferencia por webhook del proveedor antes de marcar el pago.
+            </p>
+          )}
+          {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+          <button type="submit" disabled={busy || (kind === "contract" && !contract)} className="mt-1 rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
+            {busy ? "Procesando…" : `Pagar ${money(total)}`}
+          </button>
+          <p className="text-center text-xs text-[var(--faint)]">Identificador único por operación y validación en servidor contra pagos duplicados.</p>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Professional profile editor ----------------
+
+export function ProfileEdit({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
+  const myServices = useQuery({ queryKey: ["myServices", userId], queryFn: () => api.myServices({ userId }) });
+  const myReviews = useQuery({ queryKey: ["myReviews", userId], queryFn: () => api.myReviews({ userId }) });
+  const p = shell.profile;
+  const [form, setForm] = useState({
+    businessName: p?.businessName ?? "",
+    headline: p?.headline ?? "",
+    category: p?.category ?? "",
+    specialties: p?.specialties.join(", ") ?? "",
+    bio: p?.bio ?? "",
+    location: p?.location ?? shell.user!.location ?? "",
+    modality: (p?.modality ?? "ambos") as "presencial" | "remoto" | "ambos",
+    priceFrom: p ? String(p.priceFrom) : "",
+    yearsExperience: p ? String(p.yearsExperience) : "",
+    availableToday: p?.availableToday ?? false,
+    availabilityStatus: (p?.availabilityStatus ?? "disponible") as "disponible" | "ocupado" | "no_disponible" | "pronto",
+    responseTime: p?.responseTime ?? "",
+    socialLinks: p?.socialLinks ?? "",
+  });
+  const [svc, setSvc] = useState({ title: "", description: "", price: "", deliveryTime: "" });
+  const [notice, setNotice] = useState("");
+  const [responseDraft, setResponseDraft] = useState<Record<number, string>>({});
+
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.saveProfile({
+        userId,
+        businessName: form.businessName,
+        headline: form.headline,
+        category: form.category,
+        specialties: form.specialties,
+        bio: form.bio,
+        location: form.location,
+        modality: form.modality,
+        priceFrom: Number(form.priceFrom || 0),
+        yearsExperience: Number(form.yearsExperience || 0),
+        availableToday: form.availableToday,
+        availabilityStatus: form.availabilityStatus,
+        responseTime: form.responseTime,
+        socialLinks: form.socialLinks,
+      }),
+    onSuccess: () => { setNotice("Perfil guardado. Ya aparece actualizado en el marketplace."); qc.invalidateQueries(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar el perfil."),
+  });
+  const addService = useMutation({
+    mutationFn: async () => await api.createService({ userId, title: svc.title, description: svc.description, price: Number(svc.price || 0), deliveryTime: svc.deliveryTime }),
+    onSuccess: () => { setSvc({ title: "", description: "", price: "", deliveryTime: "" }); setNotice("Servicio publicado en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo publicar el servicio."),
+  });
+  const toggleService = useMutation({
+    mutationFn: async (args: { serviceId: number; active: boolean }) => await api.setServiceActive({ userId, serviceId: args.serviceId, active: args.active }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["myServices", userId] }),
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar el servicio."),
+  });
+  const respond = useMutation({
+    mutationFn: async (args: { reviewId: number; response: string }) => await api.respondReview({ reviewId: args.reviewId, userId, response: args.response }),
+    onSuccess: () => { setNotice("Respuesta publicada en la reseña."); qc.invalidateQueries({ queryKey: ["myReviews", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo responder."),
+  });
+  const uploadAvatarMut = useMutation({
+    mutationFn: async (img: { dataBase64: string; mimeType: string }) => await api.uploadAvatar({ userId, dataBase64: img.dataBase64, mimeType: img.mimeType }),
+    onSuccess: () => { setNotice("Foto de perfil actualizada. Ya aparece en tu cuenta, tus tarjetas y el chat."); qc.invalidateQueries(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo subir la foto."),
+  });
+  const uploadBannerMut = useMutation({
+    mutationFn: async (img: { dataBase64: string; mimeType: string }) => await api.uploadBanner({ userId, dataBase64: img.dataBase64, mimeType: img.mimeType }),
+    onSuccess: () => { setNotice("Banner actualizado. Es la portada de tu perfil público."); qc.invalidateQueries(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo subir el banner."),
+  });
+  const pickImage = async (file: File | undefined, mut: { mutate: (img: { dataBase64: string; mimeType: string }) => void }) => {
+    if (!file) return;
+    try {
+      const img = await fileToBase64(file);
+      mut.mutate({ dataBase64: img.dataBase64, mimeType: img.mimeType });
+    } catch {
+      setNotice("No se pudo leer la imagen. Prueba con un JPG, PNG o WebP.");
+    }
+  };
+
+  const isCompany = shell.user!.accountType === "company";
+  return (
+    <div className="mx-auto max-w-4xl px-4 py-8">
+      <PageTitle title={isCompany ? (p ? "Perfil de empresa" : "Crea el perfil de tu empresa") : (p ? "Mi perfil profesional" : "Crea tu perfil profesional")} sub="Así te verán los clientes en el marketplace. La información pública siempre es visible gratis." />
+      {p && <div className="mt-4"><VerifiedBadges profile={p} /></div>}
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+
+      <section aria-labelledby="pe-media-h" className="mt-6 overflow-hidden rounded-3xl border border-[var(--border)] bg-[var(--surface)]">
+        <div className="relative h-36 sm:h-44">
+          {p?.bannerUrl ? (
+            <img src={p.bannerUrl} alt="" className="absolute inset-0 h-full w-full object-cover" />
+          ) : (
+            <div className="absolute inset-0" style={{ background: "linear-gradient(120deg, var(--navy), #1d4e79 60%, var(--accent))" }} aria-hidden="true" />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-transparent" aria-hidden="true" />
+          <span className="absolute bottom-3 left-5 rounded-full ring-4 ring-white/70">
+            <Avatar name={shell.user!.name} size={56} src={shell.user!.avatarUrl} />
+          </span>
+          <span className="absolute bottom-3.5 left-24 min-w-0 pr-4">
+            <span id="pe-media-h" className="block truncate text-base font-extrabold text-white">{shell.user!.name}</span>
+            <span className="block text-xs font-medium text-white/75">Tu foto y tu banner se ven en todo KYVA</span>
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-2.5 p-5">
+          <label className={`inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 ${uploadAvatarMut.isPending ? "pointer-events-none opacity-50" : ""}`}>
+            <Camera size={16} aria-hidden="true" /> {uploadAvatarMut.isPending ? "Subiendo foto…" : "Cambiar foto de perfil"}
+            <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" aria-label="Subir foto de perfil" onChange={(e) => { void pickImage(e.target.files?.[0], uploadAvatarMut); e.target.value = ""; }} />
+          </label>
+          {p ? (
+            <label className={`inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)] ${uploadBannerMut.isPending ? "pointer-events-none opacity-50" : ""}`}>
+              <ImagePlus size={16} aria-hidden="true" /> {uploadBannerMut.isPending ? "Subiendo banner…" : p.bannerUrl ? "Cambiar banner" : "Agregar banner"}
+              <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" aria-label="Subir banner del perfil" onChange={(e) => { void pickImage(e.target.files?.[0], uploadBannerMut); e.target.value = ""; }} />
+            </label>
+          ) : (
+            <p className="self-center text-xs font-medium text-[var(--faint)]">Guarda primero tu perfil profesional para poder agregar un banner.</p>
+          )}
+          <p className="w-full text-xs text-[var(--faint)]">Imágenes JPG, PNG o WebP de hasta 6 MB. La foto aparece en tu cuenta, tus tarjetas y KYVA CONNECT; el banner es la portada de tu perfil público. Para que se vea bien en tu publicación: foto cuadrada de 800×800 o mayor, y banner de 1600×1000 o mayor — se muestra recortado y centrado (16:10 en las tarjetas, panorámico en tu perfil), así que deja lo importante en el centro de la imagen.</p>
+        </div>
+      </section>
+
+      <form
+        className="mt-6 grid gap-4 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (isCompany && !form.businessName.trim()) { setNotice("Indica el nombre de tu empresa: es el nombre que verán los clientes en el marketplace."); return; }
+          if (form.headline.trim().length < 5 || !form.category) { setNotice("Completa tu titular profesional (mínimo 5 caracteres) y elige una categoría."); return; }
+          save.mutate();
+        }}
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label htmlFor="pe-business" className={labelCls}>{isCompany ? "Nombre de la empresa" : "Nombre comercial"}</label>
+            <input id="pe-business" {...FIELDS.saveProfile.businessName} value={form.businessName} onChange={(e) => setForm({ ...form, businessName: e.target.value })} placeholder="Ej. Robles & Asociados" className={inputCls} />
+            {isCompany && <p className="mt-1 text-xs text-[var(--faint)]">Es el nombre que verán los clientes en el marketplace, con el distintivo de Empresa.</p>}
+          </div>
+          <div>
+            <label htmlFor="pe-category" className={labelCls}>Categoría</label>
+            <select id="pe-category" value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className={inputCls}>
+              <option value="">Elige una categoría…</option>
+              {boot.data?.categories.map((c) => <option key={c.id} value={c.name}>{c.name}</option>)}
+            </select>
+          </div>
+        </div>
+        <div>
+          <label htmlFor="pe-headline" className={labelCls}>Titular profesional</label>
+          <input id="pe-headline" {...FIELDS.saveProfile.headline} value={form.headline} onChange={(e) => setForm({ ...form, headline: e.target.value })} placeholder="Ej. Abogada familiar y de arrendamiento" className={inputCls} />
+        </div>
+        <div>
+          <label htmlFor="pe-specialties" className={labelCls}>Especialidades (separadas por comas)</label>
+          <input id="pe-specialties" {...FIELDS.saveProfile.specialties} value={form.specialties} onChange={(e) => setForm({ ...form, specialties: e.target.value })} placeholder="Ej. Derecho familiar, Arrendamiento, Contratos" className={inputCls} />
+        </div>
+        <div>
+          <label htmlFor="pe-bio" className={labelCls}>Descripción</label>
+          <textarea id="pe-bio" {...FIELDS.saveProfile.bio} value={form.bio} onChange={(e) => setForm({ ...form, bio: e.target.value })} rows={4} className={inputCls} placeholder="Tu experiencia, tu forma de trabajar y qué pueden esperar tus clientes…" />
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label htmlFor="pe-location" className={labelCls}>Ubicación</label>
+            <input id="pe-location" {...FIELDS.saveProfile.location} value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} placeholder="Ciudad, Estado" className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="pe-modality" className={labelCls}>Modalidad de atención</label>
+            <select id="pe-modality" value={form.modality} onChange={(e) => setForm({ ...form, modality: e.target.value as typeof form.modality })} className={inputCls}>
+              <option value="ambos">Presencial y remoto</option>
+              <option value="presencial">Presencial</option>
+              <option value="remoto">Remoto / en línea</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="pe-price" className={labelCls}>Precio desde (MXN)</label>
+            <input id="pe-price" {...FIELDS.saveProfile.priceFrom} type="number" inputMode="numeric" value={form.priceFrom} onChange={(e) => setForm({ ...form, priceFrom: e.target.value })} className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="pe-years" className={labelCls}>Años de experiencia</label>
+            <input id="pe-years" {...FIELDS.saveProfile.yearsExperience} type="number" inputMode="numeric" value={form.yearsExperience} onChange={(e) => setForm({ ...form, yearsExperience: e.target.value })} className={inputCls} />
+          </div>
+        </div>
+        <div>
+          <label htmlFor="pe-social" className={labelCls}>Redes y contacto público (opcional)</label>
+          <input id="pe-social" {...FIELDS.saveProfile.socialLinks} value={form.socialLinks} onChange={(e) => setForm({ ...form, socialLinks: e.target.value })} placeholder="Ej. instagram.com/tunegocio · WhatsApp 55 1234 5678" className={inputCls} />
+          <p className="mt-1 text-xs text-[var(--faint)]">Tú decides si muestras medios de contacto externos en tu perfil público.</p>
+        </div>
+        <label className="flex cursor-pointer items-center gap-2.5 text-sm font-semibold text-[var(--text)]">
+          <input type="checkbox" checked={form.availableToday} onChange={(e) => setForm({ ...form, availableToday: e.target.checked })} className="h-5 w-5 accent-[#246bfd]" />
+          Tengo disponibilidad hoy (solo actívalo si realmente puedes atender hoy)
+        </label>
+        <fieldset className="rounded-2xl border border-[var(--border)] p-4">
+          <legend className="px-1 text-sm font-extrabold text-[var(--text)]">KYVA LIVE · {t("live.title")}</legend>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="pe-avail" className={labelCls}>{t("live.status")}</label>
+              <select id="pe-avail" value={form.availabilityStatus} onChange={(e) => setForm({ ...form, availabilityStatus: e.target.value as typeof form.availabilityStatus })} className={inputCls}>
+                <option value="disponible">{t("live.available")}</option>
+                <option value="ocupado">{t("live.busy")}</option>
+                <option value="no_disponible">{t("live.unavailable")}</option>
+                <option value="pronto">{t("live.soon")}</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="pe-response" className={labelCls}>{t("live.responseTime")}</label>
+              <input id="pe-response" {...FIELDS.saveProfile.responseTime} value={form.responseTime} onChange={(e) => setForm({ ...form, responseTime: e.target.value })} placeholder="Ej. 1 h" className={inputCls} />
+              <p className="mt-1 text-xs text-[var(--faint)]">{t("live.responseHint")}</p>
+            </div>
+          </div>
+        </fieldset>
+        <div className="flex flex-wrap gap-2.5">
+          <button type="submit" disabled={save.isPending} className="rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white">{save.isPending ? "Guardando…" : "Guardar perfil"}</button>
+          {p && (
+            <button type="button" onClick={() => shell.go({ name: "professional", profileId: p.id })} className="rounded-xl border border-[var(--border)] px-5 py-3 text-sm font-bold text-[var(--text)]">Ver mi perfil público</button>
+          )}
+        </div>
+      </form>
+
+      {p && (
+        <>
+          <section aria-labelledby="svc-h" className="mt-9">
+            <h2 id="svc-h" className="text-xl font-extrabold text-[var(--text)]">Mis servicios</h2>
+            <ul className="mt-4 space-y-3">
+              {myServices.data?.services.map((s) => (
+                <li key={s.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-extrabold text-[var(--text)]">{s.title}</span>
+                    <span className="block text-sm text-[var(--dim)]">{money(s.price)} · {s.deliveryTime || "Tiempo por definir"} · {s.active ? "Publicado" : "En pausa"}</span>
+                  </span>
+                  <button type="button" disabled={toggleService.isPending} onClick={() => toggleService.mutate({ serviceId: s.id, active: !s.active })} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
+                    {s.active ? "Pausar" : "Publicar"}
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <form
+              className="mt-4 grid gap-3 rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface)] p-5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (svc.title.trim().length < 5) { setNotice("El servicio necesita un título de al menos 5 caracteres."); return; }
+                addService.mutate();
+              }}
+            >
+              <p className="font-extrabold text-[var(--text)]">Publicar un servicio nuevo</p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="ns-title" className={labelCls}>Título</label>
+                  <input id="ns-title" {...FIELDS.createService.title} value={svc.title} onChange={(e) => setSvc({ ...svc, title: e.target.value })} className={inputCls} />
+                </div>
+                <div>
+                  <label htmlFor="ns-price" className={labelCls}>Precio (MXN)</label>
+                  <input id="ns-price" {...FIELDS.createService.price} type="number" inputMode="numeric" value={svc.price} onChange={(e) => setSvc({ ...svc, price: e.target.value })} className={inputCls} />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="ns-desc" className={labelCls}>Descripción</label>
+                <textarea id="ns-desc" {...FIELDS.createService.description} value={svc.description} onChange={(e) => setSvc({ ...svc, description: e.target.value })} rows={2} className={inputCls} />
+              </div>
+              <div>
+                <label htmlFor="ns-time" className={labelCls}>Tiempo de entrega</label>
+                <input id="ns-time" {...FIELDS.createService.deliveryTime} value={svc.deliveryTime} onChange={(e) => setSvc({ ...svc, deliveryTime: e.target.value })} placeholder="Ej. Entrega en 72 h" className={inputCls} />
+              </div>
+              <button type="submit" disabled={addService.isPending} className="justify-self-start rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">{addService.isPending ? "Publicando…" : "Publicar servicio"}</button>
+            </form>
+          </section>
+
+          <section aria-labelledby="rev-h" className="mt-9">
+            <h2 id="rev-h" className="text-xl font-extrabold text-[var(--text)]">Mis reseñas {myReviews.data?.rating ? `· ${myReviews.data.rating.toFixed(1)} ★` : ""}</h2>
+            {myReviews.data && myReviews.data.reviews.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">Aún no tienes reseñas. Aparecerán cuando completes contrataciones y tus clientes te califiquen.</p>}
+            <ul className="mt-4 space-y-3">
+              {myReviews.data?.reviews.map((r) => (
+                <li key={r.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-[var(--text)]">{r.clientName} · {r.contractTitle}</span>
+                    <Stars value={r.average} />
+                  </div>
+                  {r.comment && <p className="mt-1.5 text-sm text-[var(--dim)]">{r.comment}</p>}
+                  {r.response ? (
+                    <p className="mt-2 rounded-lg bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--dim)]"><span className="font-bold text-[var(--text)]">Tu respuesta: </span>{r.response}</p>
+                  ) : (
+                    <form
+                      className="mt-2.5 flex gap-2"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const draft = responseDraft[r.id] ?? "";
+                        if (draft.trim().length >= 2) respond.mutate({ reviewId: r.id, response: draft });
+                      }}
+                    >
+                      <label htmlFor={`resp-${r.id}`} className="sr-only">Responder a esta reseña</label>
+                      <input id={`resp-${r.id}`} {...FIELDS.respondReview.response} value={responseDraft[r.id] ?? ""} onChange={(e) => setResponseDraft({ ...responseDraft, [r.id]: e.target.value })} placeholder="Responder públicamente…" className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+                      <button type="submit" disabled={respond.isPending} className="rounded-lg bg-[var(--navy)] px-3.5 py-2 text-sm font-bold text-white">Responder</button>
+                    </form>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------- Verification center ----------------
+
+export function Verification({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const mine = useQuery({ queryKey: ["myVerifications", userId], queryFn: () => api.myVerifications({ userId }) });
+  const [kind, setKind] = useState<"identity" | "credentials" | "documents">("identity");
+  const [detail, setDetail] = useState("");
+  const [cedulaNumber, setCedulaNumber] = useState("");
+  const [cedulaImg, setCedulaImg] = useState<{ dataBase64: string; mimeType: string; name: string } | null>(null);
+  const [notice, setNotice] = useState("");
+  const submit = useMutation({
+    mutationFn: async () =>
+      await api.submitVerification({
+        userId,
+        kind,
+        detail,
+        cedulaNumber: kind === "credentials" ? cedulaNumber : "",
+        ...(kind === "credentials" && cedulaImg ? { cedulaImage: { dataBase64: cedulaImg.dataBase64, mimeType: cedulaImg.mimeType } } : {}),
+      }),
+    onSuccess: (r) => {
+      setDetail("");
+      setCedulaImg(null);
+      setNotice(r.autoRejected
+        ? "Tu verificación de credenciales fue rechazada automáticamente: no adjuntaste tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla."
+        : "Documentación enviada. Un administrador de KYVA la revisará y te notificaremos el resultado.");
+      qc.invalidateQueries({ queryKey: ["myVerifications", userId] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo enviar."),
+  });
+  const pickCedula = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const img = await fileToBase64(file);
+      setCedulaImg({ dataBase64: img.dataBase64, mimeType: img.mimeType, name: file.name });
+    } catch {
+      setNotice("No se pudo leer la imagen de la cédula. Prueba con un JPG, PNG o WebP.");
+    }
+  };
+  const verifyBasic = useMutation({
+    mutationFn: async (k: "email" | "phone") => await api.verifyContact({ userId, kind: k }),
+    onSuccess: () => { setNotice("Contacto verificado."); qc.invalidateQueries(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo verificar."),
+  });
+  const u = shell.user!;
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-8">
+      <PageTitle title="KYVA VERIFIED" sub="Comprobaciones independientes: cada insignia significa exactamente lo que dice." />
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      <div className="mt-6 grid gap-3 sm:grid-cols-2">
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+          <p className="font-extrabold text-[var(--text)]">Correo verificado</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">{u.email}</p>
+          {u.emailVerified ? <Chip tone="green">Verificado</Chip> : (
+            <button type="button" disabled={verifyBasic.isPending} onClick={() => verifyBasic.mutate("email")} className="mt-3 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-white">Verificar correo</button>
+          )}
+        </div>
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+          <p className="font-extrabold text-[var(--text)]">Teléfono verificado</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">{u.phone || "Agrega tu teléfono en Mi cuenta"}</p>
+          {u.phoneVerified ? <Chip tone="green">Verificado</Chip> : (
+            <button type="button" disabled={verifyBasic.isPending || !u.phone} onClick={() => verifyBasic.mutate("phone")} className="mt-3 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-sm font-bold text-white disabled:opacity-40">Verificar teléfono</button>
+          )}
+        </div>
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+          <p className="font-extrabold text-[var(--text)]">Identidad verificada</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">Confirma que eres quien dice tu perfil. No certifica tu capacidad profesional.</p>
+          <p className="mt-2">{shell.profile?.identityVerified ? <Chip tone="green">Verificada</Chip> : <Chip>Sin verificar</Chip>}</p>
+        </div>
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+          <p className="font-extrabold text-[var(--text)]">Credenciales revisadas</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">KYVA revisó tus documentos profesionales (cédula, título, certificaciones).</p>
+          <p className="mt-2">{shell.profile?.credentialsReviewed ? <Chip tone="green">Revisadas</Chip> : <Chip>Sin revisar</Chip>}</p>
+        </div>
+      </div>
+
+      <form
+        className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (detail.trim().length < 5) { setNotice("Describe el documento que envías (mínimo 5 caracteres)."); return; }
+          submit.mutate();
+        }}
+      >
+        <h2 className="flex items-center gap-2 font-extrabold text-[var(--text)]"><FileCheck2 size={19} className="text-[var(--accent)]" aria-hidden="true" /> Enviar documentación a revisión</h2>
+        <div className="mt-4 grid gap-4 sm:grid-cols-[220px_1fr]">
+          <div>
+            <label htmlFor="ver-kind" className={labelCls}>Tipo de verificación</label>
+            <select id="ver-kind" value={kind} onChange={(e) => setKind(e.target.value as typeof kind)} className={inputCls}>
+              <option value="identity">Identidad oficial</option>
+              <option value="credentials">Credenciales profesionales</option>
+              <option value="documents">Documentos de empresa</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="ver-detail" className={labelCls}>Detalle del documento</label>
+            <input id="ver-detail" {...FIELDS.submitVerification.detail} value={detail} onChange={(e) => setDetail(e.target.value)} placeholder="Ej. INE vigente y cédula profesional 12345678" className={inputCls} />
+          </div>
+        </div>
+        {kind === "credentials" && (
+          <div className="mt-4 rounded-2xl border border-[#e8a33d]/50 bg-[var(--amber-soft)] p-4">
+            <p className="flex items-start gap-2 text-sm font-bold text-[var(--text)]">
+              <TriangleAlert size={17} className="mt-0.5 shrink-0 text-[var(--amber)]" aria-hidden="true" />
+              La verificación de credenciales exige tu cédula profesional
+            </p>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+              Una cuenta verificada en KYVA significa cédula profesional comprobada. Adjunta la imagen de tu cédula: <strong>sin ella, la verificación se rechaza automáticamente</strong> y ningún administrador podrá aprobarla. Sin cédula igual puedes publicar y ofrecer tus servicios; tu perfil solo no mostrará la insignia de credenciales.
+            </p>
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="ver-ced-num" className={labelCls}>Número de cédula profesional</label>
+                <input id="ver-ced-num" {...FIELDS.submitVerification.cedulaNumber} value={cedulaNumber} onChange={(e) => setCedulaNumber(e.target.value)} placeholder="Ej. 12345678" className={inputCls} />
+              </div>
+              <div>
+                <span className={labelCls} id="ver-ced-file-label">Imagen de tu cédula (JPG, PNG o WebP)</span>
+                <label className="mt-1 flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)]" aria-labelledby="ver-ced-file-label">
+                  <ImagePlus size={16} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                  <span className="min-w-0 truncate">{cedulaImg ? cedulaImg.name : "Adjuntar imagen de la cédula"}</span>
+                  <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" aria-label="Adjuntar imagen de la cédula profesional" onChange={(e) => { void pickCedula(e.target.files?.[0]); e.target.value = ""; }} />
+                </label>
+              </div>
+            </div>
+            {cedulaImg && <p className="mt-2 text-xs font-semibold text-[#14704f]">Cédula adjunta lista para enviar. Solo KYVA ADMIN podrá verla durante la revisión.</p>}
+          </div>
+        )}
+        <p className="mt-2 text-xs text-[var(--faint)]">Tus documentos solo los revisa KYVA ADMIN dentro de este proceso. Nunca compartas documentos oficiales en publicaciones o chats públicos.</p>
+        <button type="submit" disabled={submit.isPending} className="mt-4 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white">{submit.isPending ? "Enviando…" : "Enviar a revisión"}</button>
+      </form>
+
+      <h2 className="mt-8 text-lg font-extrabold text-[var(--text)]">Mis envíos</h2>
+      {mine.data && mine.data.verifications.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin envíos todavía.</p>}
+      <ul className="mt-3 space-y-2.5">
+        {mine.data?.verifications.map((v) => (
+          <li key={v.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm">
+                <span className="font-bold text-[var(--text)]">{v.kind === "identity" ? "Identidad" : v.kind === "credentials" ? "Credenciales" : "Documentos"}</span>
+                <span className="text-[var(--dim)]"> · {v.detail} · {fmtDate(v.createdAt)}</span>
+                {v.kind === "credentials" && (
+                  <span className={`ml-1.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${v.hasCedula ? "bg-[var(--green-soft)] text-[#14704f]" : "bg-[var(--red-soft)] text-[var(--red)]"}`}>
+                    {v.hasCedula ? `Cédula adjunta${v.cedulaNumber ? ` · ${v.cedulaNumber}` : ""}` : "Sin cédula adjunta"}
+                  </span>
+                )}
+              </span>
+              <Chip tone={v.status === "approved" ? "green" : v.status === "rejected" ? "red" : "amber"}>{v.status === "approved" ? "Aprobada" : v.status === "rejected" ? "Rechazada" : "En revisión"}</Chip>
+            </div>
+            {v.reviewNote && <p className="mt-1.5 text-xs font-semibold leading-relaxed text-[var(--red)]">{v.reviewNote}</p>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// ---------------- Account settings ----------------
+
+export function Account({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const [form, setForm] = useState({ name: shell.user!.name, phone: shell.user!.phone, location: shell.user!.location });
+  const [notice, setNotice] = useState("");
+  const save = useMutation({
+    mutationFn: async () => await api.updateAccount({ userId, name: form.name, phone: form.phone, location: form.location }),
+    onSuccess: () => { setNotice("Datos actualizados."); qc.invalidateQueries(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar."),
+  });
+  return (
+    <div className="mx-auto max-w-2xl px-4 py-8">
+      <PageTitle title="Mi cuenta" sub="Tus datos de contacto y preferencias de la cuenta." />
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      <form
+        className="mt-6 grid gap-4 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6"
+        onSubmit={(e) => { e.preventDefault(); if (form.name.trim().length >= 2) save.mutate(); else setNotice("El nombre necesita al menos 2 caracteres."); }}
+      >
+        <div>
+          <span className={labelCls} id="acc-email-label">Correo electrónico</span>
+          <p className={`${inputCls} opacity-60`} role="note" aria-labelledby="acc-email-label">{shell.user!.email}</p>
+          <p className="mt-1 text-xs text-[var(--faint)]">El correo es tu identificador de acceso y no se puede cambiar aquí.</p>
+        </div>
+        <div>
+          <label htmlFor="acc-name" className={labelCls}>Nombre</label>
+          <input id="acc-name" {...FIELDS.updateAccount.name} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className={inputCls} />
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label htmlFor="acc-phone" className={labelCls}>Teléfono</label>
+            <input id="acc-phone" {...FIELDS.updateAccount.phone} type="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="acc-loc" className={labelCls}>Ubicación</label>
+            <input id="acc-loc" {...FIELDS.updateAccount.location} value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} className={inputCls} />
+          </div>
+        </div>
+        <p className="text-sm text-[var(--dim)]">Tipo de cuenta: <span className="font-bold text-[var(--text)]">{shell.user!.accountType === "company" ? "Empresa" : shell.user!.accountType === "professional" ? "Profesional" : shell.user!.accountType === "admin" ? "Administración KYVA" : "Cliente"}</span> · Recuerda: una misma cuenta funciona como cliente y como profesional con el selector de modo.</p>
+        <button type="submit" disabled={save.isPending} className="justify-self-start rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white">{save.isPending ? "Guardando…" : "Guardar cambios"}</button>
+      </form>
+
+      <section aria-labelledby="prefs-h" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+        <h2 id="prefs-h" className="text-lg font-extrabold text-[var(--text)]">{t("account.prefsTitle")}</h2>
+        <p className="mt-1 text-sm text-[var(--dim)]">{t("account.prefsBody")}</p>
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+          <span className="text-sm font-bold text-[var(--text)]">{t("theme.label")}</span>
+          <ThemeToggle value={shell.theme} onChange={shell.setTheme} />
+        </div>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+          <span className="text-sm font-bold text-[var(--text)]">{t("lang.label")}</span>
+          <LanguageToggle value={shell.lang} onChange={shell.setLang} />
+        </div>
+      </section>
+    </div>
+  );
+}
+
+// ---------------- KYVA ADMIN ----------------
+
+export function Admin({ shell }: { shell: Shell }) {
+  const adminId = shell.user!.id;
+  const qc = useQueryClient();
+  const data = useQuery({ queryKey: ["admin", adminId], queryFn: () => api.adminOverview({ adminId }) });
+  const [notice, setNotice] = useState("");
+  const review = useMutation({
+    mutationFn: async (args: { verificationId: number; decision: "approved" | "rejected" }) => await api.adminReviewVerification({ adminId, verificationId: args.verificationId, decision: args.decision }),
+    onSuccess: () => { setNotice("Verificación actualizada y usuario notificado."); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar."),
+  });
+  const setStatus = useMutation({
+    mutationFn: async (args: { userId: number; status: "active" | "suspended" }) => await api.adminSetUserStatus({ adminId, userId: args.userId, status: args.status }),
+    onSuccess: () => { setNotice("Estado de la cuenta actualizado."); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar."),
+  });
+  const resolve = useMutation({
+    mutationFn: async (args: { reportId: number; status: "resolved" | "dismissed" }) => await api.adminResolveReport({ adminId, reportId: args.reportId, status: args.status }),
+    onSuccess: () => { setNotice("Reporte actualizado."); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar."),
+  });
+  const setVip = useMutation({
+    mutationFn: async (args: { profileId: number; vip: boolean }) => await api.adminSetVip({ adminId, profileId: args.profileId, vip: args.vip }),
+    onSuccess: () => { setNotice("Distinción KYVA VIP actualizada y profesional notificado."); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar el VIP."),
+  });
+  const [disputeText, setDisputeText] = useState<Record<number, string>>({});
+  const resolveDispute = useMutation({
+    mutationFn: async (args: { disputeId: number; resolution: string }) => await api.adminResolveDispute({ adminId, disputeId: args.disputeId, resolution: args.resolution }),
+    onSuccess: () => { setNotice("Caso de KYVA RESOLVE actualizado y partes notificadas."); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo resolver el caso."),
+  });
+  const [refundNote, setRefundNote] = useState<Record<number, string>>({});
+  const resolveRefund = useMutation({
+    mutationFn: async (args: { contractId: number; decision: "approved" | "rejected"; note: string }) => await api.adminResolveRefund({ adminId, contractId: args.contractId, decision: args.decision, note: args.note }),
+    onSuccess: (r) => {
+      setNotice(r.decision === "approved"
+        ? `Reembolso ejecutado: ${money(r.refundedAmount)} devueltos al cliente; neto del profesional revertido ${money(r.proNetReversed)} y comisión KYVA devuelta ${money(r.commissionReversed)}.`
+        : "Reembolso no procedente: la contratación volvió a su estado anterior y no se movió dinero.");
+      qc.invalidateQueries({ queryKey: ["admin", adminId] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo resolver el reembolso."),
+  });
+  const support = useQuery({ queryKey: ["adminSupport", adminId], queryFn: () => api.adminSupport({ adminId }) });
+  const setSupportStatus = useMutation({
+    mutationFn: async (args: { entryId: number; status: "pending" | "active" | "declined" | "completed" }) => await api.adminSetSupportStatus({ adminId, entryId: args.entryId, status: args.status }),
+    onSuccess: () => { setNotice("Registro de apoyo actualizado."); qc.invalidateQueries({ queryKey: ["adminSupport", adminId] }); qc.invalidateQueries({ queryKey: ["supportInfo"] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar el registro de apoyo."),
+  });
+
+  if (data.isPending) return <div className="mx-auto max-w-6xl px-4 py-10 text-sm text-[var(--dim)]">Cargando KYVA ADMIN…</div>;
+  if (data.error || !data.data) return <div className="mx-auto max-w-3xl px-4 py-10"><EmptyState title="Acceso restringido" body="KYVA ADMIN solo está disponible para cuentas de administración de la plataforma." /></div>;
+  const m = data.data.metrics;
+  const metricCards: Array<[string, string]> = [
+    ["Usuarios totales", String(m.users)],
+    ["Clientes", String(m.clients)],
+    ["Profesionales", String(m.professionals)],
+    ["Empresas", String(m.companies)],
+    ["Suscripciones activas", String(m.activeSubscriptions)],
+    ["MRR (membresías)", money(m.mrr)],
+    ["Solicitudes", String(m.requests)],
+    ["Contrataciones", String(m.contracts)],
+    ["Volumen KYVA PAY", money(m.paymentsTotal)],
+    ["Ingresos KYVA · comisiones 5%", money(m.commissionRevenue)],
+    ["Ingresos KYVA · membresías íntegras", money(m.subscriptionRevenue)],
+    ["Ingreso total de la plataforma", money(m.platformRevenue)],
+    ["Profesionales con identidad verificada", String(m.verifiedProfessionals)],
+    ["Reportes abiertos", String(m.openReports)],
+    ["Contrataciones en disputa", String(m.disputedContracts)],
+  ];
+  const pendingVer = data.data.verifications.filter((v) => v.status === "pending");
+  const openReports = data.data.reports.filter((r) => r.status === "open");
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8">
+      <PageTitle title="KYVA ADMIN" sub="Panel de administración de la plataforma: usuarios, verificaciones, moderación y finanzas." />
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      <div className="mt-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {metricCards.map(([label, value]) => (
+          <div key={label} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+            <p className="text-xl font-extrabold text-[var(--text)]">{value}</p>
+            <p className="mt-0.5 text-xs font-semibold text-[var(--faint)]">{label}</p>
+          </div>
+        ))}
+      </div>
+
+      <section aria-labelledby="adm-sec-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h2 id="adm-sec-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+          <ShieldCheck size={20} className="text-[var(--accent)]" aria-hidden="true" /> {t("adminsec.title")}
+        </h2>
+        <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("adminsec.body")}</p>
+        <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
+          {([
+            [t("adminsec.failedLogins"), data.data.security.failedLogins24h],
+            [t("adminsec.honeypot"), data.data.security.honeypotHits],
+            [t("adminsec.registrations"), data.data.security.registrations24h],
+            [t("adminsec.blocked"), data.data.security.abuseBlocked24h],
+            [t("adminsec.events"), data.data.security.abuseEvents24h],
+            [t("adminsec.suspended"), data.data.security.suspendedBlocked24h],
+          ] as Array<[string, number]>).map(([label, value]) => (
+            <div key={label} className="rounded-xl bg-[var(--surface-2)] p-3.5">
+              <p className="text-lg font-extrabold text-[var(--text)]">{value}</p>
+              <p className="mt-0.5 text-[11px] font-semibold leading-snug text-[var(--faint)]">{label}</p>
+            </div>
+          ))}
+        </div>
+        <p className="mt-4 text-xs font-semibold text-[var(--dim)]">
+          {t("adminsec.pwScheme")}: <span className="text-[var(--text)]">{data.data.security.passwordScheme}</span>
+        </p>
+        <p className={`mt-2 rounded-lg px-3 py-2.5 text-xs font-bold ${data.data.security.adminPasswordPending ? "bg-[var(--amber-soft)] text-[var(--amber)]" : "bg-[var(--accent-soft)] text-[var(--accent-strong)]"}`} role="status">
+          {data.data.security.adminPasswordPending ? t("adminsec.adminPwPending") : t("adminsec.adminPwOk")}
+        </p>
+      </section>
+
+      {/* KYVA SUPPORT — sponsorships, collaborations and donations
+          supervision: only entries the admin activates appear on the
+          public sponsors wall; donations are read-only records. */}
+      <section aria-labelledby="adm-support-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h2 id="adm-support-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+          <HandHeart size={20} className="text-[var(--accent)]" aria-hidden="true" /> {t("adminsupport.title")}
+        </h2>
+        <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("adminsupport.body")}</p>
+        {support.data && (
+          <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
+            {([
+              [String(support.data.totals.pending), t("adminsupport.pending")],
+              [String(support.data.totals.activeSponsors), t("adminsupport.sponsorsActive")],
+              [String(support.data.totals.activeCollaborators), t("adminsupport.collaboratorsActive")],
+              [money(support.data.totals.donationsTotalMxn), t("adminsupport.donationsTotal")],
+              [money(support.data.totals.sponsorshipMrrMxn), t("adminsupport.sponsorshipMrr")],
+            ] as Array<[string, string]>).map(([value, label]) => (
+              <div key={label} className="rounded-xl bg-[var(--surface-2)] p-3.5">
+                <p className="text-lg font-extrabold text-[var(--text)]">{value}</p>
+                <p className="mt-0.5 text-[11px] font-semibold leading-snug text-[var(--faint)]">{label}</p>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="mt-4 space-y-2.5">
+          {support.data && support.data.entries.length === 0 && (
+            <p className="text-sm font-medium text-[var(--dim)]">{t("adminsupport.empty")}</p>
+          )}
+          {support.data?.entries.map((e) => {
+            const kindLabel = e.kind === "sponsorship" ? t("adminsupport.kindSponsorship") : e.kind === "collaboration" ? t("adminsupport.kindCollaboration") : t("adminsupport.kindDonation");
+            const statusLabel = e.status === "pending" ? t("adminsupport.statusPending") : e.status === "active" ? t("adminsupport.statusActive") : e.status === "declined" ? t("adminsupport.statusDeclined") : t("adminsupport.statusCompleted");
+            return (
+              <article key={e.id} className="rounded-xl border border-[var(--border)] p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+                      {e.organization || e.name}
+                      <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-extrabold text-[var(--accent)]">{kindLabel}{e.kind === "sponsorship" && e.tier ? ` · ${e.tier === "impulsor" ? t("support.tier.impulsor") : e.tier === "principal" ? t("support.tier.principal") : t("support.tier.aliado")}` : ""}</span>
+                      <span className={`rounded-full px-2 py-0.5 text-[11px] font-extrabold ${e.status === "active" || e.status === "completed" ? "bg-[var(--green-soft)] text-[var(--green)]" : e.status === "declined" ? "bg-[var(--red-soft)] text-[var(--red)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`}>{statusLabel}</span>
+                    </p>
+                    <p className="mt-1 text-xs font-medium text-[var(--dim)]">
+                      {e.name} · {e.email} · {fmtDate(e.createdAt)}
+                      {e.amountMxn > 0 ? ` · ${money(e.amountMxn)} MXN${e.kind === "sponsorship" ? t("support.perMonth") : ""}` : ""}
+                      {e.kind === "donation" ? ` · ${e.donorPublic ? t("adminsupport.publicDonor") : t("adminsupport.privateDonor")}${e.reference ? ` · ${e.reference}` : ""}` : ""}
+                    </p>
+                    {e.message && <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{e.message}</p>}
+                  </div>
+                  {e.kind !== "donation" && (
+                    <div className="flex shrink-0 flex-wrap gap-2">
+                      {e.status !== "active" && (
+                        <button type="button" disabled={setSupportStatus.isPending} onClick={() => setSupportStatus.mutate({ entryId: e.id, status: "active" })} className="rounded-full bg-[var(--green)] px-3.5 py-2 text-xs font-extrabold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-60">
+                          {t("adminsupport.activate")}
+                        </button>
+                      )}
+                      {e.status !== "declined" && (
+                        <button type="button" disabled={setSupportStatus.isPending} onClick={() => setSupportStatus.mutate({ entryId: e.id, status: "declined" })} className="rounded-full bg-[var(--red-soft)] px-3.5 py-2 text-xs font-extrabold text-[var(--red)] transition hover:opacity-90 active:scale-95 disabled:opacity-60">
+                          {t("adminsupport.decline")}
+                        </button>
+                      )}
+                      {e.status !== "pending" && (
+                        <button type="button" disabled={setSupportStatus.isPending} onClick={() => setSupportStatus.mutate({ entryId: e.id, status: "pending" })} className="rounded-full border border-[var(--border)] px-3.5 py-2 text-xs font-extrabold text-[var(--text)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95 disabled:opacity-60">
+                          {t("adminsupport.reopen")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      </section>
+
+      <section aria-labelledby="adm-deploy-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h2 id="adm-deploy-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+          <Landmark size={20} className="text-[var(--accent)]" aria-hidden="true" /> {t("deploy.title")}
+        </h2>
+        <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("deploy.body")}</p>
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <div className="min-w-0 flex-1 rounded-xl bg-[var(--surface-2)] p-3.5">
+            <p className="text-[11px] font-bold uppercase tracking-wide text-[var(--faint)]">{t("deploy.publicUrl")}</p>
+            <p className="mt-0.5 truncate text-sm font-extrabold text-[var(--text)]">{data.data.deployment.publicUrl}</p>
+            <p className="mt-0.5 text-xs text-[var(--dim)]">{data.data.deployment.ssl}</p>
+          </div>
+          <a href={data.data.deployment.publicUrl} target="_blank" rel="noopener noreferrer" className="rounded-xl bg-[var(--accent)] px-4 py-3 text-sm font-bold text-white transition hover:opacity-90">
+            {t("deploy.openSite")}
+          </a>
+        </div>
+        <dl className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {([
+            [t("deploy.platform"), data.data.deployment.platform],
+            [t("deploy.build"), data.data.deployment.buildCommand],
+            [t("deploy.output"), data.data.deployment.outputDirectory],
+            [t("deploy.payments"), t("deploy.paymentsTest")],
+            [t("deploy.commission"), `${Math.round(data.data.deployment.commissionRate * 100)}% KYVA · 95% profesional · membresías $50 íntegras a KYVA`],
+            [t("deploy.ssl"), data.data.deployment.ssl],
+          ] as Array<[string, string]>).map(([label, value]) => (
+            <div key={label} className="rounded-xl bg-[var(--surface-2)] p-3.5">
+              <dt className="text-[11px] font-bold uppercase tracking-wide text-[var(--faint)]">{label}</dt>
+              <dd className="mt-0.5 text-sm font-semibold leading-snug text-[var(--text)]">{value}</dd>
+            </div>
+          ))}
+        </dl>
+        <div className="mt-4 grid gap-3 lg:grid-cols-2">
+          <div className="rounded-xl border border-[var(--border)] p-3.5">
+            <p className="text-sm font-extrabold text-[var(--text)]">{t("deploy.database")}</p>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{data.data.deployment.database}</p>
+            <p className="mt-2 text-sm font-extrabold text-[var(--text)]">{t("deploy.realtime")}</p>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{data.data.deployment.realtime}</p>
+          </div>
+          <div className="rounded-xl border border-[var(--border)] p-3.5">
+            <p className="text-sm font-extrabold text-[var(--text)]">{t("deploy.envTitle")}</p>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{t("deploy.envBody")}</p>
+            <ul className="mt-2 flex flex-wrap gap-1.5" aria-label={t("deploy.envTitle")}>
+              {["PUBLIC_URL", "DATABASE_URL", "STRIPE_PUBLISHABLE_KEY", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "KYVA_PAY_MODE=test", "KYVA_COMMISSION_RATE=0.05"].map((v) => (
+                <li key={v} className="rounded-full bg-[var(--surface-2)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--text)]">{v}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+        <ul className="mt-4 space-y-1.5 text-sm font-semibold text-[var(--dim)]">
+          <li className="flex gap-2"><Check size={16} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" /> {t("deploy.checkSeo")}</li>
+          <li className="flex gap-2"><Check size={16} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" /> {t("deploy.checkHeaders")}</li>
+          <li className="flex gap-2"><Check size={16} className="mt-0.5 shrink-0 text-[var(--amber)]" aria-hidden="true" /> {t("deploy.checkPending")}</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="adm-ver-h" className="mt-9">
+        <h2 id="adm-ver-h" className="text-xl font-extrabold text-[var(--text)]">Verificaciones pendientes ({pendingVer.length})</h2>
+        {pendingVer.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">No hay verificaciones en espera de revisión.</p>}
+        <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+          Regla KYVA VERIFIED: la verificación de credenciales solo se puede aprobar si el proveedor adjuntó su cédula profesional. Sin cédula, el envío se rechaza automáticamente al llegar y el botón de aprobación queda bloqueado; el servidor aplica la misma regla aunque se intente aprobar.
+        </p>
+        <ul className="mt-3 space-y-2.5">
+          {pendingVer.map((v) => {
+            const blocked = v.kind === "credentials" && !v.hasCedula;
+            return (
+              <li key={v.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+                <span className="min-w-0 flex-1 text-sm">
+                  <span className="font-bold text-[var(--text)]">{v.userName}</span>
+                  <span className="text-[var(--dim)]"> · {v.kind === "identity" ? "Identidad" : v.kind === "credentials" ? "Credenciales" : "Documentos"} · {v.detail}</span>
+                  {v.kind === "credentials" && (
+                    <span className={`ml-1.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${v.hasCedula ? "bg-[var(--green-soft)] text-[#14704f]" : "bg-[var(--red-soft)] text-[var(--red)]"}`}>
+                      {v.hasCedula ? `Cédula adjunta${v.cedulaNumber ? ` · ${v.cedulaNumber}` : ""}` : "SIN cédula — no aprobable"}
+                    </span>
+                  )}
+                </span>
+                <button type="button" disabled={review.isPending || blocked} title={blocked ? "Sin cédula profesional adjunta no se puede aprobar" : undefined} onClick={() => review.mutate({ verificationId: v.id, decision: "approved" })} className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-40">Aprobar</button>
+                <button type="button" disabled={review.isPending} onClick={() => review.mutate({ verificationId: v.id, decision: "rejected" })} className="rounded-lg bg-[var(--red-soft)] px-3.5 py-2 text-sm font-bold text-[var(--red)]">Rechazar</button>
+              </li>
+            );
+          })}
+        </ul>
+        {data.data.verifications.some((v) => v.status === "rejected" && v.reviewNote.startsWith("Rechazo automático")) && (
+          <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--dim)]">
+            Rechazos automáticos por falta de cédula: {data.data.verifications.filter((v) => v.status === "rejected" && v.reviewNote.startsWith("Rechazo automático")).length}. Esos envíos nunca entraron a la cola: el sistema los rechazó al momento de enviarse.
+          </p>
+        )}
+      </section>
+
+      <section aria-labelledby="adm-vip-h" className="mt-9">
+        <h2 id="adm-vip-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+          <Crown size={20} className="text-[#e8a33d]" aria-hidden="true" /> KYVA VIP · Proveedores de servicios
+        </h2>
+        <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+          Tú decides qué proveedores reciben la distinción VIP. Aparece como insignia dorada en su perfil y en sus tarjetas del marketplace; no cambia el orden de los resultados de búsqueda.
+        </p>
+        {data.data.professionals.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Todavía no hay perfiles profesionales.</p>}
+        <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+          {data.data.professionals.map((pr) => (
+            <li key={pr.profileId} className="flex flex-wrap items-center gap-3 px-4 py-3">
+              <Avatar name={pr.businessName || pr.name} size={36} src={pr.avatarUrl} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-bold text-[var(--text)]">{pr.businessName || pr.name}{pr.businessName ? ` · ${pr.name}` : ""}</span>
+                <span className="block truncate text-xs text-[var(--faint)]">
+                  {pr.category}
+                  {pr.credentialsReviewed ? " · Cédula verificada" : " · Sin cédula verificada"}
+                  {pr.identityVerified ? " · Identidad verificada" : ""}
+                </span>
+              </span>
+              {pr.isVip && <Chip tone="amber">VIP activo</Chip>}
+              <button
+                type="button"
+                disabled={setVip.isPending}
+                onClick={() => setVip.mutate({ profileId: pr.profileId, vip: !pr.isVip })}
+                className={`rounded-lg px-3.5 py-2 text-xs font-bold ${pr.isVip ? "bg-[var(--surface-2)] text-[var(--text)]" : "bg-[#e8a33d] text-[#3a2703]"}`}
+              >
+                {pr.isVip ? "Quitar VIP" : "Dar VIP"}
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="adm-rep-h" className="mt-9">
+        <h2 id="adm-rep-h" className="text-xl font-extrabold text-[var(--text)]">Reportes de moderación ({openReports.length} abiertos)</h2>
+        {data.data.reports.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin reportes registrados.</p>}
+        <ul className="mt-3 space-y-2.5">
+          {data.data.reports.map((r) => (
+            <li key={r.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+              <span className="min-w-0 flex-1 text-sm">
+                <span className="font-bold text-[var(--text)]">{r.targetType} #{r.targetId}</span>
+                <span className="text-[var(--dim)]"> · reportó {r.reporterName}: {r.reason}</span>
+              </span>
+              <Chip tone={r.status === "open" ? "amber" : "green"}>{r.status === "open" ? "Abierto" : r.status === "resolved" ? "Resuelto" : "Descartado"}</Chip>
+              {r.status === "open" && (
+                <>
+                  <button type="button" disabled={resolve.isPending} onClick={() => resolve.mutate({ reportId: r.id, status: "resolved" })} className="rounded-lg bg-[var(--navy)] px-3.5 py-2 text-sm font-bold text-white">Resolver</button>
+                  <button type="button" disabled={resolve.isPending} onClick={() => resolve.mutate({ reportId: r.id, status: "dismissed" })} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">Descartar</button>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="adm-disp-h" className="mt-9">
+        <h2 id="adm-disp-h" className="text-xl font-extrabold text-[var(--text)]">KYVA RESOLVE · {t("resolve.adminTitle")} ({data.data.disputes.filter((d) => d.status !== "resolved").length})</h2>
+        {data.data.disputes.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin casos registrados.</p>}
+        <ul className="mt-3 space-y-2.5">
+          {data.data.disputes.map((d) => (
+            <li key={d.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+              <p className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="font-bold text-[var(--text)]">#{d.id} · {d.contractTitle}</span>
+                <Chip tone={d.status === "resolved" ? "green" : "amber"}>{d.status === "open" ? t("dstatus.open") : d.status === "in_review" ? t("dstatus.in_review") : t("dstatus.resolved")}</Chip>
+                <span className="text-[var(--dim)]">{fmtDate(d.createdAt)}</span>
+              </p>
+              <p className="mt-1 text-sm text-[var(--dim)]"><span className="font-semibold text-[var(--text)]">{d.reporterName}:</span> {d.reason}</p>
+              {d.evidence && <p className="mt-0.5 text-xs text-[var(--faint)]">{d.evidence}</p>}
+              {d.status !== "resolved" ? (
+                <form
+                  className="mt-2.5 flex flex-wrap gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const text = (disputeText[d.id] ?? "").trim();
+                    if (text.length >= 3) resolveDispute.mutate({ disputeId: d.id, resolution: text });
+                    else setNotice("Escribe la resolución del caso (mínimo 3 caracteres).");
+                  }}
+                >
+                  <label htmlFor={`adm-disp-${d.id}`} className="sr-only">{t("resolve.resolution")}</label>
+                  <input id={`adm-disp-${d.id}`} {...FIELDS.adminResolveDispute.resolution} value={disputeText[d.id] ?? ""} onChange={(e) => setDisputeText({ ...disputeText, [d.id]: e.target.value })} placeholder={t("resolve.resolution")} className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+                  <button type="submit" disabled={resolveDispute.isPending} className="rounded-lg bg-[var(--navy)] px-3.5 py-2 text-sm font-bold text-white">{t("resolve.resolveBtn")}</button>
+                </form>
+              ) : (
+                d.resolution && <p className="mt-1.5 text-sm font-semibold text-[var(--green)]">{d.resolution}</p>
+              )}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      {/* REFUND QUEUE — every requested refund is decided here, with the
+          full split in front of the admin. Approving reverses the charge
+          in full: 100% back to the client, the professional's 95% net
+          reversed and KYVA's 5% commission returned (KYVA only keeps
+          its commission on completed contracts). Rejecting restores the
+          contract's exact previous status and moves no money. */}
+      <section aria-labelledby="adm-ref-h" className="mt-9">
+        <h2 id="adm-ref-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+          <RotateCcw size={20} className="text-[var(--amber)]" aria-hidden="true" /> Reembolsos solicitados ({data.data.refundRequests.length})
+        </h2>
+        <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+          Regla pública de KYVA: la comisión del 5% solo se conserva en contrataciones completadas. Si apruebas un reembolso, el cliente recibe el 100% de vuelta, se revierte el 95% del profesional y KYVA devuelve su 5%. Si lo rechazas, la contratación regresa exactamente al estado que tenía y no se mueve dinero. Ambas partes reciben la nota y el desglose.
+        </p>
+        {data.data.refundRequests.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin reembolsos en revisión.</p>}
+        <ul className="mt-3 space-y-2.5">
+          {data.data.refundRequests.map((r) => (
+            <li key={r.contractId} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+              <p className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="font-bold text-[var(--text)]">{r.title}</span>
+                <Chip tone="amber">Reembolso en revisión</Chip>
+                <span className="text-[var(--dim)]">{fmtDateTime(r.requestedAt)}</span>
+              </p>
+              <p className="mt-1 text-sm text-[var(--dim)]">
+                Cliente: <span className="font-semibold text-[var(--text)]">{r.clientName}</span> · Profesional: <span className="font-semibold text-[var(--text)]">{r.professionalName}</span>
+                {r.paymentReference ? ` · Pago ${r.paymentReference}` : ""}
+                {r.fromStatus ? ` · Estado previo: ${r.fromStatus === "paid" ? "Pagado" : r.fromStatus === "in_progress" ? "En curso" : r.fromStatus === "delivered" ? "Entregado" : r.fromStatus}` : ""}
+              </p>
+              <dl className="mt-2.5 grid gap-2 text-sm sm:grid-cols-3">
+                <div className="rounded-lg bg-[var(--surface-2)] px-3 py-2"><dt className="text-[11px] font-bold text-[var(--faint)]">Se devuelve al cliente (100%)</dt><dd className="mt-0.5 font-extrabold text-[var(--text)]">{money(r.amount)}</dd></div>
+                <div className="rounded-lg bg-[var(--surface-2)] px-3 py-2"><dt className="text-[11px] font-bold text-[var(--faint)]">Se revierte al profesional (95%)</dt><dd className="mt-0.5 font-extrabold text-[var(--text)]">{money(r.proNetMxn)}</dd></div>
+                <div className="rounded-lg bg-[var(--surface-2)] px-3 py-2"><dt className="text-[11px] font-bold text-[var(--faint)]">KYVA devuelve su comisión (5%)</dt><dd className="mt-0.5 font-extrabold text-[var(--text)]">{money(r.commissionMxn)}</dd></div>
+              </dl>
+              <form
+                className="mt-3 flex flex-wrap gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const note = (refundNote[r.contractId] ?? "").trim();
+                  if (note.length < 3) { setNotice("Escribe la nota de la resolución del reembolso (mínimo 3 caracteres): quedará registrada y se enviará a ambas partes."); return; }
+                  resolveRefund.mutate({ contractId: r.contractId, decision: "approved", note });
+                }}
+              >
+                <label htmlFor={`adm-ref-${r.contractId}`} className="sr-only">Nota de la resolución del reembolso</label>
+                <input id={`adm-ref-${r.contractId}`} {...FIELDS.adminResolveRefund.note} value={refundNote[r.contractId] ?? ""} onChange={(e) => setRefundNote({ ...refundNote, [r.contractId]: e.target.value })} placeholder="Nota de la resolución (se envía a ambas partes con el desglose)" className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+                <button type="submit" disabled={resolveRefund.isPending} className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-sm font-bold text-white disabled:opacity-60">Aprobar reembolso total</button>
+                <button
+                  type="button"
+                  disabled={resolveRefund.isPending}
+                  onClick={() => {
+                    const note = (refundNote[r.contractId] ?? "").trim();
+                    if (note.length < 3) { setNotice("Escribe la nota de la resolución del reembolso (mínimo 3 caracteres): quedará registrada y se enviará a ambas partes."); return; }
+                    resolveRefund.mutate({ contractId: r.contractId, decision: "rejected", note });
+                  }}
+                  className="rounded-lg bg-[var(--red-soft)] px-3.5 py-2 text-sm font-bold text-[var(--red)] disabled:opacity-60"
+                >
+                  No procede
+                </button>
+              </form>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="adm-users-h" className="mt-9">
+        <h2 id="adm-users-h" className="text-xl font-extrabold text-[var(--text)]">Usuarios</h2>
+        <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+          {data.data.users.map((u) => (
+            <li key={u.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
+              <Avatar name={u.name} size={36} src={u.avatarUrl} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-bold text-[var(--text)]">{u.name}</span>
+                <span className="block truncate text-xs text-[var(--faint)]">{u.email} · {u.accountType}{u.profileCategory ? ` · ${u.profileCategory}` : ""} · desde {fmtDate(u.createdAt)}</span>
+              </span>
+              <Chip tone={u.status === "active" ? "green" : "red"}>{u.status === "active" ? "Activa" : "Suspendida"}</Chip>
+              {u.accountType !== "admin" && (
+                <button
+                  type="button"
+                  disabled={setStatus.isPending}
+                  onClick={() => setStatus.mutate({ userId: u.id, status: u.status === "active" ? "suspended" : "active" })}
+                  className="rounded-lg bg-[var(--surface-2)] px-3 py-2 text-xs font-bold text-[var(--text)]"
+                >
+                  {u.status === "active" ? "Suspender" : "Reactivar"}
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="adm-pay-h" className="mt-9">
+        <h2 id="adm-pay-h" className="text-xl font-extrabold text-[var(--text)]">Pagos recientes</h2>
+        <p className="mt-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">
+          Proveedor: Stripe Connect — la cuenta de la plataforma está conectada, pero el cobro real sigue en modo de pruebas hasta que el dueño lo active expresamente. Ningún cargo real se ha realizado. Reparto: contratos 95% profesional / 5% KYVA; membresías 100% KYVA.
+        </p>
+        {data.data.payments.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin pagos registrados.</p>}
+        <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+          {data.data.payments.map((pay) => (
+            <li key={pay.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm">
+              <span className="text-[var(--dim)]"><span className="font-bold text-[var(--text)]">{pay.userName}</span> · {pay.kind === "service" ? "Servicio" : "Membresía"} · {pay.reference} · {fmtDate(pay.createdAt)}</span>
+              <span className="text-right">
+                <span className="block font-extrabold text-[var(--text)]">{money(pay.amount)}</span>
+                <span className="block text-xs text-[var(--faint)]">{pay.status === "refunded_test" ? "REEMBOLSADO · devuelto al cliente en su totalidad, comisión incluida" : pay.kind === "service" ? `KYVA ${money(pay.commissionMxn)} · Pro ${money(pay.proNetMxn)}` : `Íntegra a KYVA ${money(pay.commissionMxn)}`}</span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </div>
+  );
+}

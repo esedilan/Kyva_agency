@@ -1,0 +1,9 @@
+{
+  "description": "KYVA AGENCY, a marketplace platform that connects clients who need professional services with professionals and companies who offer them, with search, profiles, requests, proposals, chat, subscriptions, payments, wallet and admin panels.",
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [],
+  "name": "KYVA AGENCY",
+  "platformVersion": 32,
+  "runtime": "typescript",
+  "slug": "kyva-agency"
+}

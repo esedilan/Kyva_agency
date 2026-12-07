@@ -1,0 +1,642 @@
+// KYVA shared UI kit: brand mark, monogram avatars, badges, formatting.
+
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import {
+BookOpen, Briefcase, Calculator, Camera, Compass, Flower2, Hammer, HeartPulse,
+Home, MapPin, Megaphone, PartyPopper, PenTool, Scale, Sparkles, Truck, Code2, Star,
+BadgeCheck, ShieldCheck, MailCheck, PhoneCall, FileCheck2, Check, CircleDashed,
+Crown, TriangleAlert, Building2,
+} from "lucide-react";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api, type ApiResponse } from "./api";
+import { categoryImage, kubi } from "./catimg";
+import { locale, t, tx } from "./i18n";
+
+export const FIELDS = actionFields<typeof Actions>();
+
+export type Profile = ApiResponse<typeof api, "bootstrap">["featured"][number];
+export type ServiceRequest = ApiResponse<typeof api, "bootstrap">["latestRequests"][number];
+export type Category = ApiResponse<typeof api, "bootstrap">["categories"][number];
+export type SessionUser = ApiResponse<typeof api, "login">["user"];
+export type Subscription = ApiResponse<typeof api, "getSession">["subscriptions"][number];
+
+export const money = (n: number) =>
+  n === 0 ? "$0" : `$${n.toLocaleString(locale())} MXN`;
+
+export const moneyShort = (n: number) => `$${n.toLocaleString(locale())}`;
+
+export const fmtDate = (iso: string) =>
+  new Date(iso).toLocaleDateString(locale(), { day: "numeric", month: "short", year: "numeric" });
+
+export const fmtDateTime = (iso: string) =>
+  new Date(iso).toLocaleString(locale(), { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+
+/**
+ * Official KYVA AGENCY wordmark, following the brand owner's logo: just
+ * "KYVΛ" in bold with the peak-A (Λ) as the final letter and "AGENCY"
+ * letter-spaced between two hairlines underneath — no symbol mark, a
+ * minimalist and professional signature for the header.
+ */
+export function Logo({ light = false, compact = false }: { light?: boolean; compact?: boolean }) {
+  const main = light ? "#ffffff" : "#163b5c";
+  const sub = light ? "rgba(255,255,255,0.6)" : "#8b949e";
+  return (
+    <span className="inline-flex flex-col leading-none" aria-label="KYVA AGENCY">
+      <span className="text-[21px] font-extrabold tracking-[0.09em]" style={{ color: main }} aria-hidden="true">
+        KYV<span className="inline-block -translate-y-[1px]">Λ</span>
+      </span>
+      {!compact && (
+        <span className="mt-[5px] flex items-center gap-1.5" aria-hidden="true">
+          <span className="h-px flex-1" style={{ background: sub }} />
+          <span className="text-[8.5px] font-bold tracking-[0.44em]" style={{ color: sub }}>
+            AGENCY
+          </span>
+          <span className="h-px flex-1" style={{ background: sub }} />
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** KUBI, the official KYVA mascot (brand owner's artwork). */
+export function Kubi({ size = 96, className = "" }: { size?: number; className?: string }) {
+  return (
+    <img
+      src={kubi}
+      alt={t("hero.kubiAlt")}
+      width={size}
+      height={size}
+      className={`rounded-full object-cover ${className}`}
+      loading="lazy"
+    />
+  );
+}
+
+const AVATAR_HUES = ["#2878b9", "#163b5c", "#20a47a", "#7a4b9e", "#b95a28", "#28786e", "#9e2f4f", "#4a5db0"];
+
+export function Avatar({ name, size = 44, src = "" }: { name: string; size?: number; src?: string }) {
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt=""
+        aria-hidden="true"
+        className="shrink-0 select-none rounded-full object-cover"
+        style={{ width: size, height: size }}
+        loading="lazy"
+      />
+    );
+  }
+  const initials = name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]!.toUpperCase())
+    .join("");
+  const hue = AVATAR_HUES[(name.charCodeAt(0) + name.length) % AVATAR_HUES.length]!;
+  return (
+    <span
+      className="grid shrink-0 select-none place-items-center rounded-full font-bold text-white"
+      style={{ width: size, height: size, background: hue, fontSize: Math.round(size * 0.36) }}
+      aria-hidden="true"
+    >
+      {initials}
+    </span>
+  );
+}
+
+export function Stars({ value, size = 14 }: { value: number; size?: number }) {
+  return (
+    <span className="inline-flex items-center gap-0.5" aria-label={`${value} ${t("common.starsOf")}`}>
+      {[1, 2, 3, 4, 5].map((i) => (
+        <Star
+          key={i}
+          size={size}
+          className={i <= Math.round(value) ? "fill-[#e8a33d] text-[#e8a33d]" : "text-[var(--faint)]"}
+          aria-hidden="true"
+        />
+      ))}
+    </span>
+  );
+}
+
+export function Chip({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "blue" | "green" | "amber" | "red" }) {
+  const tones: Record<string, string> = {
+    neutral: "bg-[var(--surface-2)] text-[var(--dim)]",
+    blue: "bg-[var(--accent-soft)] text-[var(--accent-strong)]",
+    green: "bg-[var(--green-soft)] text-[#14704f]",
+    amber: "bg-[var(--amber-soft)] text-[var(--amber)]",
+    red: "bg-[var(--red-soft)] text-[var(--red)]",
+  };
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${tones[tone]}`}>
+      {children}
+    </span>
+  );
+}
+
+export function VerifiedBadges({ profile, size = 14 }: { profile: Profile; size?: number }) {
+  const items: Array<{ ok: boolean; label: string; Icon: typeof ShieldCheck }> = [
+    { ok: profile.identityVerified, label: t("badge.identity"), Icon: ShieldCheck },
+    { ok: profile.credentialsReviewed, label: t("badge.credentials"), Icon: FileCheck2 },
+    { ok: profile.emailVerified, label: t("badge.email"), Icon: MailCheck },
+    { ok: profile.phoneVerified, label: t("badge.phone"), Icon: PhoneCall },
+  ];
+  const shown = items.filter((i) => i.ok);
+  if (shown.length === 0) return null;
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      {shown.map(({ label, Icon }) => (
+        <span
+          key={label}
+          className="inline-flex items-center gap-1 rounded-full bg-[var(--green-soft)] px-2 py-0.5 text-[11px] font-bold text-[#14704f]"
+        >
+          <Icon size={size - 2} aria-hidden="true" /> {label}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+export function CategoryIcon({ icon, size = 22 }: { icon: string; size?: number }) {
+  const map: Record<string, typeof Briefcase> = {
+    scale: Scale,
+    heart: HeartPulse,
+    pen: PenTool,
+    code: Code2,
+    home: Home,
+    wrench: Hammer,
+    calculator: Calculator,
+    megaphone: Megaphone,
+    camera: Camera,
+    book: BookOpen,
+    party: PartyPopper,
+    sparkles: Sparkles,
+    truck: Truck,
+    compass: Compass,
+    flower: Flower2,
+    briefcase: Briefcase,
+  };
+  const Icon = map[icon] ?? Briefcase;
+  return <Icon size={size} aria-hidden="true" />;
+}
+
+export function modalityLabel(v: string): string {
+  return tx(`modality.${v}`);
+}
+
+export function urgencyLabel(v: string): string {
+  return tx(`urgency.${v}`);
+}
+
+type StatusTone = "neutral" | "blue" | "green" | "amber" | "red";
+
+const CONTRACT_TONES: Record<string, StatusTone> = {
+  pending_payment: "amber",
+  paid: "blue",
+  in_progress: "blue",
+  delivered: "blue",
+  completed: "green",
+  cancelled: "neutral",
+  refund_requested: "amber",
+  refunded: "neutral",
+  disputed: "red",
+};
+
+export function contractStatus(v: string): { label: string; tone: StatusTone } {
+  return { label: tx(`cstatus.${v}`), tone: CONTRACT_TONES[v] ?? "neutral" };
+}
+
+const PROPOSAL_TONES: Record<string, StatusTone> = {
+  sent: "blue",
+  accepted: "green",
+  rejected: "neutral",
+  changes_requested: "amber",
+};
+
+export function proposalStatus(v: string): { label: string; tone: StatusTone } {
+  return { label: tx(`pstatus.${v}`), tone: PROPOSAL_TONES[v] ?? "blue" };
+}
+
+/** KYVA LIVE availability chip data for a profile's availability state. */
+export function availabilityInfo(status: string): { label: string; dot: string; pulse: boolean } {
+  switch (status) {
+    case "disponible":
+      return { label: tx("live.disponible"), dot: "#20a47a", pulse: true };
+    case "ocupado":
+      return { label: tx("live.ocupado"), dot: "#e8a33d", pulse: false };
+    case "pronto":
+      return { label: tx("live.pronto"), dot: "#4384ff", pulse: false };
+    default:
+      return { label: tx("live.no_disponible"), dot: "#8b949e", pulse: false };
+  }
+}
+
+export function EmptyState({ title, body, children }: { title: string; body: string; children?: ReactNode }) {
+  return (
+    <div className="rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface)] px-6 py-10 text-center">
+      <p className="text-base font-bold text-[var(--text)]">{title}</p>
+      <p className="mx-auto mt-1 max-w-md text-sm text-[var(--dim)]">{body}</p>
+      {children && <div className="mt-4 flex flex-wrap justify-center gap-2">{children}</div>}
+    </div>
+  );
+}
+
+export function RatingSummary({ profile }: { profile: Profile }) {
+  if (profile.rating === null) {
+    return <span className="text-xs font-semibold text-[var(--faint)]">{t("common.noReviewsYet")}</span>;
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <Stars value={profile.rating} />
+      <span className="text-sm font-bold text-[var(--text)]">{profile.rating.toFixed(1)}</span>
+      <span className="text-xs text-[var(--faint)]">({profile.reviewCount} {t("common.reviews")})</span>
+    </span>
+  );
+}
+
+export function Reveal({
+  children,
+  delay = 0,
+  className = "",
+}: {
+  children: ReactNode;
+  delay?: number;
+  className?: string;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    // Safety net: content must never stay hidden if the observer is slow
+    // or unsupported — reveal everything shortly after mount regardless.
+    const fallback = window.setTimeout(() => el.classList.add("is-in"), 1400);
+    if (!("IntersectionObserver" in window)) return () => window.clearTimeout(fallback);
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) {
+            e.target.classList.add("is-in");
+            io.unobserve(e.target);
+          }
+        }
+      },
+      { threshold: 0.05, rootMargin: "0px 0px 320px 0px" },
+    );
+    io.observe(el);
+    return () => {
+      window.clearTimeout(fallback);
+      io.disconnect();
+    };
+  }, []);
+  return (
+    <div
+      ref={ref}
+      className={`reveal ${className}`}
+      style={{ "--reveal-delay": `${delay}ms` } as CSSProperties}
+    >
+      {children}
+    </div>
+  );
+}
+
+/** Animated number that counts up the first time it scrolls into view. */
+export function CountUp({ value, className = "" }: { value: number; className?: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [display, setDisplay] = useState(0);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    let raf = 0;
+    let started = false;
+    const run = () => {
+      if (started) return;
+      started = true;
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        setDisplay(value);
+        return;
+      }
+      const t0 = performance.now();
+      const dur = 1100;
+      const tick = (t: number) => {
+        const p = Math.min(1, (t - t0) / dur);
+        setDisplay(Math.round(value * (1 - Math.pow(1 - p, 3))));
+        if (p < 1) raf = requestAnimationFrame(tick);
+      };
+      raf = requestAnimationFrame(tick);
+    };
+    // Safety net: a counter must never sit at 0 forever (full-page captures,
+    // slow observers) — the displayed figure has to match the real value.
+    const fallback = window.setTimeout(run, 1600);
+    if (!("IntersectionObserver" in window)) {
+      run();
+      return () => window.clearTimeout(fallback);
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          run();
+          io.disconnect();
+        }
+      },
+      { threshold: 0.4 },
+    );
+    io.observe(el);
+    return () => {
+      window.clearTimeout(fallback);
+      io.disconnect();
+      cancelAnimationFrame(raf);
+    };
+  }, [value]);
+  return (
+    <span ref={ref} className={className}>
+      {display.toLocaleString("es-MX")}
+    </span>
+  );
+}
+
+/** Subtle scroll parallax: returns a ref + the current translateY in px. */
+export function useParallax(speed = 0.12) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [offset, setOffset] = useState(0);
+  useEffect(() => {
+    let raf = 0;
+    const onScroll = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        const el = ref.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        setOffset(Math.round(-rect.top * speed));
+      });
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      cancelAnimationFrame(raf);
+    };
+  }, [speed]);
+  return { ref, offset };
+}
+
+/**
+ * Pointer-tracking 3D tilt wrapper with a moving light glare.
+ * No-ops on touch pointers and when reduced motion is preferred.
+ */
+export function Tilt({
+  children,
+  className = "",
+  innerClassName = "",
+  max = 5,
+}: {
+  children: ReactNode;
+  className?: string;
+  innerClassName?: string;
+  max?: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const onMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const el = ref.current;
+    if (!el || e.pointerType !== "mouse") return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const r = el.getBoundingClientRect();
+    const px = (e.clientX - r.left) / r.width;
+    const py = (e.clientY - r.top) / r.height;
+    el.style.transform = `rotateX(${((0.5 - py) * max).toFixed(2)}deg) rotateY(${((px - 0.5) * max).toFixed(2)}deg)`;
+    el.style.setProperty("--mx", `${(px * 100).toFixed(1)}%`);
+    el.style.setProperty("--my", `${(py * 100).toFixed(1)}%`);
+  };
+  const onLeave = () => {
+    const el = ref.current;
+    if (el) el.style.transform = "";
+  };
+  return (
+    <div className={`tilt-wrap ${className}`}>
+      <div
+        ref={ref}
+        className={`tilt relative transition-transform duration-300 ease-out ${innerClassName}`}
+        onPointerMove={onMove}
+        onPointerLeave={onLeave}
+      >
+        {children}
+        <span className="tilt-glare rounded-[inherit]" aria-hidden="true" />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * KYVA trust passport: an animated verification ring + the exact checklist
+ * of what KYVA has (and has not) checked about a professional. Only real
+ * verification flags from the profile are counted — nothing is invented.
+ */
+export function TrustPassport({ profile }: { profile: Profile }) {
+  const checks: Array<{ ok: boolean; label: string; detail: string; Icon: typeof ShieldCheck }> = [
+    { ok: profile.identityVerified, label: t("badge.identity"), detail: t("passport.identityD"), Icon: ShieldCheck },
+    { ok: profile.credentialsReviewed, label: t("badge.credentials"), detail: t("passport.credentialsD"), Icon: FileCheck2 },
+    { ok: profile.emailVerified, label: t("badge.email"), detail: t("passport.emailD"), Icon: MailCheck },
+    { ok: profile.phoneVerified, label: t("badge.phone"), detail: t("passport.phoneD"), Icon: PhoneCall },
+    { ok: profile.reviewCount > 0, label: t("passport.reviews"), detail: t("passport.reviewsD"), Icon: Star },
+  ];
+  const done = checks.filter((c) => c.ok).length;
+  const pct = Math.round((done / checks.length) * 100);
+  const R = 34;
+  const C = 2 * Math.PI * R;
+  const [ring, setRing] = useState(0);
+  useEffect(() => {
+    const t = window.setTimeout(() => setRing(pct), 250);
+    return () => window.clearTimeout(t);
+  }, [pct]);
+  return (
+    <section className="glass-dark overflow-hidden rounded-[26px] p-5" aria-label={t("passport.aria")}>
+      <div className="flex items-center gap-4">
+        <span className="relative grid h-[84px] w-[84px] shrink-0 place-items-center" role="img" aria-label={`${t("passport.levelLabel")}: ${pct}%`}>
+          <svg width="84" height="84" viewBox="0 0 84 84" aria-hidden="true">
+            <circle cx="42" cy="42" r={R} fill="none" stroke="rgba(255,255,255,0.16)" strokeWidth="7" />
+            <circle
+              cx="42" cy="42" r={R} fill="none"
+              stroke="#20a47a" strokeWidth="7" strokeLinecap="round"
+              strokeDasharray={C}
+              strokeDashoffset={C - (C * ring) / 100}
+              transform="rotate(-90 42 42)"
+              style={{ transition: "stroke-dashoffset 1.2s cubic-bezier(0.22,1,0.36,1)" }}
+            />
+          </svg>
+          <span className="absolute text-center leading-none">
+            <span className="block text-lg font-extrabold">{pct}%</span>
+            <span className="block text-[8px] font-bold uppercase tracking-wider text-white/60">{t("passport.verifiedPct")}</span>
+          </span>
+        </span>
+        <div>
+          <p className="flex items-center gap-1.5 text-[15px] font-extrabold">
+            <ShieldCheck size={17} className="text-[#7fe3c3]" aria-hidden="true" /> {t("passport.title")}
+          </p>
+          <p className="mt-1 text-xs leading-relaxed text-white/70">
+            {t("passport.body")}
+          </p>
+        </div>
+      </div>
+      <ul className="mt-4 space-y-2">
+        {checks.map(({ ok, label, detail, Icon }) => (
+          <li
+            key={label}
+            className={`flex items-center gap-3 rounded-2xl px-3 py-2.5 ${ok ? "bg-white/10" : "bg-white/[0.04] opacity-75"}`}
+          >
+            <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-full ${ok ? "bg-[#20a47a] text-white" : "bg-white/10 text-white/50"}`}>
+              <Icon size={15} aria-hidden="true" />
+            </span>
+            <span className="min-w-0 flex-1 leading-tight">
+              <span className="block text-[13px] font-extrabold">{label}</span>
+              <span className="block truncate text-[11px] text-white/60">{detail}</span>
+            </span>
+            {ok
+              ? <Check size={16} className="shrink-0 text-[#7fe3c3]" aria-label={t("passport.checked")} />
+              : <CircleDashed size={16} className="shrink-0 text-white/40" aria-label={t("passport.unchecked")} />}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+export function ProCard({
+  profile,
+  onOpen,
+}: {
+  profile: Profile;
+  onOpen: (profileId: number) => void;
+}) {
+  const name = profile.businessName || profile.ownerName;
+  const live = availabilityInfo(profile.availabilityStatus);
+  return (
+    <Tilt innerClassName="rounded-[26px]">
+    <button
+      type="button"
+      onClick={() => onOpen(profile.id)}
+      className="group lift block w-full overflow-hidden rounded-[26px] text-left"
+      aria-label={`${t("common.viewProfileOf")} ${name}`}
+    >
+      <span
+        className="relative block aspect-[16/10] overflow-hidden"
+        style={{ viewTransitionName: `kyva-pro-${profile.id}` } as CSSProperties}
+      >
+        <img
+          src={profile.bannerUrl || categoryImage(profile.category)}
+          alt={`${t("common.workScene")} ${profile.category}`}
+          className="h-full w-full object-cover transition duration-700 ease-out group-hover:scale-[1.06]"
+          loading="lazy"
+        />
+        <span className="absolute inset-0 bg-gradient-to-t from-[#101820]/45 via-transparent to-transparent" aria-hidden="true" />
+        <span className="glass-chip absolute left-3 top-3 inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-extrabold">
+          {profile.category}
+        </span>
+        <span className="glass-chip absolute right-3 top-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-extrabold">
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${live.pulse ? "animate-pulse" : ""}`}
+            style={{ background: live.dot }}
+            aria-hidden="true"
+          />
+          {live.label}
+        </span>
+        <span className="glass-dark absolute bottom-3 left-3 inline-flex items-center gap-2 rounded-2xl py-1.5 pl-1.5 pr-3">
+          <Avatar name={name} size={34} src={profile.avatarUrl} />
+          <span className="leading-tight">
+            <span className="flex items-center gap-1 text-[13px] font-extrabold text-white">
+              <span className="max-w-[170px] truncate">{name}</span>
+              {profile.credentialsReviewed && <BadgeCheck size={14} className="shrink-0 text-[#35d99a]" aria-label={t("badge.verified")} />}
+              {profile.isCompany && (
+                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-white/20 px-1.5 py-0.5 text-[9px] font-extrabold tracking-wide text-white">
+                  <Building2 size={10} aria-hidden="true" /> {t("common.company")}
+                </span>
+              )}
+              {profile.isVip && (
+                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#e8a33d] px-1.5 py-0.5 text-[9px] font-extrabold tracking-wide text-[#3a2703]">
+                  <Crown size={10} aria-hidden="true" /> VIP
+                </span>
+              )}
+            </span>
+            <span className="flex items-center gap-1 text-[11px] font-semibold text-white/75">
+              <MapPin size={11} aria-hidden="true" /> {profile.location}
+            </span>
+          </span>
+        </span>
+        {profile.rating !== null && (
+          <span className="glass-chip absolute bottom-3 right-3 inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-extrabold">
+            <Star size={12} className="fill-[#e8a33d] text-[#e8a33d]" aria-hidden="true" />
+            {profile.rating.toFixed(1)}
+            <span className="font-semibold text-[#5d6871]">({profile.reviewCount})</span>
+          </span>
+        )}
+      </span>
+      <span className="glass-strong block border-t-0 px-4 pb-4 pt-3">
+        <span className="line-clamp-2 block min-h-[40px] text-[14px] font-bold leading-snug text-[var(--text)]">{profile.headline}</span>
+        {!profile.credentialsReviewed && (
+          <span className="mt-2 inline-flex items-center gap-1 rounded-full bg-[var(--amber-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--amber)]">
+            <TriangleAlert size={11} aria-hidden="true" /> {t("alert.nocedulaChip")}
+          </span>
+        )}
+        <span className="mt-2.5 flex items-end justify-between">
+          <span className="text-xs font-medium text-[var(--faint)]">
+            {profile.yearsExperience} {t("common.yearsExp")} · {modalityLabel(profile.modality)}
+          </span>
+          <span className="text-right leading-none">
+            <span className="block text-[10px] font-bold uppercase tracking-wide text-[var(--faint)]">{t("common.from")}</span>
+            <span className="text-[17px] font-extrabold text-[var(--text)]">{moneyShort(profile.priceFrom)}</span>
+          </span>
+        </span>
+      </span>
+    </button>
+    </Tilt>
+  );
+}
+
+export function RequestCard({
+  request,
+  onOpen,
+}: {
+  request: ServiceRequest;
+  onOpen: (requestId: number) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(request.id)}
+      className="group lift glass block w-full overflow-hidden rounded-[26px] text-left"
+      aria-label={`${request.title}`}
+    >
+      <span className="flex">
+        <span
+          className="relative hidden w-32 shrink-0 overflow-hidden sm:block"
+          style={{ viewTransitionName: `kyva-req-${request.id}` } as CSSProperties}
+        >
+          <img
+            src={categoryImage(request.category)}
+            alt=""
+            className="absolute inset-0 h-full w-full object-cover transition duration-700 ease-out group-hover:scale-[1.07]"
+            loading="lazy"
+          />
+        </span>
+        <span className="min-w-0 flex-1 p-5">
+          <span className="flex flex-wrap items-center gap-1.5">
+            <Chip tone="blue">{request.category}</Chip>
+            {request.urgency === "alta" && <Chip tone="red">{urgencyLabel("alta")}</Chip>}
+            <Chip>{modalityLabel(request.modality)}</Chip>
+          </span>
+          <span className="mt-2.5 line-clamp-2 block text-[15px] font-extrabold leading-snug text-[var(--text)]">
+            {request.title}
+          </span>
+          <span className="mt-1.5 line-clamp-2 block text-sm text-[var(--dim)]">{request.description}</span>
+          <span className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3 text-xs text-[var(--faint)]">
+            <span>{request.location || t("common.noLocation")} · {fmtDate(request.createdAt)}</span>
+            <span className="font-bold text-[var(--text)]">
+              {request.budget > 0 ? `${t("common.budget")} ${moneyShort(request.budget)}` : t("common.toQuote")}
+            </span>
+            <span>{request.proposalCount} {t("common.proposals")}</span>
+          </span>
+        </span>
+      </span>
+    </button>
+  );
+}

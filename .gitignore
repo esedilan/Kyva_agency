@@ -1,0 +1,36 @@
+# KYVA AGENCY — código fuente completo del sitio.
+# Lo que NUNCA se sube: la base de datos de la plataforma (contiene
+# datos de usuarios y hashes de contraseñas), salidas de compilación,
+# capturas de auditoría y dependencias instaladas.
+
+# Base de datos y datos en vivo
+app.db
+app.db-shm
+app.db-wal
+*.db
+
+# Salidas de compilación / artefactos generados
+.space-build/
+.space-build-cvm/
+client/dist-cvm/
+client/dist/
+dist/
+
+# Auditorías y capturas
+audits/
+
+# Dependencias y cachés
+node_modules/
+.bun-cache/
+
+# Interno de la plataforma Muse
+.harness/
+.xmds-icon
+
+# Secretos locales (solo existe .env.example, sin valores reales)
+.env
+.env.*
+!.env.example
+
+# Cachés de compilación TypeScript
+*.tsbuildinfo

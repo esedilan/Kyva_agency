@@ -1,0 +1,2998 @@
+// Public surfaces: landing, marketplace explorer, professional profiles,
+// request board + detail, plans, help, and auth screens.
+
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, Building2, CalendarClock, Check, Clock, CreditCard, Crown, FileCheck2, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
+MapPin, Megaphone, MessageCircle, PlusCircle, Scale, Search, ShieldCheck, SlidersHorizontal, Sparkles, Star, TriangleAlert, Wallet, Zap,
+} from "lucide-react";
+import { api } from "./api";
+import type { Shell } from "./types";
+import {
+Avatar, Chip, CountUp, EmptyState, FIELDS, Kubi, Logo, availabilityInfo, modalityLabel,
+ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel,
+VerifiedBadges, fmtDate, money, moneyShort, useParallax, type Profile
+} from "./ui";
+import { categoryImage, heroPros, kubiPoster, phone3d, shield3d } from "./catimg";
+import { t } from "./i18n";
+
+// ---------------- Discover home (search-first, Airbnb / Fever style) ----------------
+
+/** Light supply card for the hero orbit (a real verified professional). */
+function HeroProCard({ profile, onOpen, className = "", style }: { profile: Profile; onOpen: (id: number) => void; className?: string; style?: CSSProperties }) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(profile.id)}
+      style={style}
+      className={`block w-full rounded-[22px] border border-[var(--border)] bg-[var(--surface)] p-4 text-left shadow-[0_20px_44px_rgba(16,24,32,0.16)] transition hover:shadow-[0_28px_56px_rgba(16,24,32,0.22)] active:scale-[0.98] ${className}`}
+      aria-label={`${profile.businessName || profile.ownerName} — ${profile.category}`}
+    >
+      <span className="flex items-center gap-3">
+        <Avatar name={profile.businessName || profile.ownerName} size={42} />
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5 truncate text-sm font-extrabold text-[var(--text)]">
+            <span className="truncate">{profile.businessName || profile.ownerName}</span>
+            {profile.credentialsReviewed && <BadgeCheck size={15} className="shrink-0 text-[var(--green)]" aria-hidden="true" />}
+          </span>
+          <span className="block truncate text-xs font-medium text-[var(--dim)]">{profile.headline}</span>
+        </span>
+      </span>
+      <span className="mt-3 flex items-center justify-between gap-2">
+        <span className="truncate rounded-full bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent)]">{profile.category}</span>
+        <span className="shrink-0 text-xs font-semibold text-[var(--dim)]">
+          {t("common.from")} <span className="text-sm font-extrabold text-[var(--text)]">{moneyShort(profile.priceFrom)}</span>
+        </span>
+      </span>
+      {profile.rating !== null && (
+        <span className="mt-2.5 flex items-center gap-1.5">
+          <Stars value={profile.rating} size={12} />
+          <span className="text-xs font-bold text-[var(--text)]">{profile.rating.toFixed(1)}</span>
+          <span className="text-[11px] font-medium text-[var(--faint)]">({profile.reviewCount})</span>
+        </span>
+      )}
+    </button>
+  );
+}
+
+/** Light live-demand card for the hero orbit (a real open request). */
+function HeroRequestCard({ request, onOpen, className = "", style }: { request: { id: number; title: string; category: string; location: string; proposalCount: number }; onOpen: () => void; className?: string; style?: CSSProperties }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      style={style}
+      className={`block w-full rounded-[22px] border border-[var(--border)] bg-[var(--surface)] p-4 text-left shadow-[0_20px_44px_rgba(16,24,32,0.16)] transition hover:shadow-[0_28px_56px_rgba(16,24,32,0.22)] active:scale-[0.98] ${className}`}
+      aria-label={`${t("hero.demandLive")}: ${request.title}`}
+    >
+      <span className="line-clamp-2 block text-sm font-extrabold leading-snug text-[var(--text)]">{request.title}</span>
+      <span className="mt-2 block truncate text-xs font-medium text-[var(--dim)]">
+        {request.category} · {request.location || "México"}
+      </span>
+      <span className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-[11px] font-bold text-[var(--green)]">
+        {request.proposalCount} {t("hero.proposalsWord")}
+      </span>
+    </button>
+  );
+}
+
+export function Landing({ shell }: { shell: Shell }) {
+  const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
+  const [q, setQ] = useState("");
+  // Pointer parallax: the orbit glow, the photo shapes and the floating
+  // real cards sit at different depths and lean with the visitor's
+  // cursor. Fine pointers only, transform-only, off with reduced motion.
+  const heroRef = useRef<HTMLElement | null>(null);
+  const [tilt, setTilt] = useState({ x: 0, y: 0 });
+  const onHeroPointer = (e: ReactPointerEvent<HTMLElement>) => {
+    if (e.pointerType !== "mouse") return;
+    const el = heroRef.current;
+    if (!el || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return;
+    setTilt({ x: (e.clientX - r.left) / r.width - 0.5, y: (e.clientY - r.top) / r.height - 0.5 });
+  };
+
+  // The radial glow around the composer breathes harder while the
+  // visitor is writing in it.
+  const [composerFocus, setComposerFocus] = useState(false);
+
+  // Live-demand ticker: real open requests rotate through the hero.
+  const liveRequests = boot.data?.latestRequests ?? [];
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (liveRequests.length < 2) return;
+    const id = window.setInterval(() => setTick((v) => v + 1), 3600);
+    return () => window.clearInterval(id);
+  }, [liveRequests.length]);
+  const tickerRequest = liveRequests.length > 0 ? liveRequests[tick % liveRequests.length] : undefined;
+  const heroPro = boot.data?.featured.find((p) => p.credentialsReviewed) ?? boot.data?.featured[0];
+  const heroRequest = liveRequests[0];
+
+  const submitSearch = (e: FormEvent) => {
+    e.preventDefault();
+    shell.go({ name: "explore", query: q });
+  };
+
+  const available = (boot.data?.featured ?? []).filter((p) => p.availableToday);
+  const railPros = available.length >= 3 ? available : (boot.data?.featured ?? []);
+  const support = useQuery({ queryKey: ["supportInfo"], queryFn: () => api.supportInfo({}) });
+
+  return (
+    <div className="clip-x mx-auto max-w-6xl px-4">
+      {/* THE ORBIT — the hero rebuilt from the owner's three references,
+          with NO navy panel and NO dark background: the page stays light
+          and serious (CyberNest restraint, faint isometric grid), the
+          slogan is set in monumental condensed type with an editorial
+          photo pill inside the headline (Upfluence), and the search is
+          an AI composer (Luminai) from which a blue radial circle
+          radiates across the full width — a breathing glow plus sonar
+          rings that keep expanding out of the search bar. Real demand
+          and real verified supply float over an editorial photo strip
+          of real categories. Everything moves, everything is tappable,
+          and every card and number is a live platform record. */}
+      <section
+        ref={heroRef}
+        onPointerMove={onHeroPointer}
+        onPointerLeave={() => setTilt({ x: 0, y: 0 })}
+        className="clip-x relative mt-3 sm:mt-5"
+        aria-label={t("hero.mainSearch")}
+      >
+        <div className="iso-grid absolute inset-x-0 top-0 h-[430px]" aria-hidden="true" />
+
+        <div className="relative mx-auto max-w-3xl pt-8 text-center sm:pt-12">
+          <button
+            type="button"
+            onClick={() => shell.go({ name: "aimatch" })}
+            className="kyva-rise inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] py-2 pl-2.5 pr-4 text-xs font-extrabold text-[var(--text)] shadow-[0_6px_18px_rgba(16,24,32,0.08)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95"
+          >
+            <span className="grid h-5 w-5 place-items-center rounded-full bg-[var(--accent)] text-white">
+              <Sparkles size={11} aria-hidden="true" />
+            </span>
+            {t("hero.kubiCta")}
+            <ArrowRight size={13} className="text-[var(--faint)]" aria-hidden="true" />
+          </button>
+
+          <h1 className="kyva-rise mt-6" style={{ animationDelay: "60ms" }}>
+            <span className="font-display block text-[56px] uppercase leading-[0.98] text-[var(--text)] sm:text-[94px] lg:text-[104px]">
+              {t("hero.supplyWord")}
+              <span className="mx-2 inline-block h-[0.52em] w-[1.35em] overflow-hidden rounded-full align-[-0.06em] shadow-[0_10px_24px_rgba(16,24,32,0.25)] ring-1 ring-black/10 sm:mx-3" aria-hidden="true">
+                <img src={heroPros} alt="" className="h-full w-full object-cover" />
+              </span>
+            </span>
+            <span className="serif-accent my-1 block text-[27px] leading-tight text-[var(--dim)] sm:my-1.5 sm:text-[38px]">
+              {t("hero.meetsLine")}
+            </span>
+            <span className="font-display block text-[56px] uppercase leading-[0.98] text-[var(--text)] sm:text-[94px] lg:text-[104px]">
+              {t("hero.demandWord")}<span className="text-[var(--accent)]">.</span>
+            </span>
+          </h1>
+          <p className="kyva-rise mx-auto mt-5 max-w-xl text-[15px] font-medium leading-relaxed text-[var(--dim)] sm:text-base" style={{ animationDelay: "120ms" }}>
+            {t("hero.subtitle")}
+          </p>
+        </div>
+
+        {/* THE SEARCH ORBIT — a blue circle radiates out of the composer:
+            a breathing radial glow and sonar rings expanding across the
+            full width, leaning with the pointer and swelling on focus.
+            The layer is a TRUE SQUARE (aspect-square) sized in viewport
+            units, its gradient is drawn `closest-side` so it completes
+            — fully transparent — inside its own box, the rings are sized
+            as a fraction of the square so they expand WITHIN the circle,
+            and the whole layer wears a radial mask (.orbit-mask) that
+            dissolves it before any edge: the circle is never sliced by
+            its container or by the section clip, on any phone. */}
+        <div className="relative mx-auto mt-11 max-w-2xl sm:mt-14">
+          <div
+            aria-hidden="true"
+            className="orbit-mask pointer-events-none absolute left-1/2 top-1/2 aspect-square w-[min(120vw,880px)]"
+            style={{
+              transform: `translate(-50%, -50%) translate3d(${tilt.x * -22}px, ${tilt.y * -16}px, 0) scale(${composerFocus ? 1.07 : 1})`,
+              opacity: composerFocus ? 1 : 0.88,
+              transition: "transform 0.5s ease-out, opacity 0.5s ease-out",
+            }}
+          >
+            <div
+              className="orbit-glow absolute left-1/2 top-1/2 h-full w-full rounded-full"
+              style={{
+                background:
+                  "radial-gradient(circle closest-side, rgba(36,107,253,0.36) 0%, rgba(36,107,253,0.17) 42%, rgba(36,107,253,0.05) 63%, transparent 78%)",
+              }}
+            />
+            <span className="orbit-ring absolute left-1/2 top-1/2 aspect-square w-[66%] rounded-full border-2 border-[rgba(36,107,253,0.45)]" />
+            <span className="orbit-ring orbit-ring-2 absolute left-1/2 top-1/2 aspect-square w-[66%] rounded-full border-2 border-[rgba(36,107,253,0.45)]" />
+            <span className="orbit-ring orbit-ring-3 absolute left-1/2 top-1/2 aspect-square w-[66%] rounded-full border border-[rgba(36,107,253,0.35)]" />
+          </div>
+
+          {/* AI COMPOSER — Luminai-style prompt bar: describe the need in
+              plain words, jump to AI MATCH, or search by keyword. */}
+          <form
+            onSubmit={submitSearch}
+            className="kyva-rise relative rounded-[26px] border border-[var(--border)] bg-[var(--surface)] p-2.5 text-left shadow-[0_24px_60px_rgba(16,24,32,0.16)]"
+            style={{ animationDelay: "180ms" }}
+          >
+            <div className="flex items-center gap-2.5 pl-1.5">
+              <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                <Sparkles size={18} aria-hidden="true" />
+              </span>
+              <label htmlFor="hero-search" className="sr-only">{t("hero.composerLabel")}</label>
+              <input
+                id="hero-search"
+                {...FIELDS.searchProfessionals.query}
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                onFocus={() => setComposerFocus(true)}
+                onBlur={() => setComposerFocus(false)}
+                placeholder={t("hero.composerPlaceholder")}
+                className="min-w-0 flex-1 bg-transparent py-2 text-[15px] font-semibold text-[var(--text)] outline-none placeholder:font-medium placeholder:text-[var(--faint)]"
+              />
+            </div>
+            <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-[var(--border)] px-1.5 pt-2.5">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => shell.go({ name: "aimatch" })}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 py-2 text-xs font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-95"
+                >
+                  <Sparkles size={13} aria-hidden="true" /> AI MATCH
+                </button>
+                <button
+                  type="button"
+                  onClick={() => shell.go({ name: "publish" })}
+                  className="hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-bold text-[var(--accent)] transition hover:bg-[var(--accent-soft)] sm:inline-flex"
+                >
+                  <PlusCircle size={15} aria-hidden="true" /> {t("hero.publish")}
+                </button>
+              </div>
+              <button
+                type="submit"
+                aria-label={t("hero.sendLabel")}
+                className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-white shadow-[0_10px_24px_rgba(36,107,253,0.45)] transition hover:opacity-90 active:scale-95"
+              >
+                <ArrowUp size={19} aria-hidden="true" />
+              </button>
+            </div>
+          </form>
+
+          {/* QUICK SEARCHES — real categories, one tap to results */}
+          <div className="kyva-rise relative mt-5 flex flex-wrap items-center justify-center gap-2" style={{ animationDelay: "230ms" }}>
+            <span className="text-xs font-bold text-[var(--dim)]">{t("hero.quickLabel")}</span>
+            {boot.data
+              ? boot.data.categories.slice(0, 5).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => shell.go({ name: "explore", category: c.name })}
+                    className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-xs font-bold text-[var(--text)] shadow-[0_4px_12px_rgba(16,24,32,0.06)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95"
+                  >
+                    {c.name}
+                  </button>
+                ))
+              : [0, 1, 2].map((i) => (
+                  <span key={i} className="shimmer block h-8 w-24 rounded-full" aria-hidden="true" />
+                ))}
+          </div>
+
+          {/* LIVE-DEMAND TICKER — real open requests, rotating */}
+          {tickerRequest && (
+            <div className="kyva-rise relative mt-5 flex justify-center" style={{ animationDelay: "270ms" }}>
+              <button
+                type="button"
+                onClick={() => shell.go({ name: "requests" })}
+                className="flex min-w-0 items-center gap-2 rounded-full py-1.5 pl-2 pr-3 text-left transition hover:bg-[var(--surface-2)] active:scale-[0.98]"
+                aria-label={`${t("hero.demandLive")}: ${tickerRequest.title}`}
+              >
+                <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
+                </span>
+                <span className="shrink-0 text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--green)]">{t("hero.demandLive")}</span>
+                <span key={tickerRequest.id} className="ticker-in min-w-0 max-w-[62vw] truncate text-[13px] font-semibold text-[var(--text)] sm:max-w-md">
+                  {tickerRequest.title}
+                </span>
+              </button>
+            </div>
+          )}
+
+          <div className="kyva-rise relative mt-6 flex flex-wrap items-center justify-center gap-2.5" style={{ animationDelay: "310ms" }}>
+            <button
+              type="button"
+              onClick={() => shell.go({ name: "explore" })}
+              className="rounded-full bg-[var(--text)] px-5 py-3 text-sm font-extrabold text-[var(--bg)] shadow-[0_12px_26px_rgba(16,24,32,0.25)] transition hover:opacity-90 active:scale-95"
+            >
+              {t("hero.findPro")}
+            </button>
+            <button
+              type="button"
+              onClick={() => (shell.user ? shell.go({ name: "profileEdit" }) : shell.go({ name: "register" }))}
+              className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-extrabold text-[var(--text)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95"
+            >
+              {t("hero.offerServices")}
+            </button>
+          </div>
+        </div>
+
+        {/* REAL NUMBERS — Luminai-style stat row on the light page */}
+        {boot.data ? (
+          <dl className="kyva-rise relative mx-auto mt-12 grid max-w-4xl grid-cols-2 gap-x-4 gap-y-6 border-t border-[var(--border)] pt-7 sm:grid-cols-4" style={{ animationDelay: "200ms" }} aria-label={t("hero.numbersLabel")}>
+            <div className="text-center">
+              <dd className="flex items-center justify-center gap-2 text-[32px] font-extrabold leading-none text-[var(--text)]">
+                <ShieldCheck size={19} className="shrink-0 text-[var(--green)]" aria-hidden="true" />
+                <CountUp value={boot.data.counts.verified} />
+              </dd>
+              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.verifiedIds")}</dt>
+            </div>
+            <div className="text-center">
+              <dd className="flex items-center justify-center gap-2 text-[32px] font-extrabold leading-none text-[var(--text)]">
+                <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
+                </span>
+                <CountUp value={boot.data.counts.requests} />
+              </dd>
+              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.openRequests")}</dt>
+            </div>
+            <div className="text-center">
+              <dd className="flex items-center justify-center gap-2 text-[32px] font-extrabold leading-none text-[var(--text)]">
+                <Check size={19} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                <CountUp value={boot.data.counts.completedContracts} />
+              </dd>
+              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.completed")}</dt>
+            </div>
+            <div className="text-center">
+              <dd className="flex items-center justify-center gap-2 text-[32px] font-extrabold leading-none text-[var(--text)]">
+                <Lock size={19} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                5%
+              </dd>
+              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.zeroFee")}</dt>
+            </div>
+          </dl>
+        ) : (
+          <div className="relative mx-auto mt-12 max-w-4xl border-t border-[var(--border)] pt-7" aria-hidden="true">
+            <span className="shimmer mx-auto block h-9 w-2/3 rounded-lg" />
+          </div>
+        )}
+
+        {/* TRUST STRIP — KYVA's verifiable differentiators, stated plainly */}
+        <ul className="kyva-rise relative mt-7 flex flex-wrap items-center justify-center gap-x-7 gap-y-2.5" style={{ animationDelay: "350ms" }}>
+          <li className="flex items-center gap-2 text-xs font-bold text-[var(--dim)]">
+            <ShieldCheck size={15} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> {t("hero.trustCedula")}
+          </li>
+          <li className="flex items-center gap-2 text-xs font-bold text-[var(--dim)]">
+            <Zap size={15} className="shrink-0 text-[var(--accent)]" aria-hidden="true" /> {t("hero.trustNoCredits")}
+          </li>
+          <li className="flex items-center gap-2 text-xs font-bold text-[var(--dim)]">
+            <Lock size={15} className="shrink-0 text-[var(--accent)]" aria-hidden="true" /> {t("hero.trustNoDataSale")}
+          </li>
+        </ul>
+
+        {/* PHOTO STRIP + FLOATING REAL CARDS — Upfluence-style editorial
+            shapes (card / arch / oval) of real categories, leaning at
+            their own angles and depths; a real live demand and a real
+            verified supply float over the strip on desktop and stack
+            above it on mobile. */}
+        <div className="relative mx-auto mt-11 max-w-5xl pb-2">
+          <div className="mb-5 grid grid-cols-1 gap-4 min-[460px]:grid-cols-2 lg:hidden">
+            <div className="min-w-0">
+              <p className="mb-2 flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--green)]">
+                <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
+                </span>
+                {t("hero.demandLive")}
+              </p>
+              {heroRequest ? (
+                <HeroRequestCard request={heroRequest} onOpen={() => shell.go({ name: "requests" })} />
+              ) : (
+                <span className="shimmer block h-28 rounded-[22px]" aria-hidden="true" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <p className="mb-2 flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--accent)]">
+                <BadgeCheck size={13} aria-hidden="true" /> {t("hero.supplyLive")}
+              </p>
+              {heroPro ? (
+                <HeroProCard profile={heroPro} onOpen={(id) => shell.go({ name: "professional", profileId: id })} />
+              ) : (
+                <span className="shimmer block h-28 rounded-[22px]" aria-hidden="true" />
+              )}
+            </div>
+          </div>
+
+          <div className="relative" aria-label={t("hero.orbitLabel")}>
+            <div className="flex items-end justify-center gap-2.5 sm:gap-4" aria-label={t("hero.stripLabel")}>
+              {boot.data
+                ? boot.data.categories.slice(0, 5).map((c, i) => {
+                    const shapes = ["rounded-[26px]", "rounded-t-full rounded-b-[26px]", "rounded-full", "rounded-[26px]", "rounded-t-full rounded-b-[26px]"];
+                    const heights = ["h-36 sm:h-56", "h-44 sm:h-64", "h-36 sm:h-56", "h-44 sm:h-64", "h-36 sm:h-56"];
+                    const rots = [-2.5, 1.5, 0, -1.5, 2.5];
+                    const depths = [10, 18, 6, 18, 10];
+                    const depth = depths[i] ?? 10;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => shell.go({ name: "explore", category: c.name })}
+                        aria-label={`${t("cats.explore")} ${c.name}`}
+                        className={`group relative min-w-0 flex-1 overflow-hidden shadow-[0_18px_36px_rgba(16,24,32,0.22)] ring-1 ring-black/5 transition-shadow duration-500 hover:shadow-[0_26px_48px_rgba(16,24,32,0.3)] ${shapes[i] ?? "rounded-[26px]"} ${heights[i] ?? "h-36"} ${i === 4 ? "hidden sm:block" : ""}`}
+                        style={{ transform: `rotate(${rots[i] ?? 0}deg) translate3d(${tilt.x * depth}px, ${tilt.y * depth}px, 0)`, transition: "transform 0.35s ease-out" }}
+                      >
+                        <img src={categoryImage(c.name, c.slug)} alt="" loading="lazy" className="h-full w-full object-cover transition duration-700 group-hover:scale-110" />
+                        <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0a1120]/85 via-[#0a1120]/35 to-transparent px-1.5 pb-2 pt-7 text-center text-[10px] font-extrabold uppercase leading-tight tracking-wide text-white">
+                          {c.name}
+                        </span>
+                      </button>
+                    );
+                  })
+                : [0, 1, 2, 3].map((i) => (
+                    <span key={i} className="shimmer block h-36 flex-1 rounded-[26px]" aria-hidden="true" />
+                  ))}
+            </div>
+
+            {heroPro && (
+              <div
+                className="absolute -left-2 top-0 z-10 hidden w-60 lg:block"
+                style={{ transform: `rotate(-4deg) translate3d(${tilt.x * 16}px, ${tilt.y * 12}px, 0)`, transition: "transform 0.35s ease-out" }}
+              >
+                <p className="mb-2 flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--accent)]">
+                  <BadgeCheck size={13} aria-hidden="true" /> {t("hero.supplyLive")}
+                </p>
+                <HeroProCard profile={heroPro} onOpen={(id) => shell.go({ name: "professional", profileId: id })} className="kyva-float" />
+              </div>
+            )}
+            {heroRequest && (
+              <div
+                className="absolute -right-2 bottom-2 z-10 hidden w-60 lg:block"
+                style={{ transform: `rotate(3deg) translate3d(${tilt.x * -16}px, ${tilt.y * -12}px, 0)`, transition: "transform 0.35s ease-out" }}
+              >
+                <p className="mb-2 flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--green)]">
+                  <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
+                  </span>
+                  {t("hero.demandLive")}
+                </p>
+                <HeroRequestCard request={heroRequest} onOpen={() => shell.go({ name: "requests" })} className="kyva-float" />
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+      {/* CATEGORY RAIL */}
+      <nav className="no-scrollbar kyva-rise -mx-4 mt-6 flex gap-4 overflow-x-auto px-4 pb-2" style={{ animationDelay: "170ms" }} aria-label={t("cats.label")}>
+        {boot.data?.categories.map((c) => (
+          <button
+            key={c.id}
+            type="button"
+            onClick={() => shell.go({ name: "explore", category: c.name })}
+            className="group w-[76px] shrink-0 text-center"
+            aria-label={`${t("cats.explore")} ${c.name}`}
+          >
+            <span className="block h-[68px] w-[68px] overflow-hidden rounded-full border-2 border-white shadow-[0_8px_20px_rgba(16,24,32,0.16)] ring-1 ring-black/5 transition duration-500 group-hover:scale-105 group-active:scale-95">
+              <img src={categoryImage(c.name, c.slug)} alt="" className="h-full w-full object-cover" loading="lazy" />
+            </span>
+            <span className="mt-2 line-clamp-2 block text-[11px] font-bold leading-tight text-[var(--dim)] transition group-hover:text-[var(--text)]">{c.name}</span>
+          </button>
+        ))}
+        {boot.isPending &&
+          Array.from({ length: 8 }).map((_, i) => (
+            <span key={i} className="block w-[76px] shrink-0" aria-hidden="true">
+              <span className="shimmer block h-[68px] w-[68px] rounded-full" />
+              <span className="shimmer mx-auto mt-2 block h-3 w-12 rounded" />
+            </span>
+          ))}
+      </nav>
+
+      {/* LIVE ACTIVITY MARQUEE — real open requests, straight from the board.
+          One single control (the whole strip opens the board): the moving
+          items themselves are decorative text, never clipped-off buttons. */}
+      {boot.data && boot.data.latestRequests.length > 0 && (
+        <button
+          type="button"
+          onClick={() => shell.go({ name: "requests" })}
+          className="marquee glass kyva-rise mt-4 block w-full overflow-hidden rounded-full py-1 text-left"
+          style={{ animationDelay: "240ms" }}
+          aria-label={t("home.marqueeLabel")}
+        >
+          <span className="marquee-track items-center gap-10 pr-10" aria-hidden="true">
+            {[...boot.data.latestRequests, ...boot.data.latestRequests].map((r, i) => (
+              <span
+                key={`${r.id}-${i}`}
+                className="flex shrink-0 items-center gap-2 whitespace-nowrap py-2 text-[13px] font-semibold text-[var(--dim)]"
+              >
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#20a47a]" />
+                <span className="font-extrabold text-[var(--text)]">{r.title}</span>
+                <span>· {r.proposalCount} propuestas · {r.location || "México"}</span>
+              </span>
+            ))}
+          </span>
+        </button>
+      )}
+
+      {/* AVAILABLE TODAY RAIL */}
+      <section aria-labelledby="avail-h" className="pt-12">
+        <Reveal>
+          <div className="flex items-end justify-between gap-4">
+            <div>
+              <h2 id="avail-h" className="flex items-center gap-2 text-[22px] font-extrabold tracking-tight text-[var(--text)]">
+                <Zap size={20} className="text-[var(--green)]" aria-hidden="true" /> {t("home.availableTitle")}
+              </h2>
+              <p className="mt-0.5 text-sm text-[var(--dim)]">{t("home.availableSub")}</p>
+            </div>
+            <button type="button" onClick={() => shell.go({ name: "explore" })} className="inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-2 text-sm font-bold text-[var(--accent)] transition hover:bg-[var(--accent-soft)]">
+              {t("home.viewAll")} <ArrowRight size={16} aria-hidden="true" />
+            </button>
+          </div>
+        </Reveal>
+        <div className="no-scrollbar -mx-4 mt-5 flex snap-x snap-mandatory gap-4 overflow-x-auto px-4 pb-3">
+          {railPros.map((p, i) => (
+            <div key={p.id} className="kyva-rise w-[290px] shrink-0 snap-start sm:w-[320px]" style={{ animationDelay: `${i * 70}ms` }}>
+              <ProCard profile={p} onOpen={(id) => shell.go({ name: "professional", profileId: id })} />
+            </div>
+          ))}
+          {boot.isPending && <p className="text-sm text-[var(--dim)]">{t("home.loadingPros")}</p>}
+        </div>
+      </section>
+
+      {/* CATEGORY MOSAIC */}
+      <section aria-labelledby="cats-h" className="pt-10">
+        <Reveal>
+          <h2 id="cats-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("home.byCategory")}</h2>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">{t("home.byCategorySub")}</p>
+        </Reveal>
+        <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+          {boot.data?.categories.map((c, i) => (
+            <Reveal key={c.id} delay={(i % 5) * 60}>
+              <button
+                type="button"
+                onClick={() => shell.go({ name: "explore", category: c.name })}
+                className="group lift relative block aspect-[4/3] w-full overflow-hidden rounded-[24px] text-left shadow-[0_10px_26px_rgba(16,24,32,0.12)]"
+                aria-label={`${t("cats.explore")} ${c.name}: ${c.professionalCount} ${c.professionalCount === 1 ? t("home.proWordOne") : t("home.proWord")}`}
+              >
+                <img src={categoryImage(c.name, c.slug)} alt="" className="absolute inset-0 h-full w-full object-cover transition duration-700 ease-out group-hover:scale-[1.08]" loading="lazy" />
+                <span className="absolute inset-0 bg-gradient-to-t from-[#101820]/60 via-transparent to-transparent" aria-hidden="true" />
+                <span className="glass-chip absolute bottom-2.5 left-2.5 max-w-[calc(100%-20px)] rounded-2xl px-3 py-1.5">
+                  <span className="block truncate text-[13px] font-extrabold leading-tight">{c.name}</span>
+                  <span className="block text-[10px] font-bold text-[#5d6871]">
+                    {c.professionalCount} {c.professionalCount === 1 ? t("home.proWordOne") : t("home.proWord")} · {c.requestCount} {c.requestCount === 1 ? t("home.reqWordOne") : t("home.reqWord")}
+                  </span>
+                </span>
+              </button>
+            </Reveal>
+          ))}
+        </div>
+      </section>
+
+      {/* POPULAR SERVICES RAIL */}
+      <section aria-labelledby="svc-h" className="pt-12">
+        <Reveal>
+          <div className="flex items-end justify-between gap-4">
+            <div>
+              <h2 id="svc-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("home.popularServices")}</h2>
+              <p className="mt-0.5 text-sm text-[var(--dim)]">{t("home.popularServicesSub")}</p>
+            </div>
+            <button type="button" onClick={() => shell.go({ name: "explore" })} className="inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-2 text-sm font-bold text-[var(--accent)] transition hover:bg-[var(--accent-soft)]">
+              {t("home.explore")} <ArrowRight size={16} aria-hidden="true" />
+            </button>
+          </div>
+        </Reveal>
+        <div className="no-scrollbar -mx-4 mt-5 flex snap-x gap-4 overflow-x-auto px-4 pb-3">
+          {boot.data?.popularServices.map((s, i) => (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => shell.go({ name: "professional", profileId: s.profileId })}
+              className="group lift glass kyva-rise block w-[270px] shrink-0 snap-start overflow-hidden rounded-[26px] text-left"
+              style={{ animationDelay: `${i * 60}ms` }}
+              aria-label={`Ver servicio: ${s.title}`}
+            >
+              <span className="relative block aspect-[16/9] overflow-hidden">
+                <img src={categoryImage(s.category)} alt="" className="h-full w-full object-cover transition duration-700 ease-out group-hover:scale-[1.07]" loading="lazy" />
+                <span className="glass-chip absolute bottom-2.5 right-2.5 rounded-full px-3 py-1 text-sm font-extrabold">{moneyShort(s.price)}</span>
+                <span className="glass-chip absolute left-2.5 top-2.5 rounded-full px-2.5 py-1 text-[11px] font-extrabold">{s.category}</span>
+              </span>
+              <span className="block p-4">
+                <span className="line-clamp-2 block min-h-[40px] text-[14px] font-extrabold leading-snug text-[var(--text)]">{s.title}</span>
+                <span className="mt-1.5 flex items-center justify-between text-xs font-semibold text-[var(--faint)]">
+                  <span className="inline-flex items-center gap-1"><MapPin size={12} aria-hidden="true" /> {s.location}</span>
+                  <span>{s.deliveryTime}</span>
+                </span>
+                <span className="mt-1 block truncate text-xs font-semibold text-[var(--dim)]">{s.professionalName}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* LIVE REQUESTS */}
+      <section aria-labelledby="req-h" className="pt-10">
+        <Reveal>
+          <div className="flex items-end justify-between gap-4">
+            <div>
+              <h2 id="req-h" className="flex items-center gap-2 text-[22px] font-extrabold tracking-tight text-[var(--text)]">
+                <span className="relative flex h-2.5 w-2.5" aria-hidden="true">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-60" />
+                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#20a47a]" />
+                </span>
+                {t("home.liveRequests")}
+              </h2>
+              <p className="mt-0.5 text-sm text-[var(--dim)]">{t("home.liveRequestsSub")}</p>
+            </div>
+            <button type="button" onClick={() => shell.go({ name: "requests" })} className="inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-2 text-sm font-bold text-[var(--accent)] transition hover:bg-[var(--accent-soft)]">
+              {t("home.viewRequests")} <ArrowRight size={16} aria-hidden="true" />
+            </button>
+          </div>
+        </Reveal>
+        <div className="mt-5 grid gap-4 md:grid-cols-2">
+          {boot.data?.latestRequests.map((r, i) => (
+            <Reveal key={r.id} delay={i * 70}>
+              <RequestCard request={r} onOpen={(id) => shell.go({ name: "request", requestId: id })} />
+            </Reveal>
+          ))}
+        </div>
+        <Reveal>
+          <div className="glass mt-5 flex flex-col items-center gap-3 rounded-[26px] px-6 py-6 text-center sm:flex-row sm:text-left">
+            <p className="flex-1 text-[15px] font-bold text-[var(--text)]">
+              {t("home.notFound")}
+            </p>
+            <button type="button" onClick={() => shell.go({ name: "publish" })} className="shrink-0 rounded-full bg-[var(--navy)] px-5 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-95">
+              {t("home.publishMine")}
+            </button>
+          </div>
+        </Reveal>
+      </section>
+
+      {/* HOW IT WORKS */}
+      <section aria-labelledby="how-h" className="pt-14">
+        <Reveal>
+          <h2 id="how-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("how.title")}</h2>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">{t("how.sub")}</p>
+        </Reveal>
+        <ol className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            { n: "01", title: t("how.s1t"), body: t("how.s1b") },
+            { n: "02", title: t("how.s2t"), body: t("how.s2b") },
+            { n: "03", title: t("how.s3t"), body: t("how.s3b") },
+            { n: "04", title: t("how.s4t"), body: t("how.s4b") },
+          ].map((s, i) => (
+            <Reveal key={s.n} delay={i * 70}>
+              <li className="glass lift h-full rounded-[26px] p-5">
+                <span className="text-sm font-extrabold text-[var(--accent)]">{s.n}</span>
+                <p className="mt-2 text-[15px] font-extrabold text-[var(--text)]">{s.title}</p>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{s.body}</p>
+              </li>
+            </Reveal>
+          ))}
+        </ol>
+      </section>
+
+      {/* CLEAR RULES — everything stated up front, step by step, so
+          nobody is surprised later: per-role memberships, the
+          role-switch rule with its two options, the 5% commission,
+          the 2% wallet fee, the cédula rule and test-mode payments. */}
+      <section aria-labelledby="rules-h" className="pt-14">
+        <Reveal>
+          <h2 id="rules-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("rules.title")}</h2>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">{t("rules.sub")}</p>
+        </Reveal>
+        <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {[
+            { Icon: CreditCard, title: t("rules.r1t"), body: t("rules.r1b") },
+            { Icon: ArrowLeftRight, title: t("rules.r2t"), body: t("rules.r2b") },
+            { Icon: Scale, title: t("rules.r3t"), body: t("rules.r3b") },
+            { Icon: Wallet, title: t("rules.r4t"), body: t("rules.r4b") },
+            { Icon: BadgeCheck, title: t("rules.r5t"), body: t("rules.r5b") },
+            { Icon: Lock, title: t("rules.r6t"), body: t("rules.r6b") },
+          ].map(({ Icon, title, body }, i) => (
+            <Reveal key={title} delay={i * 60}>
+              <div className="glass lift h-full rounded-[26px] p-5">
+                <span className="grid h-10 w-10 place-items-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                  <Icon size={19} aria-hidden="true" />
+                </span>
+                <p className="mt-3 text-[15px] font-extrabold text-[var(--text)]">{title}</p>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{body}</p>
+              </div>
+            </Reveal>
+          ))}
+        </div>
+      </section>
+
+      {/* KYVA AI MATCH */}
+      <section aria-labelledby="aimatch-h" className="pt-12">
+        <Reveal>
+          <div className="glass overflow-hidden rounded-[32px]">
+            <div className="grid items-center gap-6 p-6 sm:p-9 lg:grid-cols-[1fr_auto]">
+              <div>
+                <h2 id="aimatch-h" className="flex items-center gap-2 text-2xl font-extrabold tracking-tight text-[var(--text)]">
+                  <Sparkles size={22} className="text-[var(--accent)]" aria-hidden="true" /> {t("aimatch.homeTitle")}
+                </h2>
+                <p className="mt-2 max-w-xl text-sm leading-relaxed text-[var(--dim)]">{t("aimatch.homeBody")}</p>
+                <button
+                  type="button"
+                  onClick={() => shell.go({ name: "aimatch" })}
+                  className="mt-5 inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white shadow-[0_10px_24px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-95"
+                >
+                  {t("aimatch.homeCta")} <ArrowRight size={16} aria-hidden="true" />
+                </button>
+              </div>
+              <span className="kyva-float mx-auto block lg:mx-0">
+                <Kubi size={150} className="shadow-[0_20px_40px_rgba(22,59,92,0.22)] ring-4 ring-white/60" />
+              </span>
+            </div>
+          </div>
+        </Reveal>
+      </section>
+
+      {/* ADVANTAGES */}
+      <section aria-labelledby="adv-h" className="pt-12">
+        <Reveal>
+          <h2 id="adv-h" className="sr-only">{t("adv.clientsTitle")} · {t("adv.prosTitle")}</h2>
+        </Reveal>
+        <div className="grid gap-4 lg:grid-cols-2">
+          {[
+            { title: t("adv.clientsTitle"), items: [t("adv.c1"), t("adv.c2"), t("adv.c3"), t("adv.c4")] },
+            { title: t("adv.prosTitle"), items: [t("adv.p1"), t("adv.p2"), t("adv.p3"), t("adv.p4")] },
+          ].map((col, ci) => (
+            <Reveal key={col.title} delay={ci * 80}>
+              <div className="glass h-full rounded-[26px] p-6">
+                <h3 className="text-lg font-extrabold text-[var(--text)]">{col.title}</h3>
+                <ul className="mt-3.5 space-y-2.5">
+                  {col.items.map((item) => (
+                    <li key={item} className="flex items-start gap-2.5 text-sm font-semibold text-[var(--dim)]">
+                      <Check size={16} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" /> {item}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </Reveal>
+          ))}
+        </div>
+      </section>
+
+      {/* TRUST UNIVERSE — KYVA VERIFIED × KYVA PAY, built around the 3D renders */}
+      <section className="pb-16 pt-14" aria-labelledby="trust-h">
+        <Reveal>
+          <div className="overflow-hidden rounded-[36px] bg-[#101820] shadow-[0_30px_60px_rgba(16,24,32,0.35)]">
+            <div className="grid lg:grid-cols-2">
+              <div className="relative min-h-[280px] overflow-hidden lg:min-h-full">
+                <img
+                  src={shield3d}
+                  alt={t("trust.shieldAlt")}
+                  className="kenburns absolute inset-0 h-full w-full object-cover"
+                  loading="lazy"
+                />
+                <span className="glass-dark absolute bottom-4 left-4 inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold">
+                  <ShieldCheck size={14} className="text-[#7fe3c3]" aria-hidden="true" /> KYVA VERIFIED
+                </span>
+                {boot.data && (
+                  <span className="glass-dark absolute right-4 top-4 rounded-2xl px-3.5 py-2 text-right">
+                    <span className="block text-lg font-extrabold leading-none">
+                      <CountUp value={boot.data.counts.verified} />
+                    </span>
+                    <span className="mt-1 block text-[10px] font-bold uppercase tracking-wide text-white/65">
+                      {t("hero.verifiedIds")}
+                    </span>
+                  </span>
+                )}
+              </div>
+              <div className="px-6 py-8 text-white sm:px-9 sm:py-10">
+                <h2 id="trust-h" className="text-2xl font-extrabold tracking-tight sm:text-[28px]">
+                  {t("trust.title")}
+                </h2>
+                <p className="mt-2 text-sm leading-relaxed text-white/70">
+                  {t("trust.body")}
+                </p>
+                <ol className="mt-6 space-y-3">
+                  {[
+                    {
+                      Icon: ShieldCheck,
+                      title: t("trust.item1t"),
+                      body: t("trust.item1b"),
+                    },
+                    {
+                      Icon: FileCheck2,
+                      title: t("trust.item2t"),
+                      body: t("trust.item2b"),
+                    },
+                    {
+                      Icon: Lock,
+                      title: t("trust.item3t"),
+                      body: t("trust.item3b"),
+                    },
+                    {
+                      Icon: Star,
+                      title: t("trust.item4t"),
+                      body: t("trust.item4b"),
+                    },
+                  ].map(({ Icon, title, body }, i) => (
+                    <li key={title} className="glass-dark group flex items-start gap-3.5 rounded-3xl p-4">
+                      <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-white/10 transition duration-500 group-hover:scale-110 group-hover:bg-[#20a47a]">
+                        <Icon size={18} className="text-[#7fe3c3] transition group-hover:text-white" aria-hidden="true" />
+                      </span>
+                      <span>
+                        <span className="block text-sm font-extrabold">
+                          <span className="mr-1.5 text-white/40">{String(i + 1).padStart(2, "0")}</span>
+                          {title}
+                        </span>
+                        <span className="mt-0.5 block text-xs leading-relaxed text-white/65">{body}</span>
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+                <button
+                  type="button"
+                  onClick={() => shell.go({ name: "verification" })}
+                  className="mt-6 inline-flex items-center gap-1.5 rounded-full bg-white px-5 py-3 text-sm font-extrabold text-[#101820] transition hover:bg-[#e8effe] active:scale-95"
+                >
+                  {t("trust.cta")} <ArrowRight size={16} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            {/* PRODUCT RENDER STRIP — the whole ecosystem, in your pocket */}
+            <div className="relative overflow-hidden border-t border-white/10">
+              <img
+                src={phone3d}
+                alt={t("trust.phoneAlt")}
+                className="h-72 w-full object-cover object-center sm:h-80"
+                loading="lazy"
+              />
+              <div className="absolute inset-0 bg-gradient-to-r from-[#101820]/88 via-[#101820]/45 to-transparent" aria-hidden="true" />
+              <div className="absolute inset-y-0 left-0 flex max-w-md flex-col justify-center px-6 sm:px-9">
+                <p className="text-xl font-extrabold leading-snug text-white sm:text-2xl">
+                  {t("trust.pocket")}
+                </p>
+                <p className="mt-1.5 text-sm leading-relaxed text-white/75">
+                  {t("trust.pocketBody")}
+                </p>
+                <div className="mt-4 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => shell.go({ name: "plans" })}
+                    className="rounded-full bg-white px-5 py-3 text-sm font-extrabold text-[#101820] transition hover:bg-[#e8effe] active:scale-95"
+                  >
+                    {t("trust.viewPlans")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => shell.go({ name: "help" })}
+                    className="rounded-full border border-white/40 px-5 py-3 text-sm font-extrabold text-white transition hover:bg-white/10 active:scale-95"
+                  >
+                    {t("trust.howItWorks")}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <p className="px-6 py-4 text-[11px] font-semibold text-white/45 sm:px-9">
+              {t("trust.testNote")}
+            </p>
+          </div>
+        </Reveal>
+      </section>
+
+      {/* FAQ */}
+      <section aria-labelledby="faq-h" className="pb-4">
+        <Reveal>
+          <h2 id="faq-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("faq.title")}</h2>
+        </Reveal>
+        <div className="mt-5 grid gap-3 lg:grid-cols-2">
+          {[
+            [t("faq.q1"), t("faq.a1")],
+            [t("faq.q2"), t("faq.a2")],
+            [t("faq.q3"), t("faq.a3")],
+            [t("faq.q4"), t("faq.a4")],
+            [t("faq.q5"), t("faq.a5")],
+          ].map(([q, a], i) => (
+            <Reveal key={q} delay={(i % 2) * 70}>
+              <details className="glass group h-full rounded-[24px] px-5 py-4">
+                <summary className="cursor-pointer list-none text-[15px] font-extrabold text-[var(--text)] [&::-webkit-details-marker]:hidden">
+                  {q}
+                </summary>
+                <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{a}</p>
+              </details>
+            </Reveal>
+          ))}
+          {/* Official brand poster: KUBI + logotype, owner's artwork */}
+          <Reveal delay={70}>
+            <div className="relative h-full min-h-[180px] overflow-hidden rounded-[24px] shadow-[0_16px_36px_rgba(22,59,92,0.18)]">
+              <img
+                src={kubiPoster}
+                alt="KYVA AGENCY — póster oficial con KUBI, la mascota de KYVA: «El lugar donde la oferta encuentra su demanda. Conecta. Encuentra. Crece.»"
+                className="absolute inset-0 h-full w-full object-cover object-top"
+                loading="lazy"
+              />
+            </div>
+          </Reveal>
+        </div>
+      </section>
+
+      {/* SUPPORT — sponsorships, collaborations and voluntary donations,
+          with the real public totals. The full program (tiers, what each
+          level includes, what sponsorship never buys, the forms) lives
+          on the Support page. */}
+      <section className="pt-14" aria-labelledby="support-h">
+        <Reveal>
+          <div className="relative overflow-hidden rounded-[32px] border border-[var(--border)] bg-[var(--surface)] px-6 py-9 sm:px-10">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -right-24 -top-24 h-72 w-72 rounded-full"
+              style={{ background: "radial-gradient(circle, rgba(36,107,253,0.16) 0%, transparent 68%)" }}
+            />
+            <div className="relative grid items-center gap-8 lg:grid-cols-[1.2fr_1fr]">
+              <div>
+                <p className="flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.28em] text-[var(--accent)]">
+                  <HandHeart size={15} aria-hidden="true" /> {t("support.landingKicker")}
+                </p>
+                <h2 id="support-h" className="mt-3 text-[26px] font-extrabold tracking-tight text-[var(--text)] sm:text-[32px]">
+                  {t("support.landingTitle")}
+                </h2>
+                <p className="mt-2.5 max-w-lg text-sm leading-relaxed text-[var(--dim)]">{t("support.landingBody")}</p>
+                <button
+                  type="button"
+                  onClick={() => shell.go({ name: "support" })}
+                  className="mt-5 inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white shadow-[0_12px_26px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-95"
+                >
+                  {t("support.landingCta")} <ArrowRight size={15} aria-hidden="true" />
+                </button>
+              </div>
+              <div>
+                <dl className="grid grid-cols-3 gap-3 text-center">
+                  <div className="rounded-2xl bg-[var(--surface-2)] px-2 py-4">
+                    <dd className="text-lg font-extrabold text-[var(--text)]">{support.data ? money(support.data.totals.donationsTotalMxn) : "—"}</dd>
+                    <dt className="mt-1 text-[11px] font-semibold leading-tight text-[var(--dim)]">{t("support.donatedTotal")}</dt>
+                  </div>
+                  <div className="rounded-2xl bg-[var(--surface-2)] px-2 py-4">
+                    <dd className="text-lg font-extrabold text-[var(--text)]">{support.data ? support.data.totals.activeSponsors : "—"}</dd>
+                    <dt className="mt-1 text-[11px] font-semibold leading-tight text-[var(--dim)]">{t("support.sponsorsWord")}</dt>
+                  </div>
+                  <div className="rounded-2xl bg-[var(--surface-2)] px-2 py-4">
+                    <dd className="text-lg font-extrabold text-[var(--text)]">{support.data ? support.data.totals.activeCollaborators : "—"}</dd>
+                    <dt className="mt-1 text-[11px] font-semibold leading-tight text-[var(--dim)]">{t("support.collaboratorsWord")}</dt>
+                  </div>
+                </dl>
+                {support.data && support.data.sponsors.length > 0 ? (
+                  <ul className="mt-4 flex flex-wrap justify-center gap-2" aria-label={t("support.wallTitle")}>
+                    {support.data.sponsors.slice(0, 6).map((s) => (
+                      <li key={s.id} className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-1.5 text-xs font-bold text-[var(--text)]">
+                        <BadgeCheck size={13} className="text-[var(--green)]" aria-hidden="true" />
+                        {s.organization || s.name}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-4 text-center text-xs font-semibold text-[var(--dim)]">{t("support.wallEmpty")}</p>
+                )}
+              </div>
+            </div>
+          </div>
+        </Reveal>
+      </section>
+
+      {/* FINAL CTA */}
+      <section className="pb-16 pt-8" aria-labelledby="cta-h">
+        <Reveal>
+          <div className="glass-strong shine overflow-hidden rounded-[32px] px-6 py-9 text-center sm:px-10">
+            <span className="kyva-float mx-auto block w-fit">
+              <Kubi size={92} className="shadow-[0_18px_36px_rgba(22,59,92,0.25)] ring-4 ring-white/60" />
+            </span>
+            <h2 id="cta-h" className="mx-auto mt-5 max-w-lg text-2xl font-extrabold tracking-tight text-[var(--text)] sm:text-3xl">
+              {t("cta.title")}
+            </h2>
+            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[var(--dim)]">{t("cta.body")}</p>
+            <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+              <button type="button" onClick={() => shell.go({ name: "register" })} className="rounded-full bg-[var(--accent)] px-6 py-3.5 text-sm font-extrabold text-white shadow-[0_12px_26px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-95">
+                {t("cta.register")}
+              </button>
+              <button type="button" onClick={() => shell.go({ name: "explore" })} className="glass rounded-full px-6 py-3.5 text-sm font-extrabold text-[var(--text)] transition active:scale-95">
+                {t("cta.explore")}
+              </button>
+            </div>
+          </div>
+        </Reveal>
+      </section>
+    </div>
+  );
+}
+
+
+// ---------------- Explorer ----------------
+
+export function Explore({ shell, initialQuery = "", initialCategory = "" }: { shell: Shell; initialQuery?: string; initialCategory?: string }) {
+  const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
+  const [query, setQuery] = useState(initialQuery);
+  const [category, setCategory] = useState(initialCategory);
+  const [location, setLocation] = useState("");
+  const [modality, setModality] = useState<"" | "presencial" | "remoto" | "ambos">("");
+  const [maxPrice, setMaxPrice] = useState(0);
+  const [availableOnly, setAvailableOnly] = useState(false);
+  const [verifiedOnly, setVerifiedOnly] = useState(false);
+  const [sort, setSort] = useState<"relevance" | "price_asc" | "price_desc" | "rating" | "experience">("relevance");
+  const [showFilters, setShowFilters] = useState(false);
+
+  const results = useQuery({
+    queryKey: ["search", { query, category, location, modality, maxPrice, availableOnly, verifiedOnly, sort }],
+    queryFn: () => api.searchProfessionals({ query, category, location, modality, maxPrice, availableOnly, verifiedOnly, sort }),
+  });
+
+  const suggestions = useMemo(() => {
+    const all = boot.data?.categories.flatMap((c) => c.name) ?? [];
+    if (!query.trim()) return [];
+    return all.filter((n) => n.toLowerCase().includes(query.toLowerCase())).slice(0, 4);
+  }, [boot.data, query]);
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 pb-8">
+      <div className="sticky top-[var(--kyva-header-h,57px)] z-30 -mx-4 px-4 pb-3 pt-4">
+        <div className="relative">
+          <div className="glass-strong shine flex items-center gap-2 rounded-full p-2 pl-5">
+            <Search className="shrink-0 text-[var(--accent)]" size={20} aria-hidden="true" />
+            <label htmlFor="explore-search" className="sr-only">{t("explore.searchLabel")}</label>
+            <input
+              id="explore-search"
+              {...FIELDS.searchProfessionals.query}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t("explore.placeholder")}
+              className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold text-[var(--text)] outline-none placeholder:font-medium placeholder:text-[var(--faint)]"
+            />
+            <button
+              type="button"
+              onClick={() => setShowFilters(!showFilters)}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 py-2.5 text-sm font-extrabold transition active:scale-95 ${showFilters ? "bg-[var(--navy)] text-white" : "bg-[var(--accent)] text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)]"}`}
+              aria-expanded={showFilters}
+            >
+              <SlidersHorizontal size={16} aria-hidden="true" /> {t("explore.filters")}
+            </button>
+          </div>
+          {suggestions.length > 0 && query.trim() && (
+            <ul className="glass-strong absolute inset-x-0 top-full z-10 mt-2 overflow-hidden rounded-3xl p-1.5" aria-label={t("explore.suggestions")}>
+              {suggestions.map((s) => (
+                <li key={s}>
+                  <button type="button" className="w-full rounded-2xl px-4 py-2.5 text-left text-sm font-semibold text-[var(--text)] transition hover:bg-[var(--accent-soft)]" onClick={() => { setCategory(s); setQuery(""); }}>
+                    {s}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="no-scrollbar mt-3.5 flex gap-2 overflow-x-auto pb-1" role="group" aria-label={t("explore.categories")}>
+          <button
+            type="button"
+            onClick={() => setCategory("")}
+            aria-pressed={category === ""}
+            className={`shrink-0 rounded-full px-4 py-2 text-sm font-bold transition active:scale-95 ${category === "" ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}
+          >
+            {t("explore.all")}
+          </button>
+          {boot.data?.categories.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => setCategory(category === c.name ? "" : c.name)}
+              className={`inline-flex shrink-0 items-center gap-2 rounded-full py-1.5 pl-1.5 pr-4 text-sm font-bold transition active:scale-95 ${category === c.name ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}
+              aria-pressed={category === c.name}
+            >
+              <img src={categoryImage(c.name, c.slug)} alt="" className="h-7 w-7 rounded-full object-cover" loading="lazy" />
+              {c.name}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {showFilters && (
+        <div className="glass kyva-rise mt-2 grid gap-4 rounded-[26px] p-5 sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <label htmlFor="f-location" className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("explore.location")}</label>
+            <input id="f-location" {...FIELDS.searchProfessionals.location} value={location} onChange={(e) => setLocation(e.target.value)} placeholder={t("explore.locationPh")} className="mt-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+          </div>
+          <div>
+            <label htmlFor="f-modality" className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("explore.modality")}</label>
+            <select id="f-modality" value={modality} onChange={(e) => setModality(e.target.value as typeof modality)} className="mt-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]">
+              <option value="">{t("explore.allF")}</option>
+              <option value="presencial">{t("modality.presencial")}</option>
+              <option value="remoto">{t("modality.remoto")}</option>
+              <option value="ambos">{t("explore.both")}</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="f-price" className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("explore.maxPrice")}</label>
+            <select id="f-price" value={maxPrice} onChange={(e) => setMaxPrice(Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]">
+              <option value={0}>{t("explore.noLimit")}</option>
+              <option value={500}>{t("explore.upTo")} $500</option>
+              <option value={1500}>{t("explore.upTo")} $1,500</option>
+              <option value={5000}>{t("explore.upTo")} $5,000</option>
+              <option value={10000}>{t("explore.upTo")} $10,000</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="f-sort" className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("explore.sort")}</label>
+            <select id="f-sort" value={sort} onChange={(e) => setSort(e.target.value as typeof sort)} className="mt-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]">
+              <option value="relevance">{t("explore.sortRelevance")}</option>
+              <option value="rating">{t("explore.sortRating")}</option>
+              <option value="price_asc">{t("explore.sortPriceAsc")}</option>
+              <option value="price_desc">{t("explore.sortPriceDesc")}</option>
+              <option value="experience">{t("explore.sortExp")}</option>
+            </select>
+          </div>
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm font-semibold text-[var(--text)]">
+            <input type="checkbox" checked={availableOnly} onChange={(e) => setAvailableOnly(e.target.checked)} className="h-5 w-5 accent-[#246bfd]" />
+            {t("explore.onlyAvailable")}
+          </label>
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm font-semibold text-[var(--text)]">
+            <input type="checkbox" checked={verifiedOnly} onChange={(e) => setVerifiedOnly(e.target.checked)} className="h-5 w-5 accent-[#246bfd]" />
+            {t("explore.onlyVerified")}
+          </label>
+        </div>
+      )}
+
+      <p className="mt-6 text-sm font-semibold text-[var(--dim)]" role="status">
+        {results.isPending ? t("explore.searching") : `${results.data?.professionals.length ?? 0} ${t("explore.found")}`}
+      </p>
+      {results.data && results.data.professionals.length === 0 && (
+        <div className="mt-4">
+          <EmptyState title={t("explore.noResultsT")} body={t("explore.noResultsB")}>
+            <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">
+              {t("explore.publishCta")}
+            </button>
+          </EmptyState>
+        </div>
+      )}
+      <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {results.data?.professionals.map((p, i) => (
+          <div key={p.id} className="kyva-rise" style={{ animationDelay: `${Math.min(i, 8) * 55}ms` }}>
+            <ProCard profile={p} onOpen={(id) => shell.go({ name: "professional", profileId: id })} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Professional profile ----------------
+
+export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId: number }) {
+  const qc = useQueryClient();
+  const coverParallax = useParallax(0.16);
+  const data = useQuery({
+    queryKey: ["professional", profileId, shell.user?.id ?? 0],
+    queryFn: () => api.getProfessional({ profileId, viewerId: shell.user?.id ?? 0 }),
+  });
+  const [reportReason, setReportReason] = useState("");
+  const [showReport, setShowReport] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [showBooking, setShowBooking] = useState(false);
+  const [selectedServiceId, setSelectedServiceId] = useState<number | null>(null);
+  const [booking, setBooking] = useState({ date: "", time: "10:00", durationMin: 60, modality: "remoto" as "presencial" | "remoto", note: "" });
+
+  const book = useMutation({
+    mutationFn: async () =>
+      await api.createBooking({
+        clientId: shell.user!.id,
+        professionalId: data.data!.profile.userId,
+        profileId,
+        date: booking.date,
+        time: booking.time,
+        durationMin: booking.durationMin,
+        modality: booking.modality,
+        note: booking.note,
+      }),
+    onSuccess: () => { setShowBooking(false); setNotice(t("booking.sent")); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo crear la reserva."),
+  });
+
+  const fav = useMutation({
+    mutationFn: async () => await api.toggleFavorite({ userId: shell.user!.id, profileId }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["professional", profileId] }),
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar."),
+  });
+  const startChat = useMutation({
+    mutationFn: async () => await api.startConversation({ clientId: shell.user!.id, professionalId: data.data!.profile.userId }),
+    onSuccess: (r) => shell.go({ name: "chat", conversationId: r.conversationId }),
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo abrir la conversación."),
+  });
+  const hire = useMutation({
+    mutationFn: async (serviceId: number) => await api.hireService({ clientId: shell.user!.id, serviceId }),
+    onSuccess: (r) => shell.go({ name: "checkout", kind: "contract", contractId: r.contractId, title: "Contratación de servicio", amount: 0 }),
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo crear la contratación."),
+  });
+  const report = useMutation({
+    mutationFn: async () => await api.reportTarget({ reporterId: shell.user!.id, targetType: "profile", targetId: profileId, reason: reportReason }),
+    onSuccess: () => { setShowReport(false); setReportReason(""); setNotice("Reporte enviado. El equipo de moderación de KYVA lo revisará."); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo enviar el reporte."),
+  });
+
+  if (data.isPending) {
+    return (
+      <div className="pb-10" aria-busy="true" aria-label={t("splash.loading")}>
+        <div className="shimmer h-[52vh] min-h-[340px] w-full" />
+        <div className="mx-auto grid max-w-6xl items-start gap-8 px-4 pt-6 lg:grid-cols-[1fr_370px]">
+          <div className="space-y-4">
+            <div className="shimmer h-7 w-2/3 rounded-full" />
+            <div className="shimmer h-4 w-full rounded-full" />
+            <div className="shimmer h-4 w-5/6 rounded-full" />
+            <div className="shimmer h-32 w-full rounded-[24px]" />
+            <div className="shimmer h-32 w-full rounded-[24px]" />
+          </div>
+          <div className="shimmer h-96 rounded-[28px]" />
+        </div>
+      </div>
+    );
+  }
+  if (data.error || !data.data) return <div className="mx-auto max-w-5xl px-4 py-10"><EmptyState title="Perfil no disponible" body="Este perfil ya no está publicado en KYVA." /></div>;
+
+  const { profile, services, reviews } = data.data;
+  const isOwn = shell.user?.id === profile.userId;
+
+  const displayName = profile.businessName || profile.ownerName;
+  const selectedService = services.find((s) => s.id === selectedServiceId) ?? services[0] ?? null;
+  const live = availabilityInfo(profile.availabilityStatus);
+
+  return (
+    <div className="pb-10">
+      {/* CINEMATIC HERO — Fever-style full-bleed detail header */}
+      <section className="relative overflow-hidden" aria-label={`Portada de ${displayName}`}>
+        <div
+          ref={coverParallax.ref}
+          className="absolute inset-0"
+          aria-hidden="true"
+          style={{ viewTransitionName: `kyva-pro-${profileId}` }}
+        >
+          <img
+            src={profile.bannerUrl || categoryImage(profile.category)}
+            alt=""
+            className="cine-img h-[124%] w-full object-cover"
+            style={{ transform: `translateY(${coverParallax.offset}px)` }}
+          />
+        </div>
+        <div className="relative h-[54vh] max-h-[560px] min-h-[380px] w-full" aria-hidden="true" />
+        <div className="absolute inset-0 bg-gradient-to-t from-[#090d13]/88 via-[#090d13]/28 to-[#090d13]/35" aria-hidden="true" />
+        <div className="absolute inset-x-0 top-0">
+          <div className="mx-auto flex max-w-6xl items-center justify-between px-4 pt-4">
+            <button
+              type="button"
+              onClick={() => shell.go({ name: "explore" })}
+              className="glass-chip inline-flex items-center gap-1.5 rounded-full py-2 pl-2.5 pr-4 text-[13px] font-extrabold transition active:scale-95"
+            >
+              <ArrowLeft size={16} aria-hidden="true" /> {t("detail.back")}
+            </button>
+            <div className="flex items-center gap-2">
+              <span className="glass-chip hidden rounded-full px-3 py-2 text-xs font-extrabold sm:inline-flex">{profile.category}</span>
+              {profile.isCompany && (
+                <span className="glass-chip hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-extrabold sm:inline-flex">
+                  <Building2 size={13} aria-hidden="true" /> {t("common.company")}
+                </span>
+              )}
+              {!isOwn && (
+                <button
+                  type="button"
+                  disabled={!shell.user || fav.isPending}
+                  onClick={() => (shell.requireAuth() ? fav.mutate() : undefined)}
+                  className={`grid h-10 w-10 place-items-center rounded-full transition active:scale-90 ${data.data.isFavorite ? "bg-[var(--red)] text-white shadow-[0_10px_24px_rgba(192,57,43,0.4)]" : "glass-chip"}`}
+                  aria-pressed={data.data.isFavorite}
+                  aria-label={data.data.isFavorite ? "Quitar de favoritos" : "Guardar en favoritos"}
+                >
+                  <Heart size={17} className={data.data.isFavorite ? "fill-current" : ""} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+        <div
+          className="absolute inset-x-0 bottom-0"
+          style={{
+            transform: `translateY(${Math.round(coverParallax.offset * 0.45)}px)`,
+            opacity: Math.max(0, 1 - coverParallax.offset / 150),
+          }}
+        >
+          <div className="mx-auto max-w-6xl px-4 pb-6 sm:pb-8">
+            <div className="blur-in flex flex-wrap items-center gap-2" style={{ animationDelay: "0.1s" }}>
+              <span className="glass-chip inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">
+                <span className={`h-1.5 w-1.5 rounded-full ${live.pulse ? "dot-ring" : ""}`} style={{ background: live.dot }} aria-hidden="true" />
+                KYVA LIVE · {live.label}
+              </span>
+              {profile.availableToday && (
+                <span className="glass-chip rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">{t("common.availableToday")}</span>
+              )}
+            </div>
+            <div className="mt-3.5 flex items-end gap-4">
+              <span className="blur-in hidden shrink-0 rounded-full shadow-[0_16px_36px_rgba(0,0,0,0.4)] ring-[3px] ring-white/70 sm:block" style={{ animationDelay: "0.18s" }}>
+                <Avatar name={displayName} size={76} src={profile.avatarUrl} />
+              </span>
+              <div className="min-w-0">
+                <h1 className="blur-in flex min-w-0 flex-wrap items-center gap-2 break-words text-[32px] font-extrabold leading-[1.05] tracking-tight text-white sm:text-5xl" style={{ animationDelay: "0.22s" }}>
+                  {displayName}
+                  {profile.credentialsReviewed && <BadgeCheck size={28} className="shrink-0 text-[#35d99a]" aria-label={t("badge.verified")} />}
+                  {profile.isVip && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#e8a33d] px-2.5 py-1 text-[11px] font-extrabold tracking-wide text-[#3a2703]">
+                      <Crown size={13} aria-hidden="true" /> KYVA VIP
+                    </span>
+                  )}
+                </h1>
+                {profile.businessName && <p className="blur-in mt-1 text-sm font-semibold text-white/70" style={{ animationDelay: "0.3s" }}>{profile.ownerName}</p>}
+                <p className="blur-in mt-1.5 line-clamp-2 max-w-2xl text-[15px] font-medium leading-snug text-white/85 sm:text-base" style={{ animationDelay: "0.34s" }}>{profile.headline}</p>
+              </div>
+            </div>
+            <div className="blur-in mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px] font-semibold text-white/85" style={{ animationDelay: "0.42s" }}>
+              {profile.rating !== null && (
+                <span className="inline-flex items-center gap-1.5">
+                  <Stars value={profile.rating} size={14} />
+                  <span className="font-extrabold text-white">{profile.rating.toFixed(1)}</span>
+                  <span className="text-white/65">({profile.reviewCount})</span>
+                </span>
+              )}
+              <span className="inline-flex items-center gap-1"><MapPin size={14} aria-hidden="true" /> {profile.location}</span>
+              <span className="inline-flex items-center gap-1"><Globe size={14} aria-hidden="true" /> {modalityLabel(profile.modality)}</span>
+              <span className="inline-flex items-center gap-1"><Award size={14} aria-hidden="true" /> {profile.yearsExperience} {t("common.yearsExp")}</span>
+              {profile.responseTime && <span className="inline-flex items-center gap-1"><Clock size={14} aria-hidden="true" /> {t("live.respondsIn")} {profile.responseTime}</span>}
+            </div>
+          </div>
+        </div>
+      </section>
+      <div className="mx-auto max-w-6xl px-4">
+
+      {/* VERIFIED STRIP */}
+      <div className="kyva-rise mt-5 flex flex-wrap items-center gap-2" style={{ animationDelay: "80ms" }}>
+        <VerifiedBadges profile={profile} />
+        {profile.rating === null && <span className="text-xs font-semibold text-[var(--faint)]">Sin reseñas todavía — las reseñas en KYVA solo nacen de contrataciones completadas.</span>}
+        {!isOwn && shell.user && (
+          <button type="button" onClick={() => setShowReport(!showReport)} className="ml-auto rounded-full px-3 py-2 text-xs font-semibold text-[var(--faint)]" aria-expanded={showReport}>
+            Reportar perfil
+          </button>
+        )}
+      </div>
+      {!profile.credentialsReviewed && !isOwn && (
+        <div className="kyva-rise mt-4 flex gap-3 rounded-[24px] border border-[#e8a33d]/50 bg-[var(--amber-soft)] px-4 py-3.5" role="alert" style={{ animationDelay: "140ms" }}>
+          <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-[#e8a33d] text-white">
+            <TriangleAlert size={19} aria-hidden="true" />
+          </span>
+          <span className="min-w-0">
+            <span className="block text-sm font-extrabold text-[var(--text)]">{t("alert.nocedulaTitle")}</span>
+            <span className="mt-0.5 block text-sm leading-relaxed text-[var(--dim)]">{t("alert.nocedulaBody")}</span>
+          </span>
+        </div>
+      )}
+      {notice && <p className="glass mt-4 rounded-3xl px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      {showReport && (
+        <form
+          className="glass mt-4 flex flex-col gap-2 rounded-3xl p-3 sm:flex-row"
+          onSubmit={(e) => { e.preventDefault(); if (reportReason.trim().length >= 5) report.mutate(); }}
+        >
+          <label htmlFor="report-reason" className="sr-only">Motivo del reporte</label>
+          <input id="report-reason" {...FIELDS.reportTarget.reason} value={reportReason} onChange={(e) => setReportReason(e.target.value)} placeholder="Describe el motivo del reporte…" className="flex-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm text-[var(--text)]" />
+          <button type="submit" disabled={report.isPending} className="rounded-full bg-[var(--navy)] px-5 py-2.5 text-sm font-bold text-white">Enviar reporte</button>
+        </form>
+      )}
+
+      <div className="mt-6 grid items-start gap-8 lg:grid-cols-[1fr_370px]">
+        <div className="order-2 min-w-0 lg:order-1">
+          <Reveal>
+            <h2 className="text-lg font-extrabold text-[var(--text)]">Acerca de</h2>
+            <p className="mt-2 whitespace-pre-line text-[15px] leading-relaxed text-[var(--dim)]">{profile.bio || "Este profesional aún no escribió su descripción."}</p>
+          </Reveal>
+          {profile.specialties.length > 0 && (
+            <Reveal>
+              <h3 className="mt-7 text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">Especialidades</h3>
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {profile.specialties.map((s) => <Chip key={s} tone="blue">{s}</Chip>)}
+              </div>
+            </Reveal>
+          )}
+
+          <Reveal>
+            <h3 className="mt-8 text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("detail.practical")}</h3>
+            <div className="mt-3 grid grid-cols-2 gap-3">
+              {[
+                { Icon: MapPin, label: t("detail.location"), value: profile.location },
+                { Icon: Globe, label: t("detail.modality"), value: modalityLabel(profile.modality) },
+                { Icon: Award, label: t("detail.experience"), value: `${profile.yearsExperience} ${t("detail.yearsShort")}` },
+                { Icon: Zap, label: t("detail.availability"), value: `KYVA LIVE · ${live.label}` },
+                ...(profile.responseTime ? [{ Icon: Clock, label: t("detail.response"), value: profile.responseTime }] : []),
+              ].map(({ Icon, label, value }) => (
+                <div key={label} className="glass lift rounded-[20px] px-4 py-3.5">
+                  <p className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">
+                    <Icon size={13} className="text-[var(--accent)]" aria-hidden="true" /> {label}
+                  </p>
+                  <p className="mt-1 truncate text-sm font-extrabold text-[var(--text)]" title={value}>{value}</p>
+                </div>
+              ))}
+            </div>
+          </Reveal>
+
+          <Reveal>
+            <h2 className="mt-10 text-lg font-extrabold text-[var(--text)]">{t("portfolio.title")}</h2>
+            <p className="mt-1 text-sm text-[var(--dim)]">{t("detail.chooseService")}</p>
+          </Reveal>
+          {services.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">Este profesional aún no publica servicios con precio fijo.</p>}
+          <div className="mt-4 space-y-3.5" role="radiogroup" aria-label={t("detail.chooseService")}>
+            {services.map((s, i) => {
+              const selected = selectedService?.id === s.id;
+              const inner = (
+                <>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2">
+                      <span className="font-extrabold leading-snug text-[var(--text)]">{s.title}</span>
+                      <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">{t("detail.fixedPrice")}</span>
+                    </span>
+                    {s.description && <span className="mt-1 line-clamp-2 block text-sm leading-relaxed text-[var(--dim)]">{s.description}</span>}
+                    {s.deliveryTime && (
+                      <span className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[var(--faint)]">
+                        <Clock size={12} aria-hidden="true" /> {s.deliveryTime}
+                      </span>
+                    )}
+                  </span>
+                  <span className="shrink-0 text-right">
+                    <span className="block text-lg font-extrabold leading-none text-[var(--text)]">{moneyShort(s.price)}</span>
+                    <span className="mt-1 block text-[10px] font-bold uppercase tracking-wide text-[var(--faint)]">MXN</span>
+                  </span>
+                  {!isOwn && (
+                    <span
+                      className={`grid h-6 w-6 shrink-0 place-items-center self-center rounded-full border-2 transition ${selected ? "border-[var(--accent)] bg-[var(--accent)] text-white" : "border-[var(--border)] text-transparent"}`}
+                      aria-hidden="true"
+                    >
+                      <Check size={13} strokeWidth={3.5} />
+                    </span>
+                  )}
+                </>
+              );
+              const cls = "glass option-card kyva-rise flex w-full items-start gap-3.5 rounded-[24px] p-5 text-left";
+              return isOwn ? (
+                <div key={s.id} className={cls} style={{ animationDelay: `${i * 70}ms` }}>{inner}</div>
+              ) : (
+                <button
+                  key={s.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  data-selected={selected}
+                  onClick={() => setSelectedServiceId(s.id)}
+                  className={`${cls} cursor-pointer active:scale-[0.99]`}
+                  style={{ animationDelay: `${i * 70}ms` }}
+                >
+                  {inner}
+                </button>
+              );
+            })}
+          </div>
+
+          {profile.socialLinks && (
+            <p className="mt-7 text-sm text-[var(--dim)]">
+              <span className="font-bold text-[var(--text)]">Contacto público: </span>{profile.socialLinks}
+            </p>
+          )}
+
+          <Reveal>
+            <h2 className="mt-10 text-lg font-extrabold text-[var(--text)]">Reseñas de contrataciones verificadas</h2>
+            {reviews.length === 0 && (
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">Todavía no hay reseñas. En KYVA las reseñas solo pueden dejarse después de una contratación completada y pagada en la plataforma.</p>
+            )}
+          </Reveal>
+          <ul className="mt-4 space-y-4">
+            {reviews.map((r, i) => (
+              <Reveal key={r.id} delay={i * 60}>
+                <li className="glass lift rounded-[24px] p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-2.5">
+                      <Avatar name={r.clientName} size={36} />
+                      <span className="font-bold text-[var(--text)]">{r.clientName}</span>
+                    </span>
+                    <Stars value={(r.quality + r.communication + r.professionalism + r.punctuality) / 4} />
+                  </div>
+                  <p className="mt-2 text-xs text-[var(--faint)]">
+                    Calidad {r.quality} · Comunicación {r.communication} · Profesionalismo {r.professionalism} · Puntualidad {r.punctuality} · {fmtDate(r.createdAt)}
+                  </p>
+                  {r.comment && <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{r.comment}</p>}
+                  {r.response && <p className="mt-3 rounded-2xl bg-[var(--surface-2)] px-3.5 py-2.5 text-sm text-[var(--dim)]"><span className="font-bold text-[var(--text)]">Respuesta del profesional: </span>{r.response}</p>}
+                </li>
+              </Reveal>
+            ))}
+          </ul>
+        </div>
+
+        <aside aria-label={t("detail.priceTitle")} className="order-1 min-w-0 lg:order-2 lg:sticky lg:top-24">
+          {/* FEVER-STYLE PRICE PANEL */}
+          <div className="glass-strong panel-in overflow-hidden rounded-[28px] shadow-[0_24px_48px_rgba(16,24,32,0.16)]">
+            <div className="p-5 sm:p-6">
+              <div className="flex items-end justify-between gap-3">
+                <p className="leading-none">
+                  <span className="block text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("common.from")}</span>
+                  {selectedService ? (
+                    <span key={selectedService.id} className="price-pop mt-1.5 text-[30px] font-extrabold tracking-tight text-[var(--text)]">{moneyShort(selectedService.price)}</span>
+                  ) : (
+                    <span className="mt-1.5 block text-[30px] font-extrabold tracking-tight text-[var(--text)]">{moneyShort(profile.priceFrom)}</span>
+                  )}
+                  <span className="ml-1 text-xs font-bold text-[var(--faint)]">MXN</span>
+                </p>
+                {profile.rating !== null && (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-extrabold text-[var(--text)]">
+                    <Star size={12} className="fill-[#e8a33d] text-[#e8a33d]" aria-hidden="true" /> {profile.rating.toFixed(1)}
+                    <span className="font-semibold text-[var(--faint)]">({profile.reviewCount})</span>
+                  </span>
+                )}
+              </div>
+
+              {selectedService ? (
+                <div className="mt-5">
+                  <p className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("detail.priceTitle")}</p>
+                  <dl className="mt-2.5 space-y-2 text-sm">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <dt className="min-w-0 truncate font-semibold text-[var(--dim)]">{selectedService.title}</dt>
+                      <dd className="shrink-0 font-bold text-[var(--text)]">{money(selectedService.price)}</dd>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <dt className="font-semibold text-[var(--dim)]">{t("detail.proReceives")}</dt>
+                      <dd className="shrink-0 font-bold text-[var(--text)]">{money(selectedService.price - Math.round(selectedService.price * 0.05))}</dd>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <dt className="font-semibold text-[var(--dim)]">{t("detail.platformFee")}</dt>
+                      <dd className="inline-flex shrink-0 items-center gap-1.5 font-bold text-[var(--text)]">
+                        {money(Math.round(selectedService.price * 0.05))}
+                        <span className="rounded-full bg-[var(--green-soft)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-[#14704f]">{t("detail.noCommission")}</span>
+                      </dd>
+                    </div>
+                  </dl>
+                  <p className="mt-2 text-[11px] leading-relaxed text-[var(--faint)]">{t("detail.noCommissionNote")}</p>
+                  <div className="mt-3.5 flex items-baseline justify-between border-t border-[var(--border)] pt-3.5">
+                    <span className="text-sm font-extrabold text-[var(--text)]">{t("detail.total")}</span>
+                    <span key={`total-${selectedService.id}`} className="price-pop text-xl font-extrabold text-[var(--text)]">{money(selectedService.price)}</span>
+                  </div>
+                </div>
+              ) : (
+                <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">Este profesional aún no publica servicios con precio fijo. Puedes pedirle una propuesta sin costo.</p>
+              )}
+
+              {!isOwn && (
+                <div className="mt-5 space-y-2.5">
+                  {selectedService && (
+                    <button
+                      type="button"
+                      disabled={hire.isPending}
+                      onClick={() => (shell.requireAuth() ? hire.mutate(selectedService.id) : undefined)}
+                      className="shine w-full rounded-full bg-[var(--accent)] py-3.5 text-[15px] font-extrabold text-white shadow-[0_14px_28px_rgba(36,107,253,0.38)] transition hover:opacity-95 active:scale-[0.98] disabled:opacity-50"
+                    >
+                      {t("detail.hireNow")}
+                    </button>
+                  )}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      disabled={!shell.user || startChat.isPending}
+                      onClick={() => (shell.requireAuth() ? startChat.mutate() : undefined)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--navy)] py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98]"
+                    >
+                      <MessageCircle size={15} aria-hidden="true" /> {t("detail.message")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => (shell.requireAuth() ? setShowBooking(!showBooking) : undefined)}
+                      className="glass inline-flex items-center justify-center gap-1.5 rounded-full py-3 text-sm font-extrabold text-[var(--text)] transition active:scale-[0.98]"
+                      aria-expanded={showBooking}
+                    >
+                      <CalendarClock size={15} aria-hidden="true" /> {t("booking.book")}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => shell.go({ name: "publish" })}
+                    className="w-full rounded-full py-2 text-sm font-extrabold text-[var(--accent)] transition hover:underline"
+                  >
+                    Solicitar propuesta
+                  </button>
+                </div>
+              )}
+              {isOwn && <p className="mt-4 rounded-2xl bg-[var(--surface-2)] px-3.5 py-2.5 text-xs font-semibold text-[var(--dim)]">Este es tu perfil público: así lo ven los clientes.</p>}
+
+              {showBooking && !isOwn && (
+                <form
+                  className="kyva-rise mt-4 border-t border-[var(--border)] pt-4"
+                  aria-label={t("booking.title")}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!booking.date) { setNotice(shell.lang === "en" ? "Pick a date for the appointment." : "Elige la fecha de la cita."); return; }
+                    book.mutate();
+                  }}
+                >
+                  <p className="text-sm font-extrabold text-[var(--text)]">{t("booking.title")} · KYVA BOOKING</p>
+                  <div className="mt-3 grid grid-cols-2 gap-2.5 [&>*]:min-w-0">
+                    <div>
+                      <label htmlFor="bk-date" className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("booking.date")}</label>
+                      <input id="bk-date" type="date" required value={booking.date} onChange={(e) => setBooking({ ...booking, date: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm text-[var(--text)]" />
+                    </div>
+                    <div>
+                      <label htmlFor="bk-time" className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("booking.time")}</label>
+                      <input id="bk-time" type="time" required value={booking.time} onChange={(e) => setBooking({ ...booking, time: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm text-[var(--text)]" />
+                    </div>
+                    <div>
+                      <label htmlFor="bk-duration" className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("booking.duration")}</label>
+                      <select id="bk-duration" value={booking.durationMin} onChange={(e) => setBooking({ ...booking, durationMin: Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm text-[var(--text)]">
+                        {[30, 45, 60, 90, 120].map((m) => <option key={m} value={m}>{m} min</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="bk-modality" className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("booking.modality")}</label>
+                      <select id="bk-modality" value={booking.modality} onChange={(e) => setBooking({ ...booking, modality: e.target.value as typeof booking.modality })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm text-[var(--text)]">
+                        <option value="remoto">{t("booking.virtual")}</option>
+                        <option value="presencial">{t("booking.inPerson")}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="mt-2.5">
+                    <label htmlFor="bk-note" className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("booking.note")}</label>
+                    <input id="bk-note" {...FIELDS.createBooking.note} value={booking.note} onChange={(e) => setBooking({ ...booking, note: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm text-[var(--text)]" />
+                  </div>
+                  <button type="submit" disabled={book.isPending} className="mt-3.5 w-full rounded-full bg-[var(--accent)] py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50">
+                    {t("booking.submit")}
+                  </button>
+                </form>
+              )}
+
+              <ul className="mt-5 space-y-2 border-t border-[var(--border)] pt-4 text-xs font-semibold text-[var(--dim)]">
+                <li className="flex items-center gap-2"><ShieldCheck size={14} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> Pago protegido con KYVA PAY</li>
+                <li className="flex items-center gap-2"><FileCheck2 size={14} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> Comprobante para ambas partes</li>
+                <li className="flex items-center gap-2"><Lock size={14} className="shrink-0 text-[var(--faint)]" aria-hidden="true" /> Entorno de pruebas: ningún cargo es real todavía</li>
+              </ul>
+            </div>
+          </div>
+
+          <div className="kyva-rise mt-4" style={{ animationDelay: "200ms" }}>
+            <TrustPassport profile={profile} />
+          </div>
+        </aside>
+      </div>
+
+      {/* MOBILE FLOATING ACTION BAR — follows the selected service. The app
+          nav slides away on detail routes, so the bar owns the bottom edge
+          (with safe-area clearance) and nothing covers its buttons. */}
+      {!isOwn && (
+        <div className="glass-strong bar-in fixed inset-x-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] z-40 flex items-center gap-2.5 rounded-full p-2 pl-4 shadow-[0_18px_40px_rgba(16,24,32,0.28)] lg:hidden">
+          <span className="min-w-0 flex-1 leading-tight">
+            <span className="block truncate text-[10px] font-bold uppercase tracking-wide text-[var(--faint)]">
+              {selectedService ? selectedService.title : t("common.from")}
+            </span>
+            <span key={selectedService?.id ?? 0} className="price-pop truncate text-[15px] font-extrabold text-[var(--text)]">
+              {moneyShort(selectedService?.price ?? profile.priceFrom)} <span className="text-[10px] font-bold text-[var(--faint)]">MXN</span>
+            </span>
+          </span>
+          <button
+            type="button"
+            disabled={!shell.user || startChat.isPending}
+            onClick={() => (shell.requireAuth() ? startChat.mutate() : undefined)}
+            className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--surface-2)] text-[var(--text)] transition active:scale-90"
+            aria-label={t("detail.message")}
+          >
+            <MessageCircle size={18} aria-hidden="true" />
+          </button>
+          {selectedService ? (
+            <button
+              type="button"
+              disabled={hire.isPending}
+              onClick={() => (shell.requireAuth() ? hire.mutate(selectedService.id) : undefined)}
+              className="shine inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)] transition active:scale-95 disabled:opacity-50"
+            >
+              {t("detail.hireNow")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => shell.go({ name: "publish" })}
+              className="shine inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)] transition active:scale-95"
+            >
+              Solicitar propuesta
+            </button>
+          )}
+        </div>
+      )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Requests board ----------------
+
+export function RequestsBoard({ shell, initialCategory = "" }: { shell: Shell; initialCategory?: string }) {
+  const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
+  const [category, setCategory] = useState(initialCategory);
+  const [query, setQuery] = useState("");
+  const list = useQuery({
+    queryKey: ["requests", { category, query }],
+    queryFn: () => api.listRequests({ category, query, modality: "" }),
+  });
+  return (
+    <div className="mx-auto max-w-6xl px-4 pb-8 pt-6 sm:pt-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2.5 text-[26px] font-extrabold tracking-tight text-[var(--text)] sm:text-3xl">
+            <span className="relative flex h-3 w-3" aria-hidden="true">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-60" />
+              <span className="relative inline-flex h-3 w-3 rounded-full bg-[#20a47a]" />
+            </span>
+            Solicitudes en vivo
+          </h1>
+          <p className="mt-1 text-sm text-[var(--dim)]">Oportunidades abiertas. Con KYVA PROFESSIONAL puedes enviar propuestas y cotizar.</p>
+        </div>
+        <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white shadow-[0_10px_24px_rgba(40,120,185,0.4)] transition hover:bg-[#1f639a] active:scale-95">
+          Publicar una solicitud
+        </button>
+      </div>
+      <div className="glass-strong shine mt-6 flex items-center gap-2 rounded-full p-2 pl-5">
+        <Search className="shrink-0 text-[var(--accent)]" size={20} aria-hidden="true" />
+        <label htmlFor="req-search" className="sr-only">Buscar solicitudes</label>
+        <input id="req-search" {...FIELDS.listRequests.query} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar solicitudes por palabra clave…" className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold text-[var(--text)] outline-none placeholder:font-medium placeholder:text-[var(--faint)]" />
+      </div>
+      <div className="no-scrollbar mt-4 flex gap-2 overflow-x-auto pb-1" role="group" aria-label="Filtrar por categoría">
+        <button type="button" onClick={() => setCategory("")} aria-pressed={category === ""} className={`shrink-0 rounded-full px-4 py-2 text-sm font-bold transition active:scale-95 ${category === "" ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}>Todas</button>
+        {boot.data?.categories.map((c) => (
+          <button key={c.id} type="button" onClick={() => setCategory(category === c.name ? "" : c.name)} aria-pressed={category === c.name} className={`inline-flex shrink-0 items-center gap-2 rounded-full py-1.5 pl-1.5 pr-4 text-sm font-bold transition active:scale-95 ${category === c.name ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}>
+            <img src={categoryImage(c.name, c.slug)} alt="" className="h-7 w-7 rounded-full object-cover" loading="lazy" />
+            {c.name}
+          </button>
+        ))}
+      </div>
+      {list.isPending && <p className="mt-6 text-sm text-[var(--dim)]">Cargando solicitudes…</p>}
+      {list.data && list.data.requests.length === 0 && (
+        <div className="mt-6"><EmptyState title="No hay solicitudes abiertas aquí" body="Cambia de categoría o vuelve pronto: los clientes publican solicitudes todos los días." /></div>
+      )}
+      <div className="mt-6 grid gap-4 md:grid-cols-2">
+        {list.data?.requests.map((r, i) => (
+          <div key={r.id} className="kyva-rise" style={{ animationDelay: `${Math.min(i, 6) * 55}ms` }}>
+            <RequestCard request={r} onOpen={(id) => shell.go({ name: "request", requestId: id })} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Request detail + proposals ----------------
+
+export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: number }) {
+  const qc = useQueryClient();
+  const heroParallax = useParallax(0.14);
+  const data = useQuery({
+    queryKey: ["request", requestId, shell.user?.id ?? 0],
+    queryFn: () => api.getRequest({ requestId, viewerId: shell.user?.id ?? 0 }),
+  });
+  const [notice, setNotice] = useState("");
+  const [form, setForm] = useState({ serviceName: "", description: "", scope: "", price: "", deliveryTime: "", deliverables: "", terms: "" });
+
+  const send = useMutation({
+    mutationFn: async () =>
+      await api.sendProposal({
+        professionalId: shell.user!.id,
+        requestId,
+        serviceName: form.serviceName,
+        description: form.description,
+        scope: form.scope,
+        price: Number(form.price),
+        deliveryTime: form.deliveryTime,
+        deliverables: form.deliverables,
+        terms: form.terms,
+      }),
+    onSuccess: () => {
+      setNotice("Tu propuesta fue enviada. El cliente la verá junto con las demás y podrá aceptarla o pedir cambios.");
+      setForm({ serviceName: "", description: "", scope: "", price: "", deliveryTime: "", deliverables: "", terms: "" });
+      qc.invalidateQueries({ queryKey: ["request", requestId] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo enviar la propuesta."),
+  });
+
+  const respond = useMutation({
+    mutationFn: async (args: { proposalId: number; action: "accept" | "reject" | "changes" }) =>
+      await api.respondProposal({ userId: shell.user!.id, proposalId: args.proposalId, action: args.action }),
+    onSuccess: (r, vars) => {
+      qc.invalidateQueries({ queryKey: ["request", requestId] });
+      if (vars.action === "accept" && r.contractId) {
+        shell.go({ name: "checkout", kind: "contract", contractId: r.contractId, title: "Pagar servicio contratado", amount: 0 });
+      } else {
+        setNotice(vars.action === "reject" ? "Propuesta rechazada." : "Pediste cambios al profesional. Te avisaremos cuando responda.");
+      }
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo responder la propuesta."),
+  });
+
+  const chatWith = useMutation({
+    mutationFn: async (professionalId: number) =>
+      await api.startConversation({ clientId: shell.user!.id, professionalId, requestId }),
+    onSuccess: (r) => shell.go({ name: "chat", conversationId: r.conversationId }),
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo abrir la conversación."),
+  });
+
+  // KYVA COMPARE — neutral side-by-side of 2–4 selected proposals.
+  const [compareSel, setCompareSel] = useState<number[]>([]);
+  const compare = useMutation({
+    mutationFn: async () => await api.compareProposals({ userId: shell.user!.id, proposalIds: compareSel }),
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo comparar."),
+  });
+  const cmpItems = compare.data?.items ?? [];
+  type CmpItem = (typeof cmpItems)[number];
+  const toggleCompare = (id: number) =>
+    setCompareSel((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev.length >= 4 ? prev : [...prev, id]));
+
+  if (data.isPending) {
+    return (
+      <div className="pb-10" aria-busy="true" aria-label={t("splash.loading")}>
+        <div className="shimmer h-[38vh] min-h-[240px] w-full" />
+        <div className="mx-auto grid max-w-6xl items-start gap-8 px-4 pt-6 lg:grid-cols-[1fr_340px]">
+          <div className="space-y-4">
+            <div className="shimmer h-7 w-3/4 rounded-full" />
+            <div className="shimmer h-4 w-full rounded-full" />
+            <div className="shimmer h-4 w-5/6 rounded-full" />
+            <div className="shimmer h-28 w-full rounded-[24px]" />
+          </div>
+          <div className="shimmer h-72 rounded-[28px]" />
+        </div>
+      </div>
+    );
+  }
+  if (data.error || !data.data) return <div className="mx-auto max-w-4xl px-4 py-10"><EmptyState title="Solicitud no disponible" body="Esta solicitud ya no está publicada." /></div>;
+
+  const { request, proposals, myProposal } = data.data;
+  const isOwner = shell.user?.id === request.clientId;
+  const canPropose = shell.user && !isOwner && shell.hasPlan("professional") && !myProposal && request.status === "open";
+  const needsProPlan = shell.user && !isOwner && !shell.hasPlan("professional") && !myProposal;
+
+  const statusLabel = request.status === "open" ? "Solicitud abierta" : request.status === "in_progress" ? "En contratación" : "Solicitud cerrada";
+
+  return (
+    <div className="pb-10">
+      {/* CINEMATIC HERO — Fever-style full-bleed detail header */}
+      <section className="relative overflow-hidden" aria-label={request.title}>
+        <div
+          ref={heroParallax.ref}
+          className="absolute inset-0"
+          aria-hidden="true"
+          style={{ viewTransitionName: `kyva-req-${requestId}` }}
+        >
+          <img
+            src={categoryImage(request.category)}
+            alt=""
+            className="cine-img h-[124%] w-full object-cover"
+            style={{ transform: `translateY(${heroParallax.offset}px)` }}
+          />
+        </div>
+        <div className="relative h-[42vh] max-h-[440px] min-h-[300px] w-full" aria-hidden="true" />
+        <div className="absolute inset-0 bg-gradient-to-t from-[#090d13]/88 via-[#090d13]/30 to-[#090d13]/35" aria-hidden="true" />
+        <div className="absolute inset-x-0 top-0">
+          <div className="mx-auto flex max-w-6xl items-center justify-between px-4 pt-4">
+            <button
+              type="button"
+              onClick={() => shell.go({ name: "requests" })}
+              className="glass-chip inline-flex items-center gap-1.5 rounded-full py-2 pl-2.5 pr-4 text-[13px] font-extrabold transition active:scale-95"
+            >
+              <ArrowLeft size={16} aria-hidden="true" /> {t("detail.back")}
+            </button>
+            <span className="glass-chip inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-xs font-extrabold">
+              <span className={`h-1.5 w-1.5 rounded-full ${request.status === "open" ? "dot-ring bg-[#20a47a]" : "bg-[#8b949e]"}`} aria-hidden="true" />
+              {statusLabel}
+            </span>
+          </div>
+        </div>
+        <div
+          className="absolute inset-x-0 bottom-0"
+          style={{
+            transform: `translateY(${Math.round(heroParallax.offset * 0.45)}px)`,
+            opacity: Math.max(0, 1 - heroParallax.offset / 140),
+          }}
+        >
+          <div className="mx-auto max-w-6xl px-4 pb-6 sm:pb-8">
+            <div className="blur-in flex flex-wrap gap-1.5" style={{ animationDelay: "0.1s" }}>
+              <span className="glass-chip rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">{request.category}</span>
+              {request.specialty && <span className="glass-chip rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">{request.specialty}</span>}
+              <span className="glass-chip rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">{modalityLabel(request.modality)}</span>
+              {request.urgency === "alta" && <span className="glass-chip rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">{urgencyLabel(request.urgency)}</span>}
+            </div>
+            <h1 className="blur-in mt-3 max-w-3xl break-words text-[28px] font-extrabold leading-[1.08] tracking-tight text-white sm:text-4xl" style={{ animationDelay: "0.2s" }}>{request.title}</h1>
+            <p className="blur-in mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-semibold text-white/85" style={{ animationDelay: "0.32s" }}>
+              <Avatar name={request.clientName} size={24} />
+              <span>{request.clientName} · {fmtDate(request.createdAt)} · {request.location || "Sin ubicación"}</span>
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <div className="mx-auto max-w-6xl px-4">
+      <div className="mt-6 grid items-start gap-8 lg:grid-cols-[1fr_340px]">
+        <article className="glass order-2 min-w-0 rounded-[30px] p-6 sm:p-8 lg:order-1">
+          <h2 className="text-base font-extrabold text-[var(--text)]">{shell.lang === "en" ? "What the client needs" : "Lo que necesita el cliente"}</h2>
+          <p className="mt-2.5 whitespace-pre-line text-[15px] leading-relaxed text-[var(--text)]">{request.description}</p>
+          {notice && <p className="glass mt-4 rounded-3xl px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+        </article>
+
+        {/* STICKY SUMMARY PANEL — budget breakdown, Fever-style */}
+        <aside aria-label={t("detail.summary")} className="panel-in order-1 min-w-0 lg:order-2 lg:sticky lg:top-24">
+          <div className="glass-strong overflow-hidden rounded-[28px] p-5 shadow-[0_24px_48px_rgba(16,24,32,0.16)] sm:p-6">
+            <p className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("detail.budget")}</p>
+            <p className="price-pop mt-1.5 text-[30px] font-extrabold leading-none tracking-tight text-[var(--text)]">
+              {request.budget > 0 ? money(request.budget) : t("common.toQuote")}
+            </p>
+            <dl className="mt-5 space-y-2.5 border-t border-[var(--border)] pt-4 text-sm">
+              <div className="flex items-baseline justify-between gap-3">
+                <dt className="font-semibold text-[var(--dim)]">{t("detail.proposalsReceived")}</dt>
+                <dd className="font-extrabold text-[var(--text)]">{request.proposalCount}</dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-3">
+                <dt className="font-semibold text-[var(--dim)]">{t("detail.status")}</dt>
+                <dd className="font-extrabold text-[var(--text)]">{statusLabel}</dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-3">
+                <dt className="font-semibold text-[var(--dim)]">{t("detail.published")}</dt>
+                <dd className="font-extrabold text-[var(--text)]">{fmtDate(request.createdAt)}</dd>
+              </div>
+              {request.desiredDate && (
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="font-semibold text-[var(--dim)]">{t("detail.desiredDate")}</dt>
+                  <dd className="font-extrabold text-[var(--text)]">{request.desiredDate}</dd>
+                </div>
+              )}
+              <div className="flex items-baseline justify-between gap-3">
+                <dt className="font-semibold text-[var(--dim)]">{t("detail.location")}</dt>
+                <dd className="text-right font-extrabold text-[var(--text)]">{request.location || "—"}</dd>
+              </div>
+            </dl>
+            <p className="mt-4 flex items-start gap-2 rounded-2xl bg-[var(--surface-2)] px-3.5 py-3 text-xs leading-relaxed text-[var(--dim)]">
+              <ShieldCheck size={15} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" /> {t("detail.payNote")}
+            </p>
+          </div>
+        </aside>
+      </div>
+
+      {isOwner && (
+        <section aria-labelledby="props-h" className="mt-6">
+          <h2 id="props-h" className="text-xl font-extrabold text-[var(--text)]">Propuestas recibidas ({proposals.length})</h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">Compara alcance, precio y tiempos. Al aceptar se crea la contratación y pagas con KYVA PAY.</p>
+          {proposals.length >= 2 && (
+            <div className="glass mt-4 flex flex-wrap items-center gap-3 rounded-[22px] px-4 py-3">
+              <p className="flex-1 text-sm font-bold text-[var(--text)]">
+                KYVA COMPARE · {compareSel.length === 0 ? t("compare.hint") : `${compareSel.length} ${t("compare.selected")}`}
+              </p>
+              <button
+                type="button"
+                disabled={compareSel.length < 2 || compare.isPending}
+                onClick={() => compare.mutate()}
+                className="rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-40"
+              >
+                {t("compare.cta")}
+              </button>
+            </div>
+          )}
+          {compare.data && (
+            <div className="glass mt-4 overflow-x-auto rounded-[24px] p-4" role="region" aria-label={t("compare.title")}>
+              <p className="text-sm font-extrabold text-[var(--text)]">{t("compare.title")}</p>
+              <p className="mt-0.5 text-xs text-[var(--dim)]">{t("compare.neutral")}</p>
+              <table className="mt-3 w-full min-w-[560px] border-collapse text-sm">
+                <thead>
+                  <tr>
+                    <th scope="col" className="p-2 text-left align-bottom text-xs font-bold text-[var(--faint)]">{t("compare.criteria")}</th>
+                    {cmpItems.map((it) => (
+                      <th key={it.id} scope="col" className="min-w-[150px] p-2 text-left align-bottom">
+                        <span className="block font-extrabold text-[var(--text)]">{it.professionalName}</span>
+                        <span className="block text-xs font-semibold text-[var(--dim)]">{it.serviceName}</span>
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {([
+                    [t("compare.price"), (it: CmpItem) => money(it.price)],
+                    [t("compare.experience"), (it: CmpItem) => `${it.experience} ${t("common.yearsExp")}`],
+                    [t("compare.reputation"), (it: CmpItem) => (it.rating ? `${it.rating.toFixed(1)} ★ (${it.reviewCount})` : t("compare.noReviews"))],
+                    [t("compare.delivery"), (it: CmpItem) => it.deliveryTime || "—"],
+                    [t("compare.deliverables"), (it: CmpItem) => it.deliverables || "—"],
+                    [t("compare.modality"), (it: CmpItem) => modalityLabel(it.modality)],
+                    [t("compare.availability"), (it: CmpItem) => it.availableNow ? t("compare.availableNow") : t("compare.notNow")],
+                    [t("compare.verifications"), (it: CmpItem) => [it.identityVerified ? t("compare.idYes") : t("compare.idNo"), it.credentialsReviewed ? t("compare.credYes") : t("compare.credNo")].join(" · ")],
+                    [t("compare.terms"), (it: CmpItem) => it.terms || "—"],
+                    [t("compare.scope"), (it: CmpItem) => it.scope || "—"],
+                  ] as [string, (it: CmpItem) => string][]).map(([label, get]) => (
+                    <tr key={label} className="border-t border-[var(--border)]">
+                      <th scope="row" className="p-2 text-left align-top text-xs font-bold text-[var(--dim)]">{label}</th>
+                      {cmpItems.map((it) => (
+                        <td key={it.id} className="p-2 align-top text-[var(--text)]">{get(it)}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {proposals.length === 0 && (
+            <div className="mt-4"><EmptyState title="Aún no hay propuestas" body="Los profesionales de esta categoría ya fueron notificados. Las propuestas aparecerán aquí en cuanto lleguen." /></div>
+          )}
+          <ul className="mt-4 space-y-4">
+            {proposals.map((p) => (
+              <li key={p.id} className="glass lift rounded-[24px] p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <p className="font-extrabold text-[var(--text)]">{p.serviceName}</p>
+                    <p className="text-sm text-[var(--dim)]">de {p.professionalName} · {fmtDate(p.createdAt)}</p>
+                  </div>
+                  <p className="text-xl font-extrabold text-[var(--text)]">{money(p.price)}</p>
+                </div>
+                <label className="mt-3 inline-flex cursor-pointer items-center gap-2 text-xs font-bold text-[var(--accent)]">
+                  <input
+                    type="checkbox"
+                    checked={compareSel.includes(p.id)}
+                    onChange={() => toggleCompare(p.id)}
+                    className="h-4.5 w-4.5 accent-[#246bfd]"
+                    aria-label={`${t("compare.check")} — ${p.professionalName}`}
+                  />
+                  {t("compare.check")}
+                </label>
+                {p.description && <p className="mt-2 text-sm text-[var(--dim)]">{p.description}</p>}
+                <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
+                  <div><dt className="font-bold text-[var(--text)]">Alcance</dt><dd className="text-[var(--dim)]">{p.scope}</dd></div>
+                  <div><dt className="font-bold text-[var(--text)]">Tiempo estimado</dt><dd className="text-[var(--dim)]">{p.deliveryTime || "Por definir"}</dd></div>
+                  {p.deliverables && <div><dt className="font-bold text-[var(--text)]">Entregables</dt><dd className="text-[var(--dim)]">{p.deliverables}</dd></div>}
+                  {p.terms && <div><dt className="font-bold text-[var(--text)]">Condiciones</dt><dd className="text-[var(--dim)]">{p.terms}</dd></div>}
+                </dl>
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <Chip tone={p.status === "accepted" ? "green" : p.status === "rejected" ? "neutral" : p.status === "changes_requested" ? "amber" : "blue"}>
+                    {p.status === "accepted" ? "Aceptada" : p.status === "rejected" ? "Rechazada" : p.status === "changes_requested" ? "Cambios solicitados" : "Enviada"}
+                  </Chip>
+                  {(p.status === "sent" || p.status === "changes_requested") && (
+                    <>
+                      <button type="button" disabled={respond.isPending} onClick={() => respond.mutate({ proposalId: p.id, action: "accept" })} className="rounded-lg bg-[var(--green)] px-4 py-2 text-sm font-bold text-white">Aceptar y contratar</button>
+                      <button type="button" disabled={respond.isPending} onClick={() => respond.mutate({ proposalId: p.id, action: "changes" })} className="rounded-lg bg-[var(--surface-2)] px-4 py-2 text-sm font-bold text-[var(--text)]">Pedir cambios</button>
+                      <button type="button" disabled={respond.isPending} onClick={() => respond.mutate({ proposalId: p.id, action: "reject" })} className="rounded-lg px-3 py-2 text-sm font-semibold text-[var(--red)]">Rechazar</button>
+                    </>
+                  )}
+                  <button type="button" disabled={chatWith.isPending} onClick={() => chatWith.mutate(p.professionalId)} className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-bold text-[var(--accent)]">
+                    <MessageCircle size={15} aria-hidden="true" /> Conversar
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {!isOwner && myProposal && (
+        <section className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5" aria-label="Tu propuesta">
+          <h2 className="text-lg font-extrabold text-[var(--text)]">Tu propuesta</h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">{myProposal.serviceName} — {money(myProposal.price)} · Estado: {myProposal.status === "accepted" ? "aceptada" : myProposal.status === "rejected" ? "rechazada" : myProposal.status === "changes_requested" ? "el cliente pidió cambios" : "enviada"}</p>
+          {myProposal.status === "accepted" && (
+            <button type="button" onClick={() => shell.go({ name: "contracts" })} className="mt-3 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Ver la contratación</button>
+          )}
+        </section>
+      )}
+
+      {needsProPlan && (
+        <section className="mt-6 rounded-[var(--radius)] border border-[#f0d9a8] bg-[var(--amber-soft)] p-5">
+          <h2 className="font-extrabold text-[var(--text)]">¿Quieres enviar una propuesta?</h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">Enviar propuestas y conversar con clientes requiere KYVA PROFESSIONAL activo ($50 MXN/mes). Explorar solicitudes siempre es gratis.</p>
+          <button type="button" onClick={() => shell.go({ name: "plans" })} className="mt-3 rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Ver KYVA PROFESSIONAL</button>
+        </section>
+      )}
+
+      {canPropose && (
+        <section aria-labelledby="send-h" className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
+          <h2 id="send-h" className="text-lg font-extrabold text-[var(--text)]">Enviar propuesta</h2>
+          <form
+            className="mt-4 grid gap-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!form.serviceName.trim() || form.scope.trim().length < 10 || !(Number(form.price) > 0)) {
+                setNotice("Completa el nombre del servicio, el alcance (mínimo 10 caracteres) y un precio mayor a cero.");
+                return;
+              }
+              send.mutate();
+            }}
+          >
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label htmlFor="pp-name" className="text-sm font-bold text-[var(--text)]">Nombre del servicio</label>
+                <input id="pp-name" {...FIELDS.sendProposal.serviceName} value={form.serviceName} onChange={(e) => setForm({ ...form, serviceName: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" placeholder="Ej. Juicio de arrendamiento" />
+              </div>
+              <div>
+                <label htmlFor="pp-price" className="text-sm font-bold text-[var(--text)]">Precio total (MXN)</label>
+                <input id="pp-price" {...FIELDS.sendProposal.price} type="number" inputMode="numeric" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" placeholder="3500" />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="pp-scope" className="text-sm font-bold text-[var(--text)]">Alcance del trabajo</label>
+              <textarea id="pp-scope" {...FIELDS.sendProposal.scope} value={form.scope} onChange={(e) => setForm({ ...form, scope: e.target.value })} rows={3} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" placeholder="Qué incluye exactamente tu servicio…" />
+            </div>
+            <div>
+              <label htmlFor="pp-desc" className="text-sm font-bold text-[var(--text)]">Descripción</label>
+              <textarea id="pp-desc" {...FIELDS.sendProposal.description} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} rows={2} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+            </div>
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div>
+                <label htmlFor="pp-time" className="text-sm font-bold text-[var(--text)]">Tiempo estimado</label>
+                <input id="pp-time" {...FIELDS.sendProposal.deliveryTime} value={form.deliveryTime} onChange={(e) => setForm({ ...form, deliveryTime: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" placeholder="Ej. 2 semanas" />
+              </div>
+              <div>
+                <label htmlFor="pp-deliv" className="text-sm font-bold text-[var(--text)]">Entregables</label>
+                <input id="pp-deliv" {...FIELDS.sendProposal.deliverables} value={form.deliverables} onChange={(e) => setForm({ ...form, deliverables: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+              </div>
+              <div>
+                <label htmlFor="pp-terms" className="text-sm font-bold text-[var(--text)]">Condiciones</label>
+                <input id="pp-terms" {...FIELDS.sendProposal.terms} value={form.terms} onChange={(e) => setForm({ ...form, terms: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" placeholder="Ej. Anticipo del 50%" />
+              </div>
+            </div>
+            <p className="text-xs text-[var(--faint)]">Al concretarse la contratación, recibes el 95% del precio acordado; KYVA retiene una comisión transparente del 5%, visible en el desglose antes de pagar.</p>
+            <button type="submit" disabled={send.isPending} className="justify-self-start rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white transition hover:bg-[#1f639a]">
+              {send.isPending ? "Enviando…" : "Enviar propuesta"}
+            </button>
+          </form>
+        </section>
+      )}
+
+      {!shell.user && (
+        <section className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5 text-center">
+          <p className="font-bold text-[var(--text)]">¿Eres profesional de esta categoría?</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">Crea tu cuenta gratis y activa KYVA PROFESSIONAL para enviar tu propuesta a este cliente.</p>
+          <button type="button" onClick={() => shell.go({ name: "register" })} className="mt-3 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white">Crear cuenta</button>
+        </section>
+      )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Plans ----------------
+
+export function Plans({ shell }: { shell: Shell }) {
+  const plans: Array<{
+    key: "client" | "professional";
+    name: string;
+    tagline: string;
+    items: string[];
+  }> = [
+    {
+      key: "client",
+      name: "KYVA CLIENT",
+      tagline: "Para quien contrata servicios",
+      items: [
+        "Navegación y consulta de perfiles siempre gratuitas",
+        "Publicación gratuita de solicitudes",
+        "Recepción y comparación de propuestas",
+        "Mensajería privada KYVA CONNECT",
+        "Gestión de contrataciones y pagos",
+        "Historial de contactos y notificaciones",
+      ],
+    },
+    {
+      key: "professional",
+      name: "KYVA PROFESSIONAL",
+      tagline: "Para quien ofrece servicios",
+      items: [
+        "Perfil profesional y publicación de servicios",
+        "Presencia en el marketplace y buscador",
+        "Acceso a solicitudes y envío de propuestas",
+        "Chat privado con clientes",
+        "Portafolio, reputación y estadísticas",
+        "Recepción de pagos con KYVA PAY y KYVA WALLET",
+      ],
+    },
+  ];
+  return (
+    <div className="mx-auto max-w-5xl px-4 py-10">
+      <h1 className="text-center text-3xl font-extrabold text-[var(--text)]">Planes KYVA</h1>
+      <p className="mx-auto mt-2 max-w-xl text-center text-sm text-[var(--dim)]">
+        Dos membresías independientes, $50 MXN al mes cada una. Sin cargos ocultos, con una comisión transparente del 5%
+        solo cuando se concreta una contratación pagada, y con cancelación sencilla en cualquier momento. Explorar el marketplace siempre es gratis.
+      </p>
+      <div className="mx-auto mt-5 flex max-w-2xl items-start gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-5 py-4 text-left">
+        <ArrowLeftRight size={20} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+        <p className="text-sm leading-relaxed text-[var(--dim)]">
+          <strong className="font-extrabold text-[var(--text)]">Importante: la membresía es por rol y no se transfiere.</strong>{" "}
+          Si pagas KYVA PROFESSIONAL y después quieres trabajar como cliente (o al revés), no cambias de rol automáticamente.
+          Tienes dos opciones, siempre explicadas antes de confirmar: <strong className="font-bold text-[var(--text)]">1)</strong> pagar
+          también la membresía del otro rol y conservar todo, o <strong className="font-bold text-[var(--text)]">2)</strong> cambiar
+          gratis, con lo cual los datos de tu rol anterior (tu perfil de proveedor y tus servicios, o tus solicitudes abiertas)
+          se borran de forma permanente y no podrán recuperarse.
+        </p>
+      </div>
+      <Reveal className="mt-8">
+        <div className="relative overflow-hidden rounded-[32px] shadow-[0_26px_54px_rgba(16,24,32,0.3)]">
+          <img
+            src={phone3d}
+            alt="Render 3D de un teléfono con la app de KYVA y paneles de cristal de chat, pago y verificación flotando alrededor"
+            className="kenburns h-60 w-full object-cover sm:h-72"
+            loading="lazy"
+          />
+          <span className="glass-dark absolute bottom-4 left-4 max-w-xs rounded-3xl px-5 py-4">
+            <span className="block text-[15px] font-extrabold leading-snug">Una membresía. Todo el ecosistema.</span>
+            <span className="mt-1 block text-xs leading-relaxed text-white/75">
+              Chat privado, propuestas, pagos con KYVA PAY y reputación verificable, desde el primer día.
+            </span>
+          </span>
+        </div>
+      </Reveal>
+      <div className="mt-8 grid gap-5 md:grid-cols-2">
+        {plans.map((p) => {
+          const active = shell.hasPlan(p.key);
+          return (
+            <div key={p.key} className="flex flex-col rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-7">
+              <p className="text-xs font-extrabold tracking-[0.22em] text-[var(--accent)]">{p.name}</p>
+              <p className="mt-3 text-4xl font-extrabold text-[var(--text)]">$50 <span className="text-base font-bold text-[var(--faint)]">MXN / mes</span></p>
+              <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{p.tagline}</p>
+              <ul className="mt-5 flex-1 space-y-2.5 text-sm font-medium text-[var(--text)]">
+                {p.items.map((i) => (
+                  <li key={i} className="flex items-start gap-2"><Check size={16} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" /> {i}</li>
+                ))}
+              </ul>
+              {active ? (
+                <p className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-sm font-bold text-[#14704f]">
+                  <BadgeCheck size={17} aria-hidden="true" /> Tu membresía está activa
+                </p>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => (shell.requireAuth() ? shell.go({ name: "checkout", kind: "plan", plan: p.key, title: p.name, amount: 50 }) : undefined)}
+                  className="mt-6 rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:bg-[#1f639a]"
+                >
+                  Activar {p.name}
+                </button>
+              )}
+              <p className="mt-3 text-center text-xs text-[var(--faint)]">Renovación mensual transparente · Cancela cuando quieras</p>
+            </div>
+          );
+        })}
+      </div>
+      <div className="mt-8 grid gap-4 sm:grid-cols-3">
+        {[
+          { Icon: ShieldCheck, t: "Sin patrones engañosos", d: "El precio es el precio: $50 MXN al mes. La vigencia se muestra siempre en tu panel." },
+          { Icon: CreditCard, t: "Tarjeta o SPEI", d: "Paga tu membresía y tus contrataciones con tarjeta o transferencia SPEI dentro de KYVA PAY." },
+          { Icon: Zap, t: "Activa al instante", d: "En el entorno de pruebas la activación es inmediata; tus comprobantes quedan en Mis pagos." },
+        ].map(({ Icon, t, d }) => (
+          <div key={t} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+            <Icon size={22} className="text-[var(--accent)]" aria-hidden="true" />
+            <p className="mt-2 font-extrabold text-[var(--text)]">{t}</p>
+            <p className="mt-1 text-sm text-[var(--dim)]">{d}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* KYVA BUSINESS — company accounts are live: a company registers,
+          creates its company profile under its business name and publishes
+          its services in the marketplace like any provider. Multi-seat
+          teams stay on the roadmap and are labeled as such. */}
+      <div className="glass mt-8 overflow-hidden rounded-[28px]">
+        <div className="grid items-center gap-5 p-6 sm:p-8 lg:grid-cols-[auto_1fr_auto]">
+          <span className="kyva-float block w-fit">
+            <Kubi size={96} className="shadow-[0_16px_32px_rgba(22,59,92,0.2)] ring-4 ring-white/60" />
+          </span>
+          <div>
+            <p className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-extrabold tracking-[0.22em] text-[var(--accent)]">KYVA BUSINESS</span>
+              <span className="rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-[11px] font-extrabold text-[#14704f]">{t("plans.businessSoon")}</span>
+            </p>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("plans.businessBody")}</p>
+            <ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5 text-sm font-semibold text-[var(--text)]">
+              {[t("plans.businessF1"), t("plans.businessF2"), t("plans.businessF3"), t("plans.businessF4")].map((f) => (
+                <li key={f} className="flex items-center gap-1.5"><Check size={14} className="text-[var(--green)]" aria-hidden="true" /> {f}</li>
+              ))}
+            </ul>
+          </div>
+          <div className="max-w-[240px]">
+            <p className="text-sm font-semibold leading-relaxed text-[var(--faint)]">{t("plans.businessNote")}</p>
+            <button
+              type="button"
+              onClick={() => (shell.user ? shell.go({ name: "profileEdit" }) : shell.go({ name: "register" }))}
+              className="mt-3 inline-flex items-center gap-2 rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90"
+            >
+              <Building2 size={16} aria-hidden="true" /> {t("plans.businessCta")}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Help ----------------
+
+export function Help({ shell }: { shell: Shell }) {
+  const topics = [
+    { t: "Contratar un servicio", d: "Busca en Explorar, abre el perfil, revisa servicios y reseñas, y contrata directamente o publica una solicitud para recibir propuestas comparables.", action: () => shell.go({ name: "explore" }), cta: "Ir a Explorar" },
+    { t: "Publicar una solicitud", d: "Describe qué necesitas, tu presupuesto y modalidad. Los profesionales de la categoría reciben la oportunidad y te envían cotizaciones con alcance y precio.", action: () => shell.go({ name: "publish" }), cta: "Publicar solicitud" },
+    { t: "Pagos con KYVA PAY", d: "Al aceptar una propuesta pagas dentro de KYVA con tarjeta o SPEI. Ambas partes reciben comprobante y la contratación queda en seguimiento. KYVA PAY opera hoy en entorno de pruebas: ningún cargo es real.", action: () => shell.go({ name: "contracts" }), cta: "Ver mis contrataciones" },
+    { t: "KYVA VERIFIED", d: "Correo, teléfono, identidad y credenciales son verificaciones distintas. Envía tu documentación desde el centro de verificación y un administrador la revisa.", action: () => shell.go({ name: "verification" }), cta: "Centro de verificación" },
+    { t: "Disputas y reembolsos", d: "Desde el detalle de una contratación puedes solicitar reembolso o abrir una disputa. El equipo KYVA revisa el caso con el historial de la conversación y los comprobantes. Si el reembolso se aprueba, recibes el 100% del importe: KYVA solo conserva su comisión del 5% en contrataciones completadas.", action: () => shell.go({ name: "contracts" }), cta: "Abrir mis contrataciones" },
+    { t: "Membresías", d: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $50 MXN/mes cada una, se renuevan de forma transparente y se cancelan en un paso desde tu panel, sin cargos ocultos.", action: () => shell.go({ name: "plans" }), cta: "Ver planes" },
+  ];
+  return (
+    <div className="mx-auto max-w-5xl px-4 py-10">
+      <h1 className="text-3xl font-extrabold text-[var(--text)]">Centro de ayuda</h1>
+      <p className="mt-1 text-sm text-[var(--dim)]">Guías rápidas para sacar el máximo de KYVA como cliente o profesional.</p>
+      <div className="mt-7 grid gap-4 sm:grid-cols-2">
+        {topics.map((x) => (
+          <div key={x.t} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+            <p className="font-extrabold text-[var(--text)]">{x.t}</p>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{x.d}</p>
+            <button type="button" onClick={x.action} className="mt-3 inline-flex items-center gap-1 text-sm font-bold text-[var(--accent)]">
+              {x.cta} <ArrowRight size={15} aria-hidden="true" />
+            </button>
+          </div>
+        ))}
+      </div>
+      <div className="mt-8 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6">
+        <h2 className="font-extrabold text-[var(--text)]">Términos y privacidad (resumen)</h2>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+          KYVA AGENCY es una plataforma de intermediación: conecta clientes con profesionales independientes y empresas,
+          quienes son responsables de la prestación de sus servicios. Los pagos se procesan mediante proveedores
+          autorizados; KYVA no custodia fondos de los usuarios. Tus datos personales se tratan conforme al aviso de
+          privacidad de la plataforma y la legislación mexicana aplicable; puedes ejercer tus derechos ARCO desde tu
+          cuenta. Las conversaciones y comprobantes de contratación permanecen accesibles para las partes aunque una
+          membresía se cancele.
+        </p>
+        <p className="mt-3 flex items-center gap-2 text-sm font-semibold text-[var(--dim)]">
+          <Landmark size={16} aria-hidden="true" /> KYVA AGENCY · El lugar donde la oferta encuentra su demanda.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Auth ----------------
+
+function AuthShell({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) {
+  return (
+    <div className="mx-auto max-w-md px-4 py-10">
+      <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-7 shadow-[0_16px_40px_rgba(16,24,32,0.07)]">
+        <Logo />
+        <h1 className="mt-5 text-2xl font-extrabold text-[var(--text)]">{title}</h1>
+        <p className="mt-1 text-sm text-[var(--dim)]">{subtitle}</p>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** Google's multicolor "G" mark for the social sign-in button. */
+function GoogleMark() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+      <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z" />
+      <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z" />
+      <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z" />
+      <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z" />
+    </svg>
+  );
+}
+
+/**
+ * "Continue with Google" entry point. Google sign-in runs through
+ * Google's OAuth consent flow, which needs the owner's Google Cloud
+ * client configured at deployment; until then the button reports that
+ * state honestly instead of simulating a Google sign-in.
+ */
+function GoogleSignInButton() {
+  const [note, setNote] = useState("");
+  const check = useMutation({
+    mutationFn: async () => await api.googleAuthStatus({}),
+    onSuccess: (r) => { if (!r.configured) setNote(t("google.note")); },
+    onError: () => setNote(t("google.note")),
+  });
+  return (
+    <div className="mt-5">
+      <div className="flex items-center gap-3" aria-hidden="true">
+        <span className="h-px flex-1 bg-[var(--border)]" />
+        <span className="text-[11px] font-bold uppercase tracking-wide text-[var(--faint)]">{t("auth.or")}</span>
+        <span className="h-px flex-1 bg-[var(--border)]" />
+      </div>
+      <button
+        type="button"
+        disabled={check.isPending}
+        onClick={() => check.mutate()}
+        className="mt-3 flex w-full items-center justify-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] py-3 text-sm font-bold text-[var(--text)] shadow-[0_2px_10px_rgba(16,24,32,0.06)] transition hover:bg-[var(--surface-2)] active:scale-[0.99] disabled:opacity-60"
+      >
+        <GoogleMark /> {t("google.cta")}
+      </button>
+      {note && <p className="mt-2.5 rounded-lg bg-[var(--accent-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--accent-strong)]" role="status">{note}</p>}
+    </div>
+  );
+}
+
+export function Login({ shell }: { shell: Shell }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const login = useMutation({
+    mutationFn: async (creds: { email: string; password: string }) => await api.login(creds),
+    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "dashboard" }); },
+    onError: (e) => {
+      const msg = e instanceof Error ? e.message : "No se pudo iniciar sesión.";
+      setError(msg);
+      // The server reports the locked admin account (no password set
+      // yet) with a dedicated message: surface the setup form for it.
+      if (msg.includes("aún no tiene una contraseña propia")) setShowSetup(true);
+    },
+  });
+  const demo = (em: string) => { setError(""); login.mutate({ email: em, password: "kyva1234" }); };
+  // One-time admin setup: the KYVA ADMIN account has no default password.
+  // Its owner sets the first strong password here; the server only
+  // accepts it while the account is in forced-setup state.
+  const [showSetup, setShowSetup] = useState(false);
+  const [setupEmail, setSetupEmail] = useState("");
+  const [setupPw, setSetupPw] = useState("");
+  const [setupPw2, setSetupPw2] = useState("");
+  const [setupError, setSetupError] = useState("");
+  const setup = useMutation({
+    mutationFn: async () => await api.setupAdminPassword({ email: setupEmail, newPassword: setupPw }),
+    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "admin" }); },
+    onError: (e) => setSetupError(e instanceof Error ? e.message : "No se pudo establecer la contraseña."),
+  });
+  return (
+    <AuthShell title={t("auth.loginTitle")} subtitle={t("auth.loginSub")}>
+      <form
+        className="mt-6 grid gap-4"
+        onSubmit={(e) => { e.preventDefault(); if (email.trim() && password) login.mutate({ email, password }); else setError(t("auth.fillError")); }}
+      >
+        <div>
+          <label htmlFor="login-email" className="text-sm font-bold text-[var(--text)]">{t("auth.email")}</label>
+          <input id="login-email" {...FIELDS.login.email} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+        </div>
+        <div>
+          <label htmlFor="login-pass" className="text-sm font-bold text-[var(--text)]">{t("auth.password")}</label>
+          <input id="login-pass" {...FIELDS.login.password} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+        </div>
+        {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+        <button type="submit" disabled={login.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90">
+          {login.isPending ? t("auth.loggingIn") : t("auth.loginTitle")}
+        </button>
+      </form>
+      <GoogleSignInButton />
+      <p className="mt-4 text-center text-sm text-[var(--dim)]">
+        {t("auth.noAccount")}{" "}
+        <button type="button" onClick={() => shell.go({ name: "register" })} className="font-bold text-[var(--accent)]">{t("auth.registerFree")}</button>
+      </p>
+      <div className="mt-6 border-t border-[var(--border)] pt-5">
+        <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">Acceso rápido de demostración</p>
+        <div className="mt-3 grid gap-2">
+          <button type="button" disabled={login.isPending} onClick={() => demo("demo.cliente@kyva.agency")} className="rounded-lg bg-[var(--surface-2)] px-3 py-2.5 text-sm font-bold text-[var(--text)]">Entrar como cliente demo (Dilan)</button>
+          <button type="button" disabled={login.isPending} onClick={() => demo("demo.pro@kyva.agency")} className="rounded-lg bg-[var(--surface-2)] px-3 py-2.5 text-sm font-bold text-[var(--text)]">Entrar como profesional demo (Dilan)</button>
+        </div>
+        <p className="mt-2 text-xs text-[var(--faint)]">Cuentas de demostración con contraseña kyva1234. La cuenta de KYVA ADMIN no tiene contraseña por defecto: su dueño establece la suya propia.</p>
+      </div>
+      <div className="mt-5 border-t border-[var(--border)] pt-5">
+        {!showSetup ? (
+          <button type="button" onClick={() => { setShowSetup(true); setSetupEmail("admin@kyva.agency"); }} className="w-full rounded-lg border border-[var(--border)] px-3 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)]">
+            Soy el administrador: establecer mi contraseña
+          </button>
+        ) : (
+          <form
+            className="grid gap-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (setupPw.length < 12) { setSetupError("La contraseña de administrador debe tener al menos 12 caracteres."); return; }
+              if (setupPw !== setupPw2) { setSetupError("Las contraseñas no coinciden."); return; }
+              setSetupError("");
+              setup.mutate();
+            }}
+          >
+            <p className="text-sm font-extrabold text-[var(--text)]">Configuración inicial de KYVA ADMIN</p>
+            <p className="text-xs leading-relaxed text-[var(--dim)]">
+              La cuenta administradora quedó sin contraseña por defecto: la anterior, conocida, fue eliminada. Establece aquí una contraseña nueva y fuerte (mínimo 12 caracteres, una frase que solo tú sepas). Este formulario solo funciona una vez, mientras la cuenta siga pendiente de configuración.
+            </p>
+            <div>
+              <label htmlFor="setup-email" className="text-sm font-bold text-[var(--text)]">Correo de administrador</label>
+              <input id="setup-email" {...FIELDS.setupAdminPassword.email} type="email" autoComplete="email" value={setupEmail} onChange={(e) => setSetupEmail(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+            </div>
+            <div>
+              <label htmlFor="setup-pass" className="text-sm font-bold text-[var(--text)]">Contraseña nueva</label>
+              <input id="setup-pass" {...FIELDS.setupAdminPassword.newPassword} type="password" autoComplete="new-password" value={setupPw} onChange={(e) => setSetupPw(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+            </div>
+            <div>
+              <label htmlFor="setup-pass2" className="text-sm font-bold text-[var(--text)]">Confirma tu contraseña</label>
+              <input id="setup-pass2" type="password" autoComplete="new-password" value={setupPw2} onChange={(e) => setSetupPw2(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+            </div>
+            {setupError && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{setupError}</p>}
+            <button type="submit" disabled={setup.isPending} className="rounded-xl bg-[var(--navy)] py-3 text-sm font-bold text-white transition hover:opacity-90">
+              {setup.isPending ? "Estableciendo…" : "Establecer contraseña y entrar a KYVA ADMIN"}
+            </button>
+          </form>
+        )}
+      </div>
+    </AuthShell>
+  );
+}
+
+export function Register({ shell }: { shell: Shell }) {
+  const [form, setForm] = useState({ name: "", email: "", password: "", phone: "", location: "" });
+  const [accountType, setAccountType] = useState<"client" | "professional" | "company">("client");
+  const [accepted, setAccepted] = useState(false);
+  const [error, setError] = useState("");
+  // Anti-bot honeypot: invisible to people, filled by form-scraping bots.
+  const [hp, setHp] = useState("");
+  // Anti-bot timing: how long the form was on screen before submitting.
+  const mountedAt = useRef(Date.now());
+  const register = useMutation({
+    mutationFn: async () =>
+      await api.register({ name: form.name, email: form.email, password: form.password, accountType, phone: form.phone, location: form.location, website: hp, formElapsedMs: Date.now() - mountedAt.current }),
+    onSuccess: (r) => {
+      shell.setUser(r.user);
+      shell.go(accountType === "client" ? { name: "dashboard" } : { name: "profileEdit" });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo crear la cuenta."),
+  });
+  const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
+  return (
+    <AuthShell title={t("auth.registerTitle")} subtitle={t("auth.registerSub")}>
+      <div className="mt-6 grid grid-cols-3 gap-2" role="group" aria-label="Tipo de cuenta">
+        {([
+          ["client", "Cliente", "Necesito servicios"],
+          ["professional", "Profesional", "Ofrezco servicios"],
+          ["company", "Empresa", "Somos un negocio"],
+        ] as const).map(([key, label, desc]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setAccountType(key)}
+            aria-pressed={accountType === key}
+            className={`rounded-xl border px-3 py-3 text-left ${accountType === key ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}
+          >
+            <span className="block text-sm font-extrabold text-[var(--text)]">{label}</span>
+            <span className="block text-[11px] font-medium text-[var(--dim)]">{desc}</span>
+          </button>
+        ))}
+      </div>
+      <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3.5 py-3 text-xs font-medium leading-relaxed text-[var(--dim)]">
+        Elige cómo empiezas; podrás usar el otro rol cuando quieras. Solo recuerda la regla, sin sorpresas:
+        cada rol tiene su propia membresía de $50 MXN al mes. Si pagas la de un rol y luego quieres cambiar,
+        podrás pagar también la del otro rol y conservar todo, o cambiar gratis borrando de forma permanente
+        los datos del rol anterior (no podrán recuperarse). El cambio nunca es automático ni silencioso:
+        siempre verás las dos opciones antes de confirmar.
+      </p>
+      <form
+        className="mt-5 grid gap-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!accepted) { setError("Para continuar acepta los términos y el aviso de privacidad."); return; }
+          if (form.name.trim().length < 2 || !form.email.includes("@") || form.password.length < 8) {
+            setError("Revisa tus datos: nombre, un correo válido y una contraseña de al menos 8 caracteres.");
+            return;
+          }
+          register.mutate();
+        }}
+      >
+        {/* Honeypot anti-bot: hidden from people and assistive tech. */}
+        <div className="absolute -left-[9999px] top-auto h-px w-px overflow-hidden" aria-hidden="true">
+          <label htmlFor="reg-website">Sitio web</label>
+          <input id="reg-website" {...FIELDS.register.website} type="text" tabIndex={-1} autoComplete="off" value={hp} onChange={(e) => setHp(e.target.value)} />
+        </div>
+        <div>
+          <label htmlFor="reg-name" className="text-sm font-bold text-[var(--text)]">{accountType === "company" ? "Nombre de la empresa o responsable" : "Nombre completo"}</label>
+          <input id="reg-name" {...FIELDS.register.name} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className={inputCls} autoComplete="name" />
+        </div>
+        <div>
+          <label htmlFor="reg-email" className="text-sm font-bold text-[var(--text)]">Correo electrónico</label>
+          <input id="reg-email" {...FIELDS.register.email} type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} className={inputCls} autoComplete="email" />
+        </div>
+        <div>
+          <label htmlFor="reg-pass" className="text-sm font-bold text-[var(--text)]">Contraseña</label>
+          <input id="reg-pass" {...FIELDS.register.password} type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} className={inputCls} autoComplete="new-password" />
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label htmlFor="reg-phone" className="text-sm font-bold text-[var(--text)]">Teléfono (opcional)</label>
+            <input id="reg-phone" {...FIELDS.register.phone} type="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} className={inputCls} autoComplete="tel" />
+          </div>
+          <div>
+            <label htmlFor="reg-loc" className="text-sm font-bold text-[var(--text)]">Ubicación (opcional)</label>
+            <input id="reg-loc" {...FIELDS.register.location} value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} className={inputCls} placeholder="Ciudad, Estado" />
+          </div>
+        </div>
+        <label className="flex cursor-pointer items-start gap-2.5 text-sm text-[var(--dim)]">
+          <input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} className="mt-0.5 h-5 w-5 shrink-0 accent-[#2878b9]" />
+          Acepto los términos de uso y el aviso de privacidad de KYVA AGENCY.
+        </label>
+        {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+        <button type="submit" disabled={register.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:bg-[#1f639a]">
+          {register.isPending ? "Creando cuenta…" : "Crear cuenta gratis"}
+        </button>
+      </form>
+      <GoogleSignInButton />
+      <p className="mt-4 text-center text-sm text-[var(--dim)]">
+        ¿Ya tienes cuenta?{" "}
+        <button type="button" onClick={() => shell.go({ name: "login" })} className="font-bold text-[var(--accent)]">Inicia sesión</button>
+      </p>
+    </AuthShell>
+  );
+}
+
+// ---------------- KYVA SUPPORT — sponsorships, collaborations, donations ----------------
+// One transparent public door for backing KYVA. Tiers state exactly what
+// each level includes and what sponsorship never buys; collaborations
+// are mutual-help proposals; donations are voluntary, one-time, and
+// their totals are published here from real records. KYVA ADMIN reviews
+// every sponsorship/collaboration before anything goes public.
+
+const TIER_BENEFITS = {
+  aliado: ["support.tier.aliado.b1", "support.tier.aliado.b2", "support.tier.aliado.b3"],
+  impulsor: ["support.tier.impulsor.b1", "support.tier.impulsor.b2", "support.tier.impulsor.b3", "support.tier.impulsor.b4"],
+  principal: ["support.tier.principal.b1", "support.tier.principal.b2", "support.tier.principal.b3", "support.tier.principal.b4"],
+} as const;
+const TIER_FALLBACK: Record<string, number> = { aliado: 1500, impulsor: 4000, principal: 9000 };
+type SupportKind = "sponsorship" | "collaboration" | "donation";
+type TierId = keyof typeof TIER_BENEFITS;
+
+function tierLabel(tier: string): string {
+  return tier === "impulsor"
+    ? t("support.tier.impulsor")
+    : tier === "principal"
+      ? t("support.tier.principal")
+      : t("support.tier.aliado");
+}
+
+export function SupportPage({ shell: _shell }: { shell: Shell }) {
+  const qc = useQueryClient();
+  const info = useQuery({ queryKey: ["supportInfo"], queryFn: () => api.supportInfo({}) });
+  const formRef = useRef<HTMLDivElement | null>(null);
+  const [kind, setKind] = useState<SupportKind>("sponsorship");
+  const [tier, setTier] = useState<TierId>("aliado");
+  const [amount, setAmount] = useState("100");
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [org, setOrg] = useState("");
+  const [message, setMessage] = useState("");
+  const [donorPublic, setDonorPublic] = useState(true);
+  const [website, setWebsite] = useState("");
+  const [error, setError] = useState("");
+  const [done, setDone] = useState<{ reference: string } | null>(null);
+
+  const priceFor = (id: string) => info.data?.tiers.find((x) => x.id === id)?.priceMxn ?? TIER_FALLBACK[id] ?? 0;
+  const scrollToForm = () => formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const pickTier = (id: TierId) => { setKind("sponsorship"); setTier(id); setDone(null); scrollToForm(); };
+  const pickDonation = (amt: number) => { setKind("donation"); setAmount(String(amt)); setDone(null); scrollToForm(); };
+
+  const submit = useMutation({
+    mutationFn: async () =>
+      await api.submitSupport({
+        kind,
+        name: name.trim(),
+        email: email.trim(),
+        organization: org.trim(),
+        tier: kind === "sponsorship" ? tier : "none",
+        amountMxn: kind === "donation" ? Math.max(0, parseInt(amount, 10) || 0) : 0,
+        message: message.trim(),
+        donorPublic,
+        website,
+      }),
+    onSuccess: (r) => {
+      setDone({ reference: r.reference });
+      setError("");
+      qc.invalidateQueries({ queryKey: ["supportInfo"] });
+    },
+    onError: (e) => {
+      setDone(null);
+      setError(e instanceof Error ? e.message : t("support.error"));
+    },
+  });
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (name.trim().length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setError(t("support.error"));
+      return;
+    }
+    if (kind === "donation" && (parseInt(amount, 10) || 0) < 10) {
+      setError(t("support.error"));
+      return;
+    }
+    submit.mutate();
+  };
+
+  const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
+  const labelCls = "block text-[13px] font-bold text-[var(--text)]";
+  const totals = info.data?.totals;
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-10">
+      <div className="mx-auto max-w-3xl text-center">
+        <p className="inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-[11px] font-extrabold uppercase tracking-[0.24em] text-[var(--accent)]">
+          <HandHeart size={14} aria-hidden="true" /> {t("support.kicker")}
+        </p>
+        <h1 className="mt-5 text-3xl font-extrabold tracking-tight text-[var(--text)] sm:text-[40px] sm:leading-[1.1]">
+          {t("support.title")}
+        </h1>
+        <p className="mx-auto mt-3 max-w-2xl text-[15px] leading-relaxed text-[var(--dim)]">{t("support.subtitle")}</p>
+      </div>
+
+      {/* TRANSPARENCY TOTALS — real records, updated live */}
+      <dl className="mx-auto mt-9 grid max-w-4xl grid-cols-2 gap-3 sm:grid-cols-4" aria-label={t("support.donatedTotal")}>
+        {[
+          { v: totals ? money(totals.donationsTotalMxn) : "—", l: t("support.donatedTotal") },
+          { v: totals ? String(totals.donationsCount) : "—", l: t("support.donationsWord") },
+          { v: totals ? String(totals.activeSponsors) : "—", l: t("support.sponsorsWord") },
+          { v: totals ? String(totals.activeCollaborators) : "—", l: t("support.collaboratorsWord") },
+        ].map((s, i) => (
+          <div key={i} className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-center">
+            <dd className="text-xl font-extrabold text-[var(--text)]">{s.v}</dd>
+            <dt className="mt-1 text-[11px] font-semibold leading-tight text-[var(--dim)]">{s.l}</dt>
+          </div>
+        ))}
+      </dl>
+
+      {/* SPONSORSHIP TIERS */}
+      <section className="mt-14" aria-labelledby="tiers-h">
+        <Reveal>
+          <h2 id="tiers-h" className="text-[24px] font-extrabold tracking-tight text-[var(--text)] sm:text-[28px]">{t("support.tiersTitle")}</h2>
+          <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[var(--dim)]">{t("support.tiersBody")}</p>
+          <div className="mt-6 grid gap-4 md:grid-cols-3">
+            {(Object.keys(TIER_BENEFITS) as TierId[]).map((id) => (
+              <article
+                key={id}
+                className={`flex flex-col rounded-[26px] border bg-[var(--surface)] p-6 ${id === "impulsor" ? "border-[var(--accent)] shadow-[0_20px_44px_rgba(36,107,253,0.16)]" : "border-[var(--border)]"}`}
+              >
+                <h3 className="text-lg font-extrabold text-[var(--text)]">{t(`support.tier.${id}`)}</h3>
+                <p className="mt-2">
+                  <span className="text-[30px] font-extrabold leading-none text-[var(--text)]">{money(priceFor(id))}</span>
+                  <span className="ml-1 text-sm font-bold text-[var(--dim)]">MXN{t("support.perMonth")}</span>
+                </p>
+                <ul className="mt-4 flex-1 space-y-2.5">
+                  {(TIER_BENEFITS[id] ?? []).map((k) => (
+                    <li key={k} className="flex gap-2 text-sm leading-snug text-[var(--dim)]">
+                      <Check size={16} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" />
+                      <span>{t(k)}</span>
+                    </li>
+                  ))}
+                </ul>
+                <button
+                  type="button"
+                  onClick={() => pickTier(id)}
+                  className={`mt-6 rounded-full py-3 text-sm font-extrabold transition active:scale-95 ${id === "impulsor" ? "bg-[var(--accent)] text-white shadow-[0_10px_24px_rgba(36,107,253,0.4)] hover:opacity-90" : "border border-[var(--border)] text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)]"}`}
+                >
+                  {t("support.chooseTier")}
+                </button>
+              </article>
+            ))}
+          </div>
+          <div className="mt-5 flex gap-3 rounded-[22px] bg-[var(--amber-soft)] p-5">
+            <ShieldCheck size={22} className="shrink-0 text-[var(--amber)]" aria-hidden="true" />
+            <div>
+              <h3 className="text-sm font-extrabold text-[var(--text)]">{t("support.noRankTitle")}</h3>
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{t("support.noRankBody")}</p>
+            </div>
+          </div>
+        </Reveal>
+      </section>
+
+      {/* COLLABORATE */}
+      <section className="mt-14" aria-labelledby="collab-h">
+        <Reveal>
+          <h2 id="collab-h" className="flex items-center gap-2.5 text-[24px] font-extrabold tracking-tight text-[var(--text)] sm:text-[28px]">
+            <Handshake size={24} className="text-[var(--accent)]" aria-hidden="true" /> {t("support.collabTitle")}
+          </h2>
+          <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[var(--dim)]">{t("support.collabBody")}</p>
+          <div className="mt-6 grid gap-4 sm:grid-cols-2">
+            {[
+              { Icon: Megaphone, text: t("support.collab1") },
+              { Icon: Landmark, text: t("support.collab2") },
+              { Icon: Zap, text: t("support.collab3") },
+              { Icon: Heart, text: t("support.collab4") },
+            ].map(({ Icon, text }, i) => (
+              <div key={i} className="flex gap-3 rounded-[22px] border border-[var(--border)] bg-[var(--surface)] p-5">
+                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                  <Icon size={18} aria-hidden="true" />
+                </span>
+                <p className="text-sm leading-relaxed text-[var(--dim)]">{text}</p>
+              </div>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => { setKind("collaboration"); setDone(null); scrollToForm(); }}
+            className="mt-5 inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-extrabold text-[var(--text)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95"
+          >
+            {t("support.collabCta")} <ArrowRight size={15} aria-hidden="true" />
+          </button>
+        </Reveal>
+      </section>
+
+      {/* DONATE + WALLS */}
+      <section className="mt-14 grid gap-4 lg:grid-cols-2" aria-labelledby="donate-h">
+        <Reveal>
+          <div className="relative h-full overflow-hidden rounded-[26px] border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-7">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -left-20 -top-20 h-64 w-64 rounded-full"
+              style={{ background: "radial-gradient(circle, rgba(36,107,253,0.15) 0%, transparent 68%)" }}
+            />
+            <div className="relative">
+              <h2 id="donate-h" className="flex items-center gap-2.5 text-[22px] font-extrabold tracking-tight text-[var(--text)]">
+                <HandHeart size={23} className="text-[var(--accent)]" aria-hidden="true" /> {t("support.donateTitle")}
+              </h2>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("support.donateBody")}</p>
+              <div className="mt-5 flex flex-wrap gap-2">
+                {[50, 100, 250, 500].map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => pickDonation(amt)}
+                    className="rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-95"
+                  >
+                    {money(amt)} MXN
+                  </button>
+                ))}
+              </div>
+              {info.data && info.data.donors.length > 0 && (
+                <div className="mt-6">
+                  <h3 className="text-xs font-extrabold uppercase tracking-[0.18em] text-[var(--dim)]">{t("support.donorsTitle")}</h3>
+                  <ul className="mt-3 space-y-2">
+                    {info.data.donors.slice(0, 5).map((d, i) => (
+                      <li key={i} className="flex items-center justify-between gap-3 text-sm">
+                        <span className="flex min-w-0 items-center gap-2 font-semibold text-[var(--text)]">
+                          <Heart size={13} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                          <span className="truncate">{d.name}</span>
+                        </span>
+                        <span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.amountMxn)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          </div>
+        </Reveal>
+        <Reveal>
+          <div className="h-full rounded-[26px] border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-7">
+            <h2 className="flex items-center gap-2.5 text-[22px] font-extrabold tracking-tight text-[var(--text)]">
+              <BadgeCheck size={23} className="text-[var(--green)]" aria-hidden="true" /> {t("support.wallTitle")}
+            </h2>
+            {info.data && info.data.sponsors.length > 0 ? (
+              <ul className="mt-5 space-y-3">
+                {info.data.sponsors.map((s) => (
+                  <li key={s.id} className="flex items-center justify-between gap-3 rounded-2xl bg-[var(--surface-2)] px-4 py-3.5">
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm font-extrabold text-[var(--text)]">{s.organization || s.name}</span>
+                      {s.organization && <span className="block truncate text-xs font-medium text-[var(--dim)]">{s.name}</span>}
+                    </span>
+                    <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-extrabold text-[var(--accent)]">
+                      {tierLabel(s.tier)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">{t("support.wallEmpty")}</p>
+            )}
+          </div>
+        </Reveal>
+      </section>
+
+      {/* THE FORM — one door for the three kinds of support */}
+      <section className="mt-14" aria-labelledby="support-form-h">
+        <Reveal>
+          <div ref={formRef} className="scroll-mt-24 rounded-[26px] border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8">
+            <h2 id="support-form-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("support.formTitle")}</h2>
+            <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-[var(--dim)]">{t("support.formBody")}</p>
+
+            {done ? (
+              <div className="mt-6 rounded-2xl bg-[var(--green-soft)] p-5 text-sm font-semibold leading-relaxed text-[var(--text)]" role="status">
+                {kind === "donation"
+                  ? `${t("support.okDonate")} ${done.reference}.`
+                  : kind === "sponsorship"
+                    ? t("support.okSponsor")
+                    : t("support.okCollab")}
+              </div>
+            ) : (
+              <form onSubmit={onSubmit} className="mt-6">
+                <fieldset>
+                  <legend className={labelCls}>{t("support.kind")}</legend>
+                  <div className="mt-2 grid grid-cols-3 gap-2" role="radiogroup" aria-label={t("support.kind")}>
+                    {([
+                      { id: "sponsorship", label: t("support.kindSponsorship") },
+                      { id: "collaboration", label: t("support.kindCollaboration") },
+                      { id: "donation", label: t("support.kindDonation") },
+                    ] as { id: SupportKind; label: string }[]).map((o) => (
+                      <button
+                        key={o.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={kind === o.id}
+                        onClick={() => setKind(o.id)}
+                        className={`rounded-full py-2.5 text-[13px] font-extrabold transition active:scale-95 ${kind === o.id ? "bg-[var(--text)] text-[var(--bg)]" : "border border-[var(--border)] text-[var(--dim)] hover:border-[var(--accent)] hover:text-[var(--accent)]"}`}
+                      >
+                        {o.label}
+                      </button>
+                    ))}
+                  </div>
+                </fieldset>
+
+                {kind === "sponsorship" && (
+                  <fieldset className="mt-5">
+                    <legend className={labelCls}>{t("support.fTier")}</legend>
+                    <div className="mt-2 grid gap-2 sm:grid-cols-3">
+                      {(Object.keys(TIER_BENEFITS) as TierId[]).map((id) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setTier(id)}
+                          aria-pressed={tier === id}
+                          className={`rounded-2xl border px-4 py-3 text-left transition active:scale-[0.98] ${tier === id ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] hover:border-[var(--accent)]"}`}
+                        >
+                          <span className="block text-sm font-extrabold text-[var(--text)]">{t(`support.tier.${id}`)}</span>
+                          <span className="mt-0.5 block text-xs font-bold text-[var(--dim)]">{money(priceFor(id))} MXN{t("support.perMonth")}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </fieldset>
+                )}
+
+                {kind === "donation" && (
+                  <div className="mt-5 grid gap-4 sm:grid-cols-2">
+                    <div>
+                      <label htmlFor="sup-amount" className={labelCls}>{t("support.fAmount")}</label>
+                      <input
+                        id="sup-amount"
+                        {...FIELDS.submitSupport.amountMxn}
+                        type="number"
+                        inputMode="numeric"
+                        value={amount}
+                        onChange={(e) => setAmount(e.target.value)}
+                        className={inputCls}
+                      />
+                    </div>
+                    <label className="flex items-end gap-2.5 pb-2.5 text-sm font-semibold text-[var(--text)]">
+                      <input
+                        type="checkbox"
+                        checked={donorPublic}
+                        onChange={(e) => setDonorPublic(e.target.checked)}
+                        className="h-4 w-4 shrink-0 accent-[var(--accent)]"
+                      />
+                      {t("support.fPublic")}
+                    </label>
+                  </div>
+                )}
+
+                <div className="mt-5 grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="sup-name" className={labelCls}>{t("support.fName")}</label>
+                    <input id="sup-name" {...FIELDS.submitSupport.name} value={name} onChange={(e) => setName(e.target.value)} className={inputCls} autoComplete="name" />
+                  </div>
+                  <div>
+                    <label htmlFor="sup-email" className={labelCls}>{t("support.fEmail")}</label>
+                    <input id="sup-email" {...FIELDS.submitSupport.email} type="email" value={email} onChange={(e) => setEmail(e.target.value)} className={inputCls} autoComplete="email" />
+                  </div>
+                </div>
+                <div className="mt-4">
+                  <label htmlFor="sup-org" className={labelCls}>{t("support.fOrg")}</label>
+                  <input id="sup-org" {...FIELDS.submitSupport.organization} value={org} onChange={(e) => setOrg(e.target.value)} className={inputCls} autoComplete="organization" />
+                </div>
+                <div className="mt-4">
+                  <label htmlFor="sup-msg" className={labelCls}>{t("support.fMessage")}</label>
+                  <textarea
+                    id="sup-msg"
+                    {...FIELDS.submitSupport.message}
+                    value={message}
+                    onChange={(e) => setMessage(e.target.value)}
+                    placeholder={t("support.fMessagePh")}
+                    rows={4}
+                    className={`${inputCls} resize-y`}
+                  />
+                </div>
+
+                {/* Honeypot anti-bot: hidden from people and assistive tech. */}
+                <div className="hidden" aria-hidden="true">
+                  <input {...FIELDS.submitSupport.website} tabIndex={-1} autoComplete="off" value={website} onChange={(e) => setWebsite(e.target.value)} />
+                </div>
+
+                {kind === "donation" && (
+                  <p className="mt-4 flex items-start gap-2 text-xs font-semibold leading-relaxed text-[var(--dim)]">
+                    <Lock size={14} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" /> {t("support.testNote")}
+                  </p>
+                )}
+                {error && (
+                  <p className="mt-4 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>
+                )}
+                <button
+                  type="submit"
+                  disabled={submit.isPending}
+                  className="mt-6 w-full rounded-full bg-[var(--accent)] py-3.5 text-sm font-extrabold text-white shadow-[0_12px_26px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-[0.99] disabled:opacity-60 sm:w-auto sm:px-8"
+                >
+                  {kind === "donation" ? t("support.submitDonate") : kind === "sponsorship" ? t("support.submitSponsor") : t("support.submitCollab")}
+                </button>
+              </form>
+            )}
+          </div>
+        </Reveal>
+      </section>
+    </div>
+  );
+}

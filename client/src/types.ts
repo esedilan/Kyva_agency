@@ -1,0 +1,59 @@
+import type { Profile, SessionUser, Subscription } from "./ui";
+import type { Lang, ThemePref } from "./i18n";
+
+export type { Lang, ThemePref };
+
+export type Route =
+  | { name: "home" }
+  | { name: "aimatch" }
+  | { name: "explore"; query?: string; category?: string }
+  | { name: "professional"; profileId: number }
+  | { name: "requests"; category?: string }
+  | { name: "request"; requestId: number }
+  | { name: "publish" }
+  | { name: "plans" }
+  | { name: "support" }
+  | { name: "help" }
+  | { name: "login" }
+  | { name: "register" }
+  | { name: "dashboard" }
+  | { name: "chat"; conversationId?: number }
+  | { name: "contracts" }
+  | { name: "payments" }
+  | { name: "wallet" }
+  | { name: "favorites" }
+  | { name: "notifications" }
+  | { name: "membership" }
+  | {
+      name: "checkout";
+      kind: "contract" | "plan";
+      contractId?: number;
+      plan?: "client" | "professional";
+      title: string;
+      amount: number;
+    }
+  | { name: "profileEdit" }
+  | { name: "verification" }
+  | { name: "bookings" }
+  | { name: "admin" }
+  | { name: "account" };
+
+export interface Shell {
+  user: SessionUser | null;
+  profile: Profile | null;
+  subscriptions: Subscription[];
+  mode: "client" | "professional";
+  setMode: (m: "client" | "professional") => void;
+  go: (r: Route) => void;
+  /** Returns true when signed in; otherwise routes to login and returns false. */
+  requireAuth: () => boolean;
+  setUser: (u: SessionUser | null) => void;
+  hasPlan: (plan: "client" | "professional") => boolean;
+  top: () => void;
+  /** Appearance preference: auto follows the OS; persisted + account-synced. */
+  theme: ThemePref;
+  setTheme: (p: ThemePref) => void;
+  /** UI language: es (default) or en; persisted + account-synced. */
+  lang: Lang;
+  setLang: (l: Lang) => void;
+}

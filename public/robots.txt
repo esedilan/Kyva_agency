@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+
+Sitemap: https://kyvaagency.vercel.app/sitemap.xml
+Host: https://kyvaagency.vercel.app

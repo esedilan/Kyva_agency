@@ -1,0 +1,204 @@
+// KYVA AI MATCH — natural-language matching. The user describes what they
+// need; the server parses category, specialty, location, budget, modality,
+// urgency and experience with ctx.inference, then ranks REAL professionals
+// and explains why each one matches. Nothing is invented: no fake
+// certifications, availability or ratings.
+
+import { useState, type FormEvent } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { ArrowRight, Sparkles, Wand2 } from "lucide-react";
+import { api } from "./api";
+import type { Shell } from "./types";
+import { Avatar, Chip, FIELDS, Kubi, RatingSummary, money, moneyShort } from "./ui";
+import { t } from "./i18n";
+
+const EXAMPLES: Record<"es" | "en", string[]> = {
+  es: [
+    "Necesito un abogado especializado en contratos mercantiles en Ciudad de México, con experiencia en empresas y un presupuesto de $3,500.",
+    "Busco una psicóloga que atienda por videollamada, con experiencia en ansiedad.",
+    "Necesito un electricista disponible hoy en Ecatepec para reparar una falla, presupuesto de $800.",
+  ],
+  en: [
+    "I need a lawyer specialized in commercial contracts in Mexico City, with business experience and a $3,500 budget.",
+    "I'm looking for a psychologist who works over video call, with experience in anxiety.",
+    "I need an electrician available today in Ecatepec to fix a fault, budget $800.",
+  ],
+};
+
+export function AiMatch({ shell }: { shell: Shell }) {
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const match = useMutation({
+    mutationFn: async (value: string) => await api.aiMatch({ text: value, lang: shell.lang, userId: shell.user?.id ?? 0 }),
+    onError: (e) => setError(e instanceof Error ? e.message : "AI MATCH no pudo procesar tu texto."),
+  });
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (text.trim().length < 10) {
+      setError(shell.lang === "en" ? "Describe your need in at least 10 characters." : "Describe tu necesidad en al menos 10 caracteres.");
+      return;
+    }
+    match.mutate(text.trim());
+  };
+
+  const parsed = match.data?.parsed;
+  const parsedRows: Array<[string, string]> = parsed
+    ? [
+        [shell.lang === "en" ? "Category" : "Categoría", parsed.category || "—"],
+        [shell.lang === "en" ? "Specialty" : "Especialidad", parsed.specialty || "—"],
+        [shell.lang === "en" ? "Location" : "Ubicación", parsed.location || "—"],
+        [shell.lang === "en" ? "Budget" : "Presupuesto", parsed.budget > 0 ? money(parsed.budget) : "—"],
+        [shell.lang === "en" ? "Modality" : "Modalidad", parsed.modality || "—"],
+        [shell.lang === "en" ? "Urgency" : "Urgencia", parsed.urgency || "—"],
+        [shell.lang === "en" ? "Experience" : "Experiencia", parsed.yearsExperience > 0 ? `${parsed.yearsExperience}+` : "—"],
+      ]
+    : [];
+
+  return (
+    <div className="mx-auto max-w-4xl px-4 pb-12 pt-8">
+      <div className="flex flex-wrap items-center gap-4">
+        <span className="kyva-float block">
+          <Kubi size={84} className="shadow-[0_16px_34px_rgba(22,59,92,0.25)] ring-4 ring-white/70" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h1 className="flex items-center gap-2 text-3xl font-extrabold tracking-tight text-[var(--text)]">
+            <Sparkles size={26} className="text-[var(--accent)]" aria-hidden="true" /> {t("aimatch.title")}
+          </h1>
+          <p className="mt-1 max-w-2xl text-sm leading-relaxed text-[var(--dim)]">{t("aimatch.sub")}</p>
+        </div>
+      </div>
+
+      <form onSubmit={submit} className={`glass-strong shine mt-6 rounded-[28px] p-4 sm:p-5 ${match.isPending ? "scan-glow" : ""}`}>
+        <label htmlFor="aimatch-text" className="sr-only">{t("aimatch.title")}</label>
+        <textarea
+          id="aimatch-text"
+          {...FIELDS.aiMatch.text}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          rows={3}
+          placeholder={t("aimatch.placeholder")}
+          className="w-full resize-none bg-transparent text-[15px] font-medium leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--faint)]"
+        />
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-1.5">
+            {EXAMPLES[shell.lang].map((ex, i) => (
+              <button
+                key={i}
+                type="button"
+                onClick={() => setText(ex)}
+                className="rounded-full bg-[var(--surface-2)] px-3 py-1.5 text-xs font-bold text-[var(--dim)] transition hover:text-[var(--text)]"
+              >
+                {shell.lang === "en" ? `Example ${i + 1}` : `Ejemplo ${i + 1}`}
+              </button>
+            ))}
+          </div>
+          <button
+            type="submit"
+            disabled={match.isPending}
+            className="inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white shadow-[0_10px_24px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-95 disabled:opacity-50"
+          >
+            <Wand2 size={16} aria-hidden="true" />
+            {match.isPending ? t("aimatch.running") : t("aimatch.run")}
+          </button>
+        </div>
+      </form>
+      {error && <p className="mt-3 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+
+      {match.isPending && (
+        <div className="glass mt-6 rounded-[28px] px-6 py-8" role="status" aria-label={t("aimatch.running")}>
+          <div className="flex flex-col items-center text-center">
+            <div className="relative grid h-32 w-32 place-items-center">
+              <span className="scan-ring absolute inset-0 rounded-full border-2 border-[var(--accent)]" aria-hidden="true" />
+              <span className="scan-ring-2 absolute inset-0 rounded-full border-2 border-[var(--accent)]" aria-hidden="true" />
+              <span className="scan-ring-3 absolute inset-0 rounded-full border border-[#20a47a]" aria-hidden="true" />
+              <span className="kyva-float relative block">
+                <Kubi size={76} className="shadow-[0_16px_34px_rgba(22,59,92,0.3)] ring-4 ring-white/70" />
+              </span>
+              <Sparkles size={20} className="absolute -right-1 top-2 animate-pulse text-[var(--accent)]" aria-hidden="true" />
+            </div>
+            <ul className="mt-6 space-y-2 text-left">
+              {[t("aimatch.scan1"), t("aimatch.scan2"), t("aimatch.scan3")].map((step, i) => (
+                <li key={step} className="scan-step flex items-center gap-2.5 text-sm font-bold text-[var(--text)]" style={{ animationDelay: `${i * 0.55}s` }}>
+                  <span className="grid h-5 w-5 place-items-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+                    <Sparkles size={11} aria-hidden="true" />
+                  </span>
+                  {step}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      {parsed && (
+        <section aria-labelledby="aimatch-parsed" className="kyva-rise mt-6">
+          <h2 id="aimatch-parsed" className="text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("aimatch.parsedTitle")}</h2>
+          <dl className="mt-2.5 flex flex-wrap gap-2">
+            {parsedRows.map(([k, v]) => (
+              <div key={k} className="glass rounded-full py-1.5 pl-3.5 pr-4 text-sm">
+                <dt className="inline font-bold text-[var(--faint)]">{k}: </dt>
+                <dd className="inline font-extrabold text-[var(--text)]">{v}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      )}
+
+      {match.data && match.data.matches.length === 0 && (
+        <div className="glass kyva-rise mt-6 rounded-[26px] p-6 text-center">
+          <p className="text-sm font-semibold leading-relaxed text-[var(--dim)]">{t("aimatch.noMatches")}</p>
+          <button type="button" onClick={() => shell.go({ name: "publish" })} className="mt-4 rounded-full bg-[var(--navy)] px-5 py-3 text-sm font-extrabold text-white">
+            {t("hero.publish")}
+          </button>
+        </div>
+      )}
+
+      {match.data && match.data.matches.length > 0 && (
+        <ul className="mt-6 space-y-4">
+          {match.data.matches.map((p, i) => (
+            <li key={p.id} className="glass lift kyva-rise rounded-[26px] p-5" style={{ animationDelay: `${i * 70}ms` }}>
+              <div className="flex flex-wrap items-start gap-4">
+                <Avatar name={p.businessName || p.ownerName} size={52} src={p.avatarUrl} />
+                <div className="min-w-0 flex-1">
+                  <p className="flex flex-wrap items-center gap-2 font-extrabold text-[var(--text)]">
+                    {p.businessName || p.ownerName}
+                    <Chip tone="blue">{p.category}</Chip>
+                    {p.isVip && <Chip tone="amber">KYVA VIP</Chip>}
+                    <Chip tone="green">{p.score}% match</Chip>
+                  </p>
+                  <p className="mt-0.5 line-clamp-2 text-sm text-[var(--dim)]">{p.headline}</p>
+                  <div className="mt-1.5"><RatingSummary profile={p} /></div>
+                </div>
+                <div className="text-right">
+                  <p className="text-[10px] font-bold uppercase tracking-wide text-[var(--faint)]">{t("common.from")}</p>
+                  <p className="text-lg font-extrabold text-[var(--text)]">{moneyShort(p.priceFrom)}</p>
+                </div>
+              </div>
+              {p.reasons.length > 0 && (
+                <div className="mt-3.5 border-t border-[var(--border)] pt-3">
+                  <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("aimatch.why")}</p>
+                  <ul className="mt-1.5 flex flex-wrap gap-1.5">
+                    {p.reasons.map((r) => (
+                      <li key={r}><Chip tone="green">{r}</Chip></li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => shell.go({ name: "professional", profileId: p.id })}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-95"
+              >
+                {t("aimatch.viewProfile")} <ArrowRight size={15} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <p className="mt-8 text-center text-xs font-medium text-[var(--faint)]">{t("aimatch.disclaimer")}</p>
+    </div>
+  );
+}
