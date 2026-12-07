@@ -1266,13 +1266,14 @@ export function WalletView({ shell }: { shell: Shell }) {
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
       <PageTitle title="KYVA WALLET" sub="Tus ingresos como profesional: pagos recibidos, liquidaciones y comprobantes." />
-      <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-xs font-semibold text-[var(--accent-strong)]">
-        Los saldos de KYVA WALLET son informativos: muestran los pagos registrados con su reparto (95% para ti, 5% de comisión KYVA). KYVA no custodia fondos de los usuarios: las liquidaciones las procesa Stripe Connect.
+      <p className="mt-4 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[#14704f]">
+        Garantía KYVA: en el momento en que un cliente paga tu contratación, tu liquidación del 95% queda registrada a tu nombre con folio propio (KYVA-LIQ). No depende de que nadie la apruebe después: KYVA retiene únicamente su comisión del 5% y tu neto es tuyo desde ese segundo. KYVA no custodia fondos: con el cobro en vivo, Stripe Connect transfiere cada liquidación a tu cuenta bancaria.
       </p>
       <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-[var(--radius)] bg-[var(--navy)] p-5 text-white">
-          <p className="text-xs font-bold text-white/60">Tu neto recibido · 95%</p>
-          <p className="mt-1 text-3xl font-extrabold">{money(wallet.data?.totalReceived ?? 0)}</p>
+          <p className="text-xs font-bold text-white/60">Tu dinero garantizado · 95%</p>
+          <p className="mt-1 text-3xl font-extrabold">{money(wallet.data?.totalGuaranteed ?? 0)}</p>
+          <p className="mt-1 text-[11px] font-semibold text-white/60">{wallet.data?.guaranteedCount ?? 0} liquidaciones garantizadas con folio</p>
         </div>
         <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
           <p className="text-xs font-bold text-[var(--faint)]">Bruto contratado</p>
@@ -1373,11 +1374,17 @@ export function WalletView({ shell }: { shell: Shell }) {
             <span className="min-w-0 flex-1">
               <span className="block truncate font-extrabold text-[var(--text)]">{p.contractTitle || "Servicio"}</span>
               <span className="block text-xs text-[var(--faint)]">Cliente: {p.clientName} · {fmtDateTime(p.createdAt)} · {p.method === "card" ? "Tarjeta" : "SPEI"} · Ref. {p.reference}</span>
-              <span className="block text-xs text-[var(--faint)]">Bruto {money(p.amount)} · Comisión KYVA 5%: −{money(p.commissionMxn)}</span>
+              <span className="block text-xs text-[var(--faint)]">Bruto {money(p.amount)} · Comisión KYVA 5%: −{money(p.commissionMxn)}{p.payoutReference ? ` · Liquidación ${p.payoutReference}` : ""}</span>
             </span>
             <span className="text-right">
               <span className="block font-extrabold text-[var(--text)]">+{money(p.proNetMxn)}</span>
-              <Chip tone="green">Neto 95% (prueba)</Chip>
+              {p.payoutStatus === "guaranteed" ? (
+                <Chip tone="green">Liquidación garantizada</Chip>
+              ) : p.payoutStatus === "reversed" ? (
+                <Chip tone="red">Revertida por reembolso</Chip>
+              ) : (
+                <Chip tone="green">Neto 95% (prueba)</Chip>
+              )}
             </span>
           </li>
         ))}
@@ -1644,6 +1651,12 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
           )}
           <div className="flex justify-between border-t border-[var(--border)] pt-2"><dt className="font-extrabold text-[var(--text)]">Total a pagar</dt><dd className="font-extrabold text-[var(--text)]">{money(total)}</dd></div>
         </dl>
+        {kind === "contract" && (
+          <p className="mb-4 flex items-start gap-2 rounded-xl bg-[var(--green-soft)] px-3.5 py-2.5 text-xs font-semibold leading-relaxed text-[#14704f]">
+            <ShieldCheck size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+            Garantía KYVA: en el momento en que tu pago se confirma, el 95% queda registrado como liquidación garantizada a nombre del profesional, con folio propio que ambos pueden consultar en todo momento. KYVA retiene únicamente su comisión del 5%: el dinero del profesional no depende de trámites posteriores.
+          </p>
+        )}
 
         <div className="grid grid-cols-2 gap-2" role="group" aria-label="Método de pago">
           <button type="button" onClick={() => setMethod("card")} aria-pressed={method === "card"} className={`inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-sm font-bold ${method === "card" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
@@ -2667,6 +2680,25 @@ export function Admin({ shell }: { shell: Shell }) {
                   {u.status === "active" ? "Suspender" : "Reactivar"}
                 </button>
               )}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="adm-payouts-h" className="mt-9">
+        <h2 id="adm-payouts-h" className="text-xl font-extrabold text-[var(--text)]">Liquidaciones garantizadas a proveedores</h2>
+        <p className="mt-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[#14704f]">
+          Cada pago de contrato genera automáticamente la liquidación del proveedor por el 95% neto, ya descontada la comisión KYVA del 5%: el dinero le tiene que caer sí o sí. Hoy hay {data.data.metrics.settlementsGuaranteedCount} liquidaciones garantizadas por {money(data.data.metrics.settlementsGuaranteedMxn)} MXN{data.data.metrics.settlementsReversedCount > 0 ? ` y ${data.data.metrics.settlementsReversedCount} revertidas por reembolsos aprobados` : ""}. En modo de pruebas son obligaciones registradas con folio; con el cobro en vivo, cada una es la transferencia de Stripe Connect a la cuenta bancaria del proveedor.
+        </p>
+        {data.data.payouts.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin liquidaciones registradas todavía.</p>}
+        <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+          {data.data.payouts.map((po) => (
+            <li key={po.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm">
+              <span className="text-[var(--dim)]"><span className="font-bold text-[var(--text)]">{po.professionalName}</span> · {po.contractTitle || "Servicio"} · Folio {po.reference} · {fmtDate(po.createdAt)}</span>
+              <span className="text-right">
+                <span className="block font-extrabold text-[var(--text)]">+{money(po.netMxn)} <span className="font-semibold text-[var(--faint)]">(95% de {money(po.grossMxn)} · KYVA {money(po.commissionMxn)})</span></span>
+                <span className="block text-xs font-bold text-[var(--faint)]">{po.status === "guaranteed" ? "GARANTIZADA · registrada a nombre del proveedor" : "REVERTIDA · reembolso aprobado"}</span>
+              </span>
             </li>
           ))}
         </ul>

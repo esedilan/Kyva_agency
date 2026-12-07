@@ -2198,13 +2198,13 @@ export const Actions = {
   }),
 
   payContract: defineAction({
-    description: "KYVA PAY test-mode checkout: records the service payment, confirms the contract and notifies both parties. No real money moves in the test environment.",
+    description: "KYVA PAY test-mode checkout: records the service payment, confirms the contract and — in the same flow — creates the professional's guaranteed settlement (payouts ledger) for exactly the 95% net with its own folio, then notifies both parties. No real money moves in the test environment; in live mode the same settlement is the Stripe Connect destination transfer.",
     request: z.object({
       contractId: z.number().int().positive(),
       userId: z.number().int().positive(),
       method: z.enum(["card", "spei"]),
     }),
-    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number() }),
+    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutId: z.number(), payoutReference: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -2238,14 +2238,34 @@ export const Actions = {
           proNetMxn: proNet,
         })
         .returning({ id: schema.payments.id });
+      // THE GUARANTEE: the professional's settlement is born in the same
+      // flow as the payment — there is no state in which a contract is
+      // paid but the professional's 95% is not registered in their name
+      // with its own folio. KYVA keeps only the 5% commission; the net
+      // is owed to the professional from this second and KYVA WALLET /
+      // KYVA ADMIN read it from this ledger row.
+      const payoutReference = ref("KYVA-LIQ");
+      const [payout] = await db
+        .insert(schema.payouts)
+        .values({
+          paymentId: pay!.id,
+          professionalId: c.professionalId,
+          contractId: c.id,
+          grossMxn: c.amount,
+          commissionMxn: commission,
+          netMxn: proNet,
+          status: "guaranteed",
+          reference: payoutReference,
+        })
+        .returning({ id: schema.payouts.id });
       await db
         .update(schema.contracts)
         .set({ status: "paid", updatedAt: new Date() })
         .where(eq(schema.contracts.id, c.id));
-      await notify(db, c.professionalId, "payment", `Pago confirmado (entorno de pruebas): $${c.amount.toLocaleString("es-MX")} MXN por “${c.title}”. Tu liquidación neta es de $${proNet.toLocaleString("es-MX")} MXN (95%); la comisión KYVA del 5% es $${commission.toLocaleString("es-MX")} MXN. Quedó registrada en KYVA WALLET.`);
-      await notify(db, args.userId, "payment", `Pago registrado (entorno de pruebas): $${c.amount.toLocaleString("es-MX")} MXN por “${c.title}”. Comprobante ${reference}.`);
+      await notify(db, c.professionalId, "payment", `Pago confirmado (entorno de pruebas): $${c.amount.toLocaleString("es-MX")} MXN por “${c.title}”. Tu liquidación neta de $${proNet.toLocaleString("es-MX")} MXN (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es $${commission.toLocaleString("es-MX")} MXN. Puedes verla en KYVA WALLET.`);
+      await notify(db, args.userId, "payment", `Pago registrado (entorno de pruebas): $${c.amount.toLocaleString("es-MX")} MXN por “${c.title}”. Comprobante ${reference}. La liquidación del profesional (95%, $${proNet.toLocaleString("es-MX")} MXN) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% ($${commission.toLocaleString("es-MX")} MXN).`);
       ctx.invalidateQueries();
-      return { paymentId: pay!.id, reference, commission, proNet };
+      return { paymentId: pay!.id, reference, commission, proNet, payoutId: payout!.id, payoutReference };
     },
   }),
 
@@ -2511,7 +2531,7 @@ export const Actions = {
   }),
 
   wallet: defineAction({
-    description: "KYVA WALLET: the professional's received payments with the Stripe Connect split (95% net to the professional, 5% KYVA commission), totals and payout-account status. Informational balances only — KYVA does not custody funds.",
+    description: "KYVA WALLET: the professional's received payments with the Stripe Connect split (95% net to the professional, 5% KYVA commission), each with its guaranteed-settlement status and folio from the payouts ledger, totals and payout-account status. KYVA does not custody funds: settlements are ledger obligations paid out through Stripe Connect.",
     request: z.object({ userId: z.number().int().positive() }),
     response: z.object({
       received: z.array(
@@ -2523,6 +2543,8 @@ export const Actions = {
           method: z.string(),
           status: z.string(),
           reference: z.string(),
+          payoutStatus: z.string(),
+          payoutReference: z.string(),
           clientName: z.string(),
           contractTitle: z.string(),
           contractStatus: z.string(),
@@ -2530,6 +2552,8 @@ export const Actions = {
         }),
       ),
       totalReceived: z.number(),
+      totalGuaranteed: z.number(),
+      guaranteedCount: z.number(),
       totalGross: z.number(),
       totalCommission: z.number(),
       pendingContracts: z.number(),
@@ -2566,10 +2590,20 @@ export const Actions = {
         .from(schema.payments)
         .where(and(eq(schema.payments.counterpartyId, args.userId), eq(schema.payments.kind, "service")))
         .orderBy(desc(schema.payments.id));
+      // The settlement ledger is the source of truth for what the
+      // professional is owed: every received payment joins its payout
+      // row (folio + guaranteed/reversed status) by payment id.
+      const payoutRows = await db
+        .select()
+        .from(schema.payouts)
+        .where(eq(schema.payouts.professionalId, args.userId));
+      const payoutByPayment = new Map(payoutRows.map((po) => [po.paymentId, po]));
       const received = [];
       let totalNet = 0;
       let totalGross = 0;
       let totalCommission = 0;
+      let totalGuaranteed = 0;
+      let guaranteedCount = 0;
       for (const p of rows) {
         const client = await db.select().from(schema.users).where(eq(schema.users.id, p.userId)).limit(1);
         const contract = p.contractId
@@ -2585,9 +2619,15 @@ export const Actions = {
           totalGross += p.amount;
           totalCommission += eff.commission;
         }
+        const po = payoutByPayment.get(p.id);
+        if (po && po.status === "guaranteed") {
+          totalGuaranteed += po.netMxn;
+          guaranteedCount += 1;
+        }
         received.push({
           id: p.id, amount: p.amount, commissionMxn: eff.commission, proNetMxn: eff.proNet,
           method: p.method, status: p.status, reference: p.reference,
+          payoutStatus: po?.status ?? "", payoutReference: po?.reference ?? "",
           clientName: client[0]?.name ?? "", contractTitle: contract?.title ?? "", contractStatus: contract?.status ?? "",
           createdAt: p.createdAt.toISOString(),
         });
@@ -2604,6 +2644,8 @@ export const Actions = {
       return {
         received,
         totalReceived: totalNet,
+        totalGuaranteed,
+        guaranteedCount,
         totalGross,
         totalCommission,
         pendingContracts: myContracts.filter((c) => c.status === "pending_payment").length,
@@ -3030,6 +3072,9 @@ export const Actions = {
         verifiedProfessionals: z.number(),
         openReports: z.number(),
         disputedContracts: z.number(),
+        settlementsGuaranteedMxn: z.number(),
+        settlementsGuaranteedCount: z.number(),
+        settlementsReversedCount: z.number(),
       }),
       security: z.object({
         failedLogins24h: z.number(),
@@ -3122,6 +3167,22 @@ export const Actions = {
           createdAt: z.string(),
         }),
       ),
+      // Settlement ledger: every guaranteed 95% payout owed to a
+      // professional, with its folio — KYVA ADMIN supervises that the
+      // money is registered to reach each provider.
+      payouts: z.array(
+        z.object({
+          id: z.number(),
+          reference: z.string(),
+          professionalName: z.string(),
+          contractTitle: z.string(),
+          grossMxn: z.number(),
+          commissionMxn: z.number(),
+          netMxn: z.number(),
+          status: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
       // Refund queue: contracts in refund_requested with the exact
       // payment that would be reversed, so KYVA ADMIN decides with the
       // full split in front of them (client refund / commission /
@@ -3151,6 +3212,7 @@ export const Actions = {
       const allRequests = await db.select().from(schema.requests);
       const allContracts = await db.select().from(schema.contracts);
       const allPayments = await db.select().from(schema.payments).orderBy(desc(schema.payments.id));
+      const allPayouts = await db.select().from(schema.payouts).orderBy(desc(schema.payouts.id));
       const verRows = await db.select().from(schema.verifications).orderBy(desc(schema.verifications.id));
       const repRows = await db.select().from(schema.reports).orderBy(desc(schema.reports.id));
       const dispRows = await db.select().from(schema.disputes).orderBy(desc(schema.disputes.id));
@@ -3181,6 +3243,9 @@ export const Actions = {
           verifiedProfessionals: allProfiles.filter((p) => p.identityVerified).length,
           openReports: repRows.filter((r) => r.status === "open").length,
           disputedContracts: allContracts.filter((c) => c.status === "disputed").length,
+          settlementsGuaranteedMxn: allPayouts.filter((po) => po.status === "guaranteed").reduce((a, po) => a + po.netMxn, 0),
+          settlementsGuaranteedCount: allPayouts.filter((po) => po.status === "guaranteed").length,
+          settlementsReversedCount: allPayouts.filter((po) => po.status === "reversed").length,
         },
         security: await (async () => {
           const dayAgo = new Date(Date.now() - 24 * 60 * 60_000);
@@ -3241,6 +3306,13 @@ export const Actions = {
           proNetMxn: p.kind === "subscription" ? 0 : p.proNetMxn > 0 ? p.proNetMxn : p.amount - Math.round(p.amount * PAYMENT_PROVIDER.commissionRate),
           status: p.status, reference: p.reference,
           userName: nameOf(p.userId), createdAt: p.createdAt.toISOString(),
+        })),
+        payouts: allPayouts.slice(0, 30).map((po) => ({
+          id: po.id, reference: po.reference,
+          professionalName: nameOf(po.professionalId),
+          contractTitle: allContracts.find((c) => c.id === po.contractId)?.title ?? "",
+          grossMxn: po.grossMxn, commissionMxn: po.commissionMxn, netMxn: po.netMxn,
+          status: po.status, createdAt: po.createdAt.toISOString(),
         })),
         disputes: dispRows.map((d) => ({
           id: d.id,
@@ -4051,6 +4123,9 @@ export const Actions = {
       await db.batch([
         db.update(schema.payments).set({ status: "refunded_test" }).where(eq(schema.payments.id, pay.id)),
         db.update(schema.contracts).set({ status: "refunded", refundFromStatus: "", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id)),
+        // The settlement guarantee is reversed in the same atomic write:
+        // a refunded contract leaves no live payout obligation behind.
+        db.update(schema.payouts).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.payouts.paymentId, pay.id)),
       ]);
       await notify(db, c.clientId, "payment", `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% del cargo, ${money(pay.amount)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó. Motivo registrado: ${args.note}`);
       await notify(db, c.professionalId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(pay.amount)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}`);

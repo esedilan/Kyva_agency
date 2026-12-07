@@ -15,6 +15,12 @@
     <meta name="language" content="Spanish" />
     <meta name="referrer" content="strict-origin-when-cross-origin" />
     <link rel="canonical" href="https://kyvaagency.vercel.app/" />
+    <link rel="alternate" hreflang="es-MX" href="https://kyvaagency.vercel.app/" />
+    <link rel="alternate" hreflang="en-US" href="https://kyvaagency.vercel.app/" />
+    <link rel="alternate" hreflang="x-default" href="https://kyvaagency.vercel.app/" />
+    <meta name="application-name" content="KYVA AGENCY" />
+    <meta name="apple-mobile-web-app-title" content="KYVA AGENCY" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <!-- Open Graph -->
     <meta property="og:url" content="https://kyvaagency.vercel.app/" />
     <meta property="og:site_name" content="KYVA AGENCY" />
@@ -23,11 +29,19 @@
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="es_MX" />
     <meta property="og:locale:alternate" content="en_US" />
+    <meta property="og:image" content="https://kyvaagency.vercel.app/og-image.jpg" />
+    <meta property="og:image:secure_url" content="https://kyvaagency.vercel.app/og-image.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1179" />
+    <meta property="og:image:height" content="1179" />
+    <meta property="og:image:alt" content="Logotipo oficial de KYVA AGENCY — El lugar donde la oferta encuentra su demanda" />
     <!-- Twitter -->
     <meta name="twitter:url" content="https://kyvaagency.vercel.app/" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="KYVA AGENCY — El lugar donde la oferta encuentra su demanda" />
     <meta name="twitter:description" content="Marketplace de servicios profesionales en México. Publica tu solicitud gratis, compara propuestas y paga seguro con KYVA PAY. Membresías de $50 MXN al mes." />
+    <meta name="twitter:image" content="https://kyvaagency.vercel.app/og-image.jpg" />
+    <meta name="twitter:image:alt" content="Logotipo oficial de KYVA AGENCY — El lugar donde la oferta encuentra su demanda" />
     <!-- Structured data: Organization + WebSite + WebApplication + FAQ -->
     <script type="application/ld+json">
     {
@@ -37,10 +51,33 @@
           "@type": "Organization",
           "name": "KYVA AGENCY",
           "url": "https://kyvaagency.vercel.app/",
+          "logo": "https://kyvaagency.vercel.app/og-image.jpg",
+          "image": "https://kyvaagency.vercel.app/og-image.jpg",
           "slogan": "El lugar donde la oferta encuentra su demanda.",
           "description": "Marketplace tecnológico de oferta y demanda de servicios profesionales en México: búsqueda de profesionales, solicitudes, propuestas, contratación y pagos con KYVA PAY.",
           "areaServed": { "@type": "Country", "name": "México" },
           "knowsLanguage": ["es-MX", "en-US"]
+        },
+        {
+          "@type": "OfferCatalog",
+          "name": "Categorías de servicios profesionales en KYVA AGENCY",
+          "itemListElement": [
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Servicios legales — abogados" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Salud y psicología" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Diseño gráfico y creativo" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Tecnología y programación" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Consultoría de negocios" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Finanzas y contabilidad" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Educación y clases" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Fotografía y video" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Marketing y publicidad" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Hogar y construcción" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Oficios — electricistas, plomeros, mecánicos" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Limpieza profesional" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Eventos" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Belleza y cuidado personal" } },
+            { "@type": "Offer", "itemOffered": { "@type": "Service", "name": "Transporte y mudanzas" } }
+          ]
         },
         {
           "@type": "WebSite",
@@ -76,7 +113,7 @@
             {
               "@type": "Question",
               "name": "¿KYVA cobra comisión por contratación?",
-              "acceptedAnswer": { "@type": "Answer", "text": "Sí. Por cada contratación pagada en la plataforma, KYVA retiene una comisión transparente del 5% y el profesional recibe el 95% de sus honorarios. Las suscripciones mensuales de $50 MXN llegan íntegras a KYVA." }
+              "acceptedAnswer": { "@type": "Answer", "text": "Sí. Por cada contratación pagada en la plataforma, KYVA retiene una comisión transparente del 5% y el profesional recibe el 95% de sus honorarios, registrado como liquidación garantizada a su nombre en el momento del pago. Las suscripciones mensuales de $50 MXN llegan íntegras a KYVA." }
             },
             {
               "@type": "Question",
@@ -87,6 +124,31 @@
               "@type": "Question",
               "name": "¿Qué servicios puedo encontrar en KYVA?",
               "acceptedAnswer": { "@type": "Answer", "text": "Abogados, psicólogos, médicos, arquitectos, ingenieros, diseñadores, programadores, fotógrafos, contadores, electricistas, plomeros, mecánicos, profesores, consultores, marketing, construcción, limpieza, transporte, eventos y más categorías de servicios profesionales y comerciales en México." }
+            },
+            {
+              "@type": "Question",
+              "name": "¿Cómo y cuándo recibe su dinero el profesional en KYVA?",
+              "acceptedAnswer": { "@type": "Answer", "text": "En el momento en que el cliente paga una contratación, el 95% del importe queda registrado como liquidación garantizada a nombre del profesional, con un folio propio (KYVA-LIQ) que ambos pueden consultar en KYVA WALLET. KYVA retiene únicamente su comisión del 5%: el dinero del profesional no depende de trámites posteriores y, con el cobro en vivo, Stripe Connect lo transfiere a su cuenta bancaria." }
+            },
+            {
+              "@type": "Question",
+              "name": "¿Qué pasa si pido un reembolso en KYVA?",
+              "acceptedAnswer": { "@type": "Answer", "text": "Si KYVA ADMIN aprueba un reembolso, el cliente recibe el 100% del cargo de vuelta a su método de pago original. KYVA solo conserva su comisión del 5% en contrataciones completadas, así que en un reembolso aprobado también devuelve su comisión y se revierte la liquidación del profesional. Si el reembolso no procede, la contratación continúa exactamente en el estado que tenía y no se mueve dinero." }
+            },
+            {
+              "@type": "Question",
+              "name": "¿Cuánto cobra KYVA WALLET por depositar dinero?",
+              "acceptedAnswer": { "@type": "Answer", "text": "Depositar dinero en KYVA WALLET tiene un cargo transparente del 2% para KYVA; el 98% restante se acredita íntegro al saldo del cliente. El desglose completo (depósito, cargo y acreditación) se muestra antes de confirmar cada depósito y queda en el historial." }
+            },
+            {
+              "@type": "Question",
+              "name": "¿Puedo cambiar mi cuenta de cliente a profesional o al revés?",
+              "acceptedAnswer": { "@type": "Answer", "text": "Las membresías de KYVA son por rol: KYVA CLIENT y KYVA PROFESSIONAL cuestan $50 MXN al mes cada una y no se transfieren entre roles. Para usar el otro rol tienes dos opciones claras desde el inicio: pagar también la membresía del otro rol y conservar todo tu perfil y tus datos, o cambiar gratis sabiendo que los datos del rol anterior (perfil y servicios de proveedor, o solicitudes abiertas de cliente) se borrarán para siempre y no podrán recuperarse. Los contratos y el historial de pagos nunca se borran." }
+            },
+            {
+              "@type": "Question",
+              "name": "¿Cómo contrato a un profesional en KYVA paso a paso?",
+              "acceptedAnswer": { "@type": "Answer", "text": "1) Explora profesionales o publica tu solicitud gratis describiendo lo que necesitas. 2) Recibe y compara propuestas con KYVA COMPARE o deja que KYVA AI MATCH te recomiende. 3) Conversa por KYVA CONNECT y acepta la propuesta que elijas. 4) Paga seguro con KYVA PAY: el 95% queda liquidado y garantizado al profesional y KYVA retiene solo el 5%. 5) Sigue el avance en KYVA WORKSPACE, marca la contratación como completada y deja tu reseña." }
             }
           ]
         }
@@ -124,12 +186,40 @@
         <p>KYVA AGENCY es el marketplace de servicios profesionales de México. Encuentra profesionales, consigue clientes y conecta con nuevas oportunidades, todo desde una sola plataforma. Conecta. Encuentra. Crece.</p>
         <h2>¿Qué puedes hacer en KYVA?</h2>
         <p>Explorar profesionales y categorías gratis, publicar una solicitud sin costo, recibir propuestas, compararlas con KYVA COMPARE, conversar por KYVA CONNECT, reservar con KYVA BOOKING, contratar y pagar de forma segura con KYVA PAY. KYVA AI MATCH recomienda profesionales cuando describes lo que necesitas en lenguaje natural.</p>
+        <h2>Cómo funciona, paso a paso</h2>
+        <ol>
+          <li>Explora profesionales o publica tu solicitud gratis describiendo lo que necesitas.</li>
+          <li>Recibe y compara propuestas con KYVA COMPARE, o deja que KYVA AI MATCH te recomiende.</li>
+          <li>Conversa por KYVA CONNECT y acepta la propuesta que elijas.</li>
+          <li>Paga seguro con KYVA PAY: el 95% queda liquidado y garantizado al profesional y KYVA retiene solo su comisión del 5%.</li>
+          <li>Sigue el avance en KYVA WORKSPACE, marca la contratación como completada y deja tu reseña.</li>
+        </ol>
+        <h2>El dinero del profesional, garantizado</h2>
+        <p>En el momento en que un cliente paga una contratación, el 95% del importe queda registrado como liquidación garantizada a nombre del profesional, con un folio propio (KYVA-LIQ) que ambos pueden consultar en KYVA WALLET. KYVA retiene únicamente su comisión del 5%: el dinero del profesional no depende de trámites posteriores. Si KYVA aprueba un reembolso, el cliente recibe el 100% de vuelta y KYVA devuelve también su comisión, porque la comisión solo se conserva en contrataciones completadas.</p>
         <h2>Categorías de servicios</h2>
-        <p>Servicios legales, salud y psicología, diseño, tecnología, consultoría, finanzas, educación, fotografía, marketing, hogar, oficios, limpieza, eventos, belleza y transporte.</p>
+        <ul>
+          <li>Servicios legales — abogados</li>
+          <li>Salud y psicología</li>
+          <li>Diseño gráfico y creativo</li>
+          <li>Tecnología y programación</li>
+          <li>Consultoría de negocios</li>
+          <li>Finanzas y contabilidad</li>
+          <li>Educación y clases</li>
+          <li>Fotografía y video</li>
+          <li>Marketing y publicidad</li>
+          <li>Hogar y construcción</li>
+          <li>Oficios — electricistas, plomeros y mecánicos</li>
+          <li>Limpieza profesional</li>
+          <li>Eventos</li>
+          <li>Belleza y cuidado personal</li>
+          <li>Transporte y mudanzas</li>
+        </ul>
         <h2>Membresías</h2>
-        <p>KYVA CLIENT: $50 MXN al mes. KYVA PROFESSIONAL: $50 MXN al mes. Sin créditos por propuesta ni venta de datos personales. Comisión transparente del 5% por contratación; el profesional recibe el 95%.</p>
+        <p>KYVA CLIENT: $50 MXN al mes. KYVA PROFESSIONAL: $50 MXN al mes. Las membresías son por rol y no se transfieren entre roles. Sin créditos por propuesta ni venta de datos personales. Comisión transparente del 5% por contratación; el profesional recibe el 95%. Depositar en KYVA WALLET cobra un 2% transparente y acredita el 98% restante.</p>
         <h2>Confianza KYVA VERIFIED</h2>
-        <p>Una cuenta verificada que presta servicios tiene su cédula profesional comprobada. Las cuentas no verificadas no tienen cédula comprobada, pero aun así pueden prestar sus servicios.</p>
+        <p>Una cuenta verificada que presta servicios tiene su cédula profesional comprobada. Las cuentas no verificadas no tienen cédula comprobada, pero aun así pueden prestar sus servicios; contratar a alguien sin cédula verificada es responsabilidad de quien contrata, y KYVA lo advierte en su perfil.</p>
+        <h2>Patrocinios, colaboraciones y donaciones</h2>
+        <p>Empresas y personas pueden patrocinar KYVA AGENCY (niveles Aliado, Impulsor y Principal), colaborar con la plataforma o donar voluntariamente. El patrocinio es presencia de marca: nunca compra posición en los resultados, reseñas ni la verificación KYVA VERIFIED.</p>
         <p>Para usar KYVA AGENCY activa JavaScript en tu navegador.</p>
       </main>
     </noscript>

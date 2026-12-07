@@ -10,11 +10,14 @@ app.db-wal
 *.db
 
 # Salidas de compilación / artefactos generados
+# (ojo: NO usar un patrón "dist/" genérico — ignoraría también
+# vendor/space-sdk/dist/, que es código fuente vendored y SÍ se sube)
 .space-build/
 .space-build-cvm/
 client/dist-cvm/
 client/dist/
-dist/
+/dist/
+server/dist/
 
 # Auditorías y capturas
 audits/

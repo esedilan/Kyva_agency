@@ -276,6 +276,42 @@ export const payments = sqliteTable("payments", {
   createdAt: ts("created_at"),
 });
 
+// ---------- Provider settlements (liquidaciones garantizadas) ----------
+// The guarantee ledger behind "el dinero le cae sí o sí al proveedor":
+// EVERY confirmed contract payment creates exactly one settlement row in
+// the same flow, in the professional's name, for exactly the 95% net
+// (gross − KYVA's 5% commission). The row is born `guaranteed` — the
+// obligation exists from the second the client pays and is what KYVA
+// WALLET and KYVA ADMIN read — and it can only leave that state by an
+// approved refund (`reversed`), which is also the only event that
+// reverses the payment itself. In KYVA PAY test mode the settlement is
+// a recorded, folio-bearing obligation; in live mode the same row maps
+// 1:1 to the Stripe Connect destination transfer of the same net amount
+// to the professional's own bank account.
+
+export const payouts = sqliteTable("payouts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  paymentId: integer("payment_id")
+    .notNull()
+    .unique()
+    .references(() => payments.id),
+  professionalId: integer("professional_id")
+    .notNull()
+    .references(() => users.id),
+  contractId: integer("contract_id")
+    .notNull()
+    .references(() => contracts.id),
+  grossMxn: integer("gross_mxn").notNull(), // full contract amount paid
+  commissionMxn: integer("commission_mxn").notNull().default(0), // KYVA 5%
+  netMxn: integer("net_mxn").notNull().default(0), // professional 95% — the guaranteed amount
+  status: text("status", { enum: ["guaranteed", "reversed"] })
+    .notNull()
+    .default("guaranteed"),
+  reference: text("reference").notNull(), // settlement folio (KYVA-LIQ-…)
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
 // ---------- Security: auth event log for rate limiting / anti-bot ----------
 
 export const securityEvents = sqliteTable("security_events", {

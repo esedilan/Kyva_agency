@@ -8,7 +8,13 @@ del sitio, listo para subirse tal cual a un repositorio privado de GitHub.
 - `client/` — aplicación React completa (pantallas públicas y de cuenta,
   estilos, textos es/en y todas las imágenes del sitio en `client/src/assets/`).
 - `server/` — acciones del servidor y esquema de datos.
-- `drizzle/` — migraciones SQL `0001`–`0009` y su diario (`drizzle/meta/`).
+- `drizzle/` — migraciones SQL `0001`–`0010` y su diario (`drizzle/meta/`).
+- `vendor/space-sdk/` — el SDK `@hatch/space-sdk` **vendored dentro del
+  repositorio** (274 archivos, tal como se distribuye). `package.json` lo
+  referencia como `file:./vendor/space-sdk`, una ruta relativa que existe en
+  cualquier máquina: así `bun install` funciona igual en local, en GitHub y
+  en Vercel, sin depender de rutas del entorno donde se creó el proyecto.
+  **No borres esta carpeta**: sin ella la instalación falla.
 - `public/` — `robots.txt` y `sitemap.xml`.
 - Configuración: `package.json`, `bun.lock`, `bunfig.toml`,
   `tsconfig.base.json`, `client/tsconfig.json`, `server/tsconfig.json`,

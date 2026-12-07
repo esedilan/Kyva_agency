@@ -10,11 +10,13 @@ SSL: **gratis y automático** en Vercel (HTTPS con renovación automática, sin 
 
 | Pieza | Archivo / lugar |
 |---|---|
-| Configuración de despliegue Vercel | `vercel.json` (build `bun run build`, salida `client/dist`, SPA rewrites, `cleanUrls`, cabeceras de seguridad HSTS / nosniff / frame / referrer / permissions, caché inmutable de assets) |
+| Configuración de despliegue Vercel | `vercel.json` (build `HATCH_SPACES_BUILD_DRIVER=1 bun run build`, salida `client/dist`, SPA rewrites, `cleanUrls`, cabeceras de seguridad HSTS / nosniff / frame / referrer / permissions, caché inmutable de assets) |
+| SDK portable (arreglo del build) | El build anterior fallaba en `bun install` con «ENOENT extracting tarball from @hatch/space-sdk» porque `package.json` apuntaba a una ruta absoluta del entorno de creación (`file:/opt/hatch/…`) que no existe en Vercel. Ahora el SDK viaja **dentro del repositorio** en `vendor/space-sdk/` y `package.json` lo referencia como `file:./vendor/space-sdk`; `bun.lock` quedó regenerado sin ninguna ruta `/opt/hatch`. La variable `HATCH_SPACES_BUILD_DRIVER=1` del build command es el interruptor que el propio bundler del SDK (`buildClient`) exige para compilar fuera de su pipeline; va declarada en `vercel.json`, no hace falta crearla a mano. Verificado con instalación y build limpios en un directorio nuevo. |
 | Variables de entorno documentadas | `.env.example` (sin ningún secreto real) |
-| SEO apuntando a la dirección pública | `client/index.html`: canonical, `og:url`, `twitter:url` y JSON-LD con `https://kyvaagency.vercel.app/` |
+| SEO apuntando a la dirección pública | `client/index.html`: canonical, hreflang es-MX/en-US, `og:url`/`twitter:url`, **og:image oficial** (`public/og-image.jpg`, el logotipo del dueño) y JSON-LD con Organization (logo), OfferCatalog de las 15 categorías, WebApplication y FAQPage de 10 preguntas reales (incluye la garantía de liquidación del 95%) en `https://kyvaagency.vercel.app/`; bloque `<noscript>` con contenido completo indexable (paso a paso, garantía de pago, categorías, membresías, patrocinios) |
 | Robots para buscadores | `public/robots.txt` |
-| Sitemap | `public/sitemap.xml` |
+| Sitemap | `public/sitemap.xml` (con `lastmod` y la imagen oficial vía sitemap de imágenes) |
+| Liquidaciones garantizadas | Tabla `payouts`: cada pago de contrato crea en el mismo flujo la liquidación del 95% a nombre del proveedor con folio KYVA-LIQ (KYVA retiene solo el 5%); visible en KYVA WALLET del proveedor y supervisada en KYVA ADMIN; un reembolso aprobado la revierte en la misma escritura atómica |
 | Panel de publicación | KYVA ADMIN → «Publicación en Vercel» (dirección, SSL, build, reparto 5%/95%, variables y pendientes) |
 | Base de datos | Mismo esquema de la plataforma: usuarios, perfiles, servicios, solicitudes, propuestas, conversaciones, mensajes, contratos, pagos, suscripciones, reseñas, notificaciones, verificaciones, reservas, disputas y eventos de seguridad/anti-abuso |
 | Autenticación | Correo + contraseña con hash con sal (v2), bloqueo 15 min tras 5 intentos fallidos, honeypot + trampa de tiempo anti-bots y límites anti-spam por cuenta en todas las escrituras |
@@ -30,7 +32,7 @@ SSL: **gratis y automático** en Vercel (HTTPS con renovación automática, sin 
 3. Nombre del proyecto: **`kyvaagency`** — eso asigna la dirección gratuita `kyvaagency.vercel.app`.
    - Si Vercel indica que el nombre ya está tomado por otro equipo, la dirección libre deberá elegirse ahí mismo; la verificada el 2026-12-07 respondía «404 deployment not found» (sin sitio publicado).
 4. Framework: Vercel lo detecta desde `vercel.json`. Confirma:
-   - Build Command: `bun run build`
+   - Build Command: `HATCH_SPACES_BUILD_DRIVER=1 bun run build` (ya viene en `vercel.json`)
    - Output Directory: `client/dist`
    - Install Command: `bun install`
 5. En **Settings → Environment Variables** crea las variables de `.env.example`:
