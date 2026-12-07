@@ -13,6 +13,10 @@ export const users = sqliteTable("users", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull(),
   email: text("email").notNull().unique(),
+  // Sign-in username, only set on the KYVA ADMIN account ("dilan.admin"):
+  // the administrator enters exclusively through the /admin route with
+  // this username, never through the public email login.
+  username: text("username").notNull().default(""),
   passwordHash: text("password_hash").notNull(),
   phone: text("phone").notNull().default(""),
   accountType: text("account_type", {
@@ -577,4 +581,15 @@ export const abuseEvents = sqliteTable("abuse_events", {
   kind: text("kind").notNull(),
   blocked: integer("blocked", { mode: "boolean" }).notNull().default(false),
   createdAt: ts("created_at"),
+});
+
+// ---------- Platform settings (owner-managed key/value) ----------
+// Deployment configuration the owner controls from KYVA ADMIN — today
+// the Google OAuth client (id + secret) that turns Google sign-in on.
+// The secret is write-only through the API: no action ever returns it.
+
+export const appSettings = sqliteTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull().default(""),
+  updatedAt: ts("updated_at"),
 });

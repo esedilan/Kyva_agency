@@ -164,16 +164,28 @@ function assertPasswordStrength(pw: string, email: string) {
 }
 
 // ---------- admin credential lockdown ----------
-// There is NO default admin password. The KYVA ADMIN account is created
-// (and existing installs were migrated in 0007) with this sentinel as
-// its stored password hash plus mustChangePassword=true: the sentinel
-// matches no password in any scheme verifyPassword knows, so sign-in is
-// impossible — including with the retired known password "kyva1234" —
-// until the owner completes the one-time setupAdminPassword flow, which
-// stores a new strong password chosen by the owner and clears the flag.
+// There is NO default admin password and NO public way to claim the
+// admin account. The KYVA ADMIN account is created (and existing
+// installs were migrated in 0007/0012) with this sentinel as its stored
+// password hash plus mustChangePassword=true: the sentinel matches no
+// password in any scheme verifyPassword knows, so sign-in is impossible
+// — including with the retired known password "kyva1234". The ONLY door
+// is the /admin route: the owner activates the account once with his
+// private one-time activation code (only its SHA-256 hash lives in the
+// database; the code itself was delivered to the owner out of band and
+// is consumed on use) and from then on enters with the unique username
+// "dilan.admin" and the strong password he chose. The public email
+// login refuses administrator accounts outright.
 const LOCKED_PASSWORD_HASH = "locked$admin-setup-required";
+const ADMIN_USERNAME = "dilan.admin";
 const ADMIN_SETUP_REQUIRED_MSG =
-  "Esta cuenta de administrador aún no tiene una contraseña propia: la contraseña anterior fue eliminada por seguridad. Establece una contraseña nueva y fuerte con el formulario de configuración de administrador para poder entrar.";
+  "La cuenta de administrador aún no está activada. Actívala desde la ruta de administración (/admin) con tu código de activación de un solo uso y establece ahí tu contraseña.";
+
+/** SHA-256 hex digest (WebCrypto) — used to check the activation code. */
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 // ---------- account-state guard ----------
 // getSession already drops suspended accounts, but a suspended user
@@ -221,13 +233,47 @@ function splitServicePayment(amount: number): { commission: number; proNet: numb
 // 2% deposit fee for KYVA and the net lands in the wallet balance.
 const WALLET_DEPOSIT_FEE_RATE = 0.02;
 
-// ---------- Social sign-in ----------
-// Google sign-in runs through Google's OAuth consent flow, which needs
-// the owner's Google Cloud OAuth client (client id/secret) configured at
-// deployment time. No credentials exist inside the artifact, so the
-// provider reports itself honestly as not configured instead of faking
-// a Google account picker.
-const GOOGLE_AUTH = { configured: false } as const;
+// ---------- Social sign-in (Google OAuth 2.0 / OpenID Connect) ----------
+// The full authorization-code flow is implemented in code: KYVA ADMIN
+// stores the owner's Google Cloud OAuth client (id + secret) in
+// app_settings, `googleAuthStart` builds Google's consent URL with a
+// one-time CSRF state, and `googleAuthCallback` exchanges the code with
+// Google, reads the verified Google identity and signs the person in
+// (creating their KYVA account on first use). Only Google can issue the
+// client credentials, so until the owner pastes them in KYVA ADMIN the
+// provider reports itself honestly as not configured — KYVA never fakes
+// a Google account picker or a Google identity.
+
+async function getSetting(db: Db, key: string): Promise<string> {
+  const rows = await db.select().from(schema.appSettings).where(eq(schema.appSettings.key, key)).limit(1);
+  return rows[0]?.value ?? "";
+}
+
+async function setSetting(db: Db, key: string, value: string) {
+  const now = new Date();
+  const existing = await db.select().from(schema.appSettings).where(eq(schema.appSettings.key, key)).limit(1);
+  if (existing.length > 0) {
+    await db.update(schema.appSettings).set({ value, updatedAt: now }).where(eq(schema.appSettings.key, key));
+  } else {
+    await db.insert(schema.appSettings).values({ key, value, updatedAt: now });
+  }
+}
+
+async function googleClient(db: Db): Promise<{ clientId: string; clientSecret: string; configured: boolean }> {
+  const clientId = await getSetting(db, "google_client_id");
+  const clientSecret = await getSetting(db, "google_client_secret");
+  return { clientId, clientSecret, configured: clientId !== "" && clientSecret !== "" };
+}
+
+function randomToken(bytesLen: number): string {
+  const bytes = new Uint8Array(bytesLen);
+  try {
+    crypto.getRandomValues(bytes);
+  } catch {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 // ---------- user image uploads (avatar / banner / cédula) ----------
 const IMAGE_MIMES = ["image/jpeg", "image/png", "image/webp"] as const;
@@ -538,21 +584,26 @@ async function ensureSeed(db: Db) {
   for (const [name, slug, blurb, icon] of CATEGORIES) {
     await db.insert(schema.categories).values({ name, slug, blurb, icon });
   }
-  const pw = await hashPassword("kyva1234");
+  // EVERY seeded account (starter catalog, showcase profiles and the
+  // two legacy demo accounts) is seeded with the LOCKED sentinel hash:
+  // they exist as marketplace content, never as sign-in credentials —
+  // there is no demo access and no shared seed password anywhere.
   const mkUser = async (
     name: string,
     email: string,
     accountType: "client" | "professional" | "company" | "admin",
     location: string,
     verified = true,
-    passwordHash: string = pw,
+    passwordHash: string = LOCKED_PASSWORD_HASH,
     mustChangePassword = false,
+    username = "",
   ) => {
     const [u] = await db
       .insert(schema.users)
       .values({
         name,
         email,
+        username,
         passwordHash,
         accountType,
         location,
@@ -564,14 +615,15 @@ async function ensureSeed(db: Db) {
     return u!.id;
   };
 
-  // Demo accounts (documented in the UI's demo access panel).
+  // Legacy demo accounts: kept only as the owners of the seeded demo
+  // content (the demo professional owns Dilan's practice profile). They
+  // are locked — nobody can sign in with them.
   const demoClient = await mkUser("Dilan Martínez", "demo.cliente@kyva.agency", "client", "Cuauhtémoc, Ciudad de México");
   const demoPro = await mkUser("Dilan Martínez", "demo.pro@kyva.agency", "professional", "Cuauhtémoc, Ciudad de México");
-  // The ADMIN account gets NO default password: it is seeded locked
-  // (sentinel hash that verifies nothing + forced-setup flag). Nobody
-  // can sign in as admin — not even with the retired "kyva1234" — until
-  // the owner sets a new strong password via setupAdminPassword.
-  await mkUser("Equipo KYVA", "admin@kyva.agency", "admin", "Ciudad de México", true, LOCKED_PASSWORD_HASH, true);
+  // The ADMIN account belongs to the owner alone: unique username
+  // "dilan.admin", no password at all until he activates it from the
+  // /admin route with his private one-time activation code.
+  await mkUser("Dilan", "admin@kyva.agency", "admin", "Ciudad de México", true, LOCKED_PASSWORD_HASH, true, ADMIN_USERNAME);
 
   const periodEnd = new Date(Date.now() + 30 * 864e5);
   await db.insert(schema.subscriptions).values({
@@ -759,6 +811,112 @@ async function ensureSeed(db: Db) {
   }
 }
 
+// ---------- owner-requested showcase profiles (seeded once, idempotent) ----------
+// The owner named three professionals to feature so the marketplace
+// does not open empty in their categories: Denisse Figueroa Díaz
+// (psicología), Araceli Martínez (abogada) and Néstor Dilan Durán
+// Martínez (diseño y desarrollo). Per the owner's own statement they
+// hold a cédula profesional, so — exactly like the starter catalog
+// entries the owner approved before them — their profiles carry
+// credentialsReviewed from the seed. This does NOT touch the cédula
+// rule for real sign-ups: a provider who registers in the app still
+// only becomes KYVA VERIFIED by uploading their cédula and getting
+// KYVA ADMIN's approval (enforced in submitVerification /
+// adminReviewVerification). Keyed by email: existing rows are never
+// overwritten, so owner edits in production survive re-runs.
+
+const SHOWCASE_PROFILES: Array<{
+  name: string; email: string; business: string; headline: string; category: string;
+  specialties: string; bio: string; location: string; modality: "presencial" | "remoto" | "ambos";
+  priceFrom: number; years: number;
+  services: Array<[string, string, number, string]>;
+}> = [
+  {
+    name: "Denisse Figueroa Díaz", email: "denisse.figueroa@catalogo.kyva.agency",
+    business: "Psicología Denisse Figueroa",
+    headline: "Psicóloga — ansiedad, depresión y terapia de pareja",
+    category: "Salud y psicología",
+    specialties: "Ansiedad, Depresión, Terapia de pareja, Estrés, Autoestima",
+    bio: "Psicóloga con cédula profesional. Acompañamiento terapéutico en línea por videollamada y presencial: ansiedad, depresión, estrés, autoestima y terapia de pareja, con un plan de trabajo claro desde la primera sesión.",
+    location: "Cuauhtémoc, Ciudad de México", modality: "ambos", priceFrom: 350, years: 6,
+    services: [
+      ["Sesión de terapia psicológica en línea", "Sesión individual por videollamada o llamada de voz: valoración, orientación y plan de acompañamiento.", 350, "Cita el mismo día"],
+      ["Terapia de pareja", "Sesión para parejas por videollamada: comunicación, acuerdos y seguimiento entre sesiones.", 500, "Cita en 24 h"],
+    ],
+  },
+  {
+    name: "Araceli Martínez", email: "araceli.martinez@catalogo.kyva.agency",
+    business: "Martínez Legal",
+    headline: "Abogada — derecho familiar, civil y mercantil",
+    category: "Legal",
+    specialties: "Derecho familiar, Divorcio, Pensión alimenticia, Contratos, Despido",
+    bio: "Abogada con cédula profesional. Asesoría legal clara y directa en materia familiar, civil y mercantil: divorcio, pensión alimenticia, contratos, despido y conflictos entre particulares, presencial o por WhatsApp.",
+    location: "Benito Juárez, Ciudad de México", modality: "ambos", priceFrom: 450, years: 10,
+    services: [
+      ["Asesoría legal y jurídica", "Consulta profesional sobre tu caso: qué procede, qué documentos necesitas y cuál es la ruta recomendada.", 450, "Respuesta en 24 h"],
+      ["Revisión y elaboración de contratos", "Revisión de contratos civiles y mercantiles con observaciones por escrito y ajustes incluidos.", 1200, "48 h"],
+    ],
+  },
+  {
+    name: "Néstor Dilan Durán Martínez", email: "nestor.duran@catalogo.kyva.agency",
+    business: "Durán Studio",
+    headline: "Diseñador y desarrollador web — marcas y sitios que venden",
+    category: "Diseño",
+    specialties: "Identidad visual, Desarrollo web, UX/UI, Tiendas en línea",
+    bio: "Diseñador y desarrollador con cédula profesional. Identidad visual, sitios web y tiendas en línea con diseño editorial y código limpio: del concepto al sitio publicado, con entregas por etapas y trabajo 100% remoto.",
+    location: "Ciudad de México", modality: "remoto", priceFrom: 2500, years: 5,
+    services: [
+      ["Identidad visual para tu negocio", "Logotipo, paleta, tipografía y guía de uso para que tu marca se vea profesional en todos lados.", 3500, "1 semana"],
+      ["Sitio web profesional", "Diseño y desarrollo de sitio web rápido y responsive, listo para recibir clientes.", 6500, "2 semanas"],
+    ],
+  },
+];
+
+async function ensureShowcaseProfiles(db: Db): Promise<{ created: number; present: number }> {
+  let created = 0;
+  for (const s of SHOWCASE_PROFILES) {
+    const existing = await db.select().from(schema.users).where(eq(schema.users.email, s.email)).limit(1);
+    if (existing.length > 0) continue;
+    const [u] = await db
+      .insert(schema.users)
+      .values({
+        name: s.name,
+        email: s.email,
+        // Locked sentinel: showcase profiles are marketplace content,
+        // not sign-in accounts — nobody can log in as them.
+        passwordHash: LOCKED_PASSWORD_HASH,
+        accountType: "professional",
+        location: s.location,
+        emailVerified: true,
+        phoneVerified: true,
+      })
+      .returning({ id: schema.users.id });
+    const [p] = await db
+      .insert(schema.profiles)
+      .values({
+        userId: u!.id,
+        businessName: s.business,
+        headline: s.headline,
+        category: s.category,
+        specialties: s.specialties,
+        bio: s.bio,
+        location: s.location,
+        modality: s.modality,
+        priceFrom: s.priceFrom,
+        yearsExperience: s.years,
+        availableToday: true,
+        identityVerified: true,
+        credentialsReviewed: true,
+      })
+      .returning({ id: schema.profiles.id });
+    for (const [title, description, price, deliveryTime] of s.services) {
+      await db.insert(schema.services).values({ profileId: p!.id, title, description, price, deliveryTime });
+    }
+    created++;
+  }
+  return { created, present: SHOWCASE_PROFILES.length };
+}
+
 // ---------- shared shapes ----------
 
 const categoryShape = z.object({
@@ -934,6 +1092,7 @@ export const Actions = {
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
+      await ensureShowcaseProfiles(db);
       const cats = await db.select().from(schema.categories);
       const allProfiles = await db.select().from(schema.profiles);
       const openReqs = await db
@@ -1080,9 +1239,18 @@ export const Actions = {
         .where(eq(schema.users.email, email))
         .limit(1);
       const u = rows[0];
-      // Locked accounts (the admin account before its owner sets a first
-      // password) cannot sign in with ANY password: burn the same cycle
-      // as a real verification and point the owner at the setup flow.
+      // The administrator NEVER enters through the public login: that
+      // door is the /admin route with the owner's unique username.
+      // Refuse uniformly (same PBKDF2 burn, same log) so this check
+      // leaks nothing about the account.
+      if (u && u.accountType === "admin") {
+        await burnPasswordCycle(args.password);
+        await logSecurityEvent(db, email, "login_fail");
+        throw new Error("La cuenta de administrador solo entra desde la ruta de administración (/admin) con el usuario del propietario.");
+      }
+      // Locked accounts (seeded catalog/demo accounts, whose stored
+      // hash is a sentinel that verifies nothing) cannot sign in with
+      // ANY password: burn the same cycle as a real verification.
       if (u && u.mustChangePassword) {
         await burnPasswordCycle(args.password);
         await logSecurityEvent(db, email, "login_fail");
@@ -1118,44 +1286,98 @@ export const Actions = {
     },
   }),
 
-  setupAdminPassword: defineAction({
-    description: "One-time setup for the KYVA ADMIN account: the owner sets its first strong password. Only works while the admin account is locked in forced-setup state (no usable password); once set, this action can never be used on that account again.",
+  adminAuthStatus: defineAction({
+    description: "Reports the administrator door state for the /admin route: the owner's unique username and whether the account still awaits its one-time activation.",
+    request: z.object({}),
+    response: z.object({ username: z.string(), activationRequired: z.boolean() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      const rows = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin")).limit(1);
+      return { username: ADMIN_USERNAME, activationRequired: !!rows[0]?.mustChangePassword };
+    },
+  }),
+
+  adminActivate: defineAction({
+    description: "One-time activation of the KYVA ADMIN account from the /admin route: the owner presents his private activation code (only its SHA-256 hash is stored; the code is consumed on use) and sets his own strong password. Works only while the account has no password yet; afterwards it can never be used again.",
     request: z.object({
-      email: z.string().trim().email().max(120),
+      code: z.string().trim().min(8).max(80),
       newPassword: z.string().min(12).max(72),
     }),
     response: z.object({ user: userShape }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
-      const email = args.email.toLowerCase();
-      // Attempt budget: the setup endpoint is public by necessity (the
-      // owner reaches it signed out), so it is rate-limited per email
-      // and every attempt is recorded in the anti-abuse feed.
-      const actorKey = `email:${email}`;
-      const hourAgo = new Date(Date.now() - 60 * 60_000);
-      const prior = await db
-        .select()
-        .from(schema.abuseEvents)
-        .where(and(eq(schema.abuseEvents.actorKey, actorKey), eq(schema.abuseEvents.kind, "admin_setup")));
-      if (prior.filter((e) => e.createdAt >= hourAgo).length >= 5) {
-        throw new Error("Demasiados intentos de configuración. Espera una hora e inténtalo de nuevo.");
-      }
-      await db.insert(schema.abuseEvents).values({ actorKey, kind: "admin_setup", blocked: false });
-      const rows = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
+      // Tight attempt budget, recorded in the anti-abuse feed: five
+      // tries per hour across the whole platform, then it locks.
+      await enforceRateLimit(db, "platform:admin_activation", "admin_activation", 5, 60);
+      const rows = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin")).limit(1);
       const u = rows[0];
-      if (!u || u.accountType !== "admin" || !u.mustChangePassword) {
-        throw new Error("No hay una configuración de contraseña pendiente para esta cuenta. Si ya estableciste tu contraseña de administrador, inicia sesión normalmente.");
+      if (!u || !u.mustChangePassword) {
+        throw new Error("La cuenta de administrador ya está activada. Entra con tu usuario y tu contraseña.");
       }
-      assertPasswordStrength(args.newPassword, email);
+      const storedHash = await getSetting(db, "admin_activation_code_hash");
+      if (!storedHash) {
+        throw new Error("No hay un código de activación vigente para esta cuenta. Pide uno nuevo al equipo de KYVA.");
+      }
+      const presented = await sha256Hex(args.code.replace(/\s+/g, "").toUpperCase());
+      if (presented !== storedHash) {
+        await logSecurityEvent(db, u.email, "login_fail");
+        throw new Error("Código de activación incorrecto. Revisa el código que se te entregó en privado.");
+      }
+      assertPasswordStrength(args.newPassword, u.email);
       const [updated] = await db
         .update(schema.users)
         .set({ passwordHash: await hashPassword(args.newPassword), mustChangePassword: false })
         .where(eq(schema.users.id, u.id))
         .returning();
-      await logSecurityEvent(db, email, "login_ok");
+      // One-time means one time: the code's hash is wiped on use, so
+      // the code can never activate (or re-activate) anything again.
+      await setSetting(db, "admin_activation_code_hash", "");
+      await logSecurityEvent(db, u.email, "login_ok");
       ctx.invalidateQueries();
       return { user: toUser(updated!) };
+    },
+  }),
+
+  adminLogin: defineAction({
+    description: "Administrator sign-in for the /admin route: only the owner's unique username (dilan.admin) on the admin account, with the same brute-force lockout as the public login. The public email login refuses admin accounts, so this is the only door.",
+    request: z.object({
+      username: z.string().trim().max(60),
+      password: z.string().min(1).max(72),
+    }),
+    response: z.object({ user: userShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      const username = args.username.toLowerCase();
+      const rows = await db.select().from(schema.users).where(eq(schema.users.username, username)).limit(1);
+      const u = rows[0];
+      // Uniform refusal for any other username (same PBKDF2 burn as a
+      // real verification): nothing reveals whether it exists.
+      if (!u || u.accountType !== "admin" || username !== ADMIN_USERNAME) {
+        await burnPasswordCycle(args.password);
+        throw new Error("Usuario o contraseña incorrectos.");
+      }
+      const fails = await recentSecurityEvents(db, u.email, "login_fail", 15);
+      if (fails >= 5) {
+        throw new Error("Demasiados intentos fallidos. Por seguridad, espera 15 minutos antes de intentarlo de nuevo.");
+      }
+      if (u.mustChangePassword) {
+        await burnPasswordCycle(args.password);
+        await logSecurityEvent(db, u.email, "login_fail");
+        throw new Error(ADMIN_SETUP_REQUIRED_MSG);
+      }
+      const matched = await verifyPassword(args.password, u.passwordHash);
+      if (!matched) {
+        await logSecurityEvent(db, u.email, "login_fail");
+        throw new Error("Usuario o contraseña incorrectos.");
+      }
+      await logSecurityEvent(db, u.email, "login_ok");
+      if (matched === "legacy" || matched === "v2") {
+        await db.update(schema.users).set({ passwordHash: await hashPassword(args.password) }).where(eq(schema.users.id, u.id));
+      }
+      return { user: toUser(u) };
     },
   }),
 
@@ -1374,12 +1596,191 @@ export const Actions = {
     },
   }),
 
+  seedShowcaseProfiles: defineAction({
+    description: "Publishes the three owner-named showcase professionals (Denisse Figueroa Díaz — psicología, Araceli Martínez — abogada, Néstor Dilan Durán Martínez — diseño y desarrollo) into the persistent database if they are not there yet. Idempotent: it never duplicates or overwrites existing rows.",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), created: z.number(), present: z.number() }),
+    async handler(ctx): Promise<{ ok: true; created: number; present: number }> {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      const r = await ensureShowcaseProfiles(db);
+      ctx.invalidateQueries();
+      return { ok: true as const, created: r.created, present: r.present };
+    },
+  }),
+
   googleAuthStatus: defineAction({
-    description: "Reports whether Google sign-in is configured for this deployment. Google OAuth needs the owner's Google Cloud client credentials, which KYVA never fabricates.",
+    description: "Reports whether Google sign-in is configured. It turns on when the owner saves his Google Cloud OAuth client (id + secret) in KYVA ADMIN; KYVA never fabricates Google credentials.",
     request: z.object({}),
     response: z.object({ configured: z.boolean(), provider: z.string() }),
-    async handler() {
-      return { configured: GOOGLE_AUTH.configured, provider: "Google" };
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const g = await googleClient(db);
+      return { configured: g.configured, provider: "Google" };
+    },
+  }),
+
+  googleAuthStart: defineAction({
+    description: "Starts Google sign-in: returns Google's OAuth consent URL with a one-time CSRF state, or configured=false until the owner saves his Google Cloud client in KYVA ADMIN.",
+    request: z.object({
+      redirectUri: z.string().trim().url().max(500),
+    }),
+    response: z.object({ configured: z.boolean(), url: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const g = await googleClient(db);
+      if (!g.configured) return { configured: false, url: "" };
+      // Platform-wide budget on consent-URL issuance (anti-abuse feed).
+      await enforceRateLimit(db, "platform:google_auth_start", "google_auth_start", 120, 60);
+      const state = randomToken(24);
+      await setSetting(db, "google_oauth_state", state);
+      await setSetting(db, "google_oauth_state_at", String(Date.now()));
+      const params = new URLSearchParams({
+        client_id: g.clientId,
+        redirect_uri: args.redirectUri,
+        response_type: "code",
+        scope: "openid email profile",
+        state,
+        access_type: "online",
+        prompt: "select_account",
+      });
+      return { configured: true, url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` };
+    },
+  }),
+
+  googleAuthCallback: defineAction({
+    description: "Completes Google sign-in: validates the one-time state, exchanges the authorization code with Google, reads the Google-verified identity and signs the person in, creating their KYVA account (client) on first use.",
+    request: z.object({
+      code: z.string().trim().min(10).max(2000),
+      state: z.string().trim().min(10).max(200),
+      redirectUri: z.string().trim().url().max(500),
+    }),
+    response: z.object({ user: userShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      const g = await googleClient(db);
+      if (!g.configured) throw new Error("El acceso con Google aún no está configurado por el propietario.");
+      // One-time CSRF state, valid for 10 minutes, consumed on use.
+      const expectedState = await getSetting(db, "google_oauth_state");
+      const stateAt = Number(await getSetting(db, "google_oauth_state_at") || 0);
+      await setSetting(db, "google_oauth_state", "");
+      await setSetting(db, "google_oauth_state_at", "0");
+      if (!expectedState || expectedState !== args.state || Date.now() - stateAt > 10 * 60_000) {
+        throw new Error("La sesión de Google expiró o no es válida. Inténtalo de nuevo.");
+      }
+      await enforceRateLimit(db, "platform:google_auth_callback", "google_auth_callback", 120, 60);
+      // Exchange the authorization code for tokens at Google.
+      let tokenJson: { access_token?: string; error?: string };
+      try {
+        const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            code: args.code,
+            client_id: g.clientId,
+            client_secret: g.clientSecret,
+            redirect_uri: args.redirectUri,
+            grant_type: "authorization_code",
+          }).toString(),
+        });
+        tokenJson = (await tokenRes.json()) as { access_token?: string; error?: string };
+      } catch {
+        throw new Error("No se pudo contactar a Google. Inténtalo de nuevo en un momento.");
+      }
+      if (!tokenJson.access_token) throw new Error("Google no autorizó el acceso. Inténtalo de nuevo.");
+      // Read the identity from Google's own userinfo endpoint: the
+      // email only counts when Google itself marks it verified.
+      let info: { email?: string; email_verified?: boolean; name?: string };
+      try {
+        const infoRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+          headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+        });
+        info = (await infoRes.json()) as { email?: string; email_verified?: boolean; name?: string };
+      } catch {
+        throw new Error("No se pudo verificar tu identidad con Google. Inténtalo de nuevo.");
+      }
+      const email = (info.email ?? "").trim().toLowerCase();
+      if (!email || info.email_verified !== true) {
+        throw new Error("Tu cuenta de Google no tiene un correo verificado. Usa otro método de acceso.");
+      }
+      const rows = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
+      let u = rows[0];
+      if (u) {
+        // Google sign-in never bypasses the admin forced-setup lock or
+        // a suspension — the same doors as password sign-in.
+        if (u.mustChangePassword) throw new Error(ADMIN_SETUP_REQUIRED_MSG);
+        if (u.status === "suspended") throw new Error("Esta cuenta está suspendida. Contacta a soporte KYVA.");
+        if (!u.emailVerified) {
+          await db.update(schema.users).set({ emailVerified: true }).where(eq(schema.users.id, u.id));
+          u = { ...u, emailVerified: true };
+        }
+      } else {
+        // First Google sign-in creates the account. Its password is a
+        // random secret nobody knows (hashed like any other), so the
+        // account is reachable through Google or a future password set
+        // by its owner — never through a guessable default.
+        const [created] = await db
+          .insert(schema.users)
+          .values({
+            name: (info.name ?? "").trim().slice(0, 80) || email.split("@")[0]!,
+            email,
+            passwordHash: await hashPassword(randomToken(24)),
+            accountType: "client",
+            emailVerified: true,
+          })
+          .returning();
+        u = created!;
+      }
+      await logSecurityEvent(db, email, "login_ok");
+      ctx.invalidateQueries();
+      return { user: toUser(u) };
+    },
+  }),
+
+  adminGetGoogleAuth: defineAction({
+    description: "Admin reads the Google sign-in configuration state: whether it is on and which client id is saved. The client secret is never returned.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({ configured: z.boolean(), clientId: z.string(), secretSet: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const g = await googleClient(db);
+      return { configured: g.configured, clientId: g.clientId, secretSet: g.clientSecret !== "" };
+    },
+  }),
+
+  adminSetGoogleAuth: defineAction({
+    description: "Admin saves (or clears, with empty fields) the owner's Google Cloud OAuth client id + secret, turning Google sign-in on or off. The secret is stored write-only and never returned by any action.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      clientId: z.string().trim().max(200),
+      clientSecret: z.string().trim().max(200),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      await enforceRateLimit(db, `user:${args.adminId}`, "admin_google_auth", 10, 60);
+      if (args.clientId === "" && args.clientSecret === "") {
+        await setSetting(db, "google_client_id", "");
+        await setSetting(db, "google_client_secret", "");
+        ctx.invalidateQueries();
+        return { ok: true as const };
+      }
+      if (!args.clientId.endsWith(".apps.googleusercontent.com")) {
+        throw new Error("Ese Client ID no parece de Google Cloud: debe terminar en .apps.googleusercontent.com.");
+      }
+      if (args.clientSecret.length < 10) {
+        throw new Error("El Client Secret parece incompleto. Copia el valor completo desde Google Cloud.");
+      }
+      await setSetting(db, "google_client_id", args.clientId);
+      await setSetting(db, "google_client_secret", args.clientSecret);
+      await notify(db, args.adminId, "security", "El inicio de sesión con Google quedó configurado y activo en KYVA.");
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 

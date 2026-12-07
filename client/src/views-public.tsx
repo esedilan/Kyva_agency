@@ -2356,16 +2356,28 @@ function GoogleMark() {
 }
 
 /**
- * "Continue with Google" entry point. Google sign-in runs through
- * Google's OAuth consent flow, which needs the owner's Google Cloud
- * client configured at deployment; until then the button reports that
- * state honestly instead of simulating a Google sign-in.
+ * "Continue with Google" entry point: asks the server for Google's
+ * OAuth consent URL (issued only when the owner has saved his Google
+ * Cloud client in KYVA ADMIN) and opens it in a new tab; Google
+ * redirects back to this page with a one-time code that App exchanges
+ * for the KYVA session. Until the client is configured the button
+ * reports that state honestly instead of simulating a Google sign-in.
  */
 function GoogleSignInButton() {
   const [note, setNote] = useState("");
-  const check = useMutation({
-    mutationFn: async () => await api.googleAuthStatus({}),
-    onSuccess: (r) => { if (!r.configured) setNote(t("google.note")); },
+  const start = useMutation({
+    mutationFn: async () =>
+      await api.googleAuthStart({
+        redirectUri: `${window.location.origin}${window.location.pathname}`,
+      }),
+    onSuccess: (r) => {
+      if (!r.configured || !r.url) {
+        setNote(t("google.note"));
+        return;
+      }
+      window.open(r.url, "_blank", "noopener");
+      setNote(t("google.opened"));
+    },
     onError: () => setNote(t("google.note")),
   });
   return (
@@ -2377,8 +2389,8 @@ function GoogleSignInButton() {
       </div>
       <button
         type="button"
-        disabled={check.isPending}
-        onClick={() => check.mutate()}
+        disabled={start.isPending}
+        onClick={() => start.mutate()}
         className="mt-3 flex w-full items-center justify-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] py-3 text-sm font-bold text-[var(--text)] shadow-[0_2px_10px_rgba(16,24,32,0.06)] transition hover:bg-[var(--surface-2)] active:scale-[0.99] disabled:opacity-60"
       >
         <GoogleMark /> {t("google.cta")}
@@ -2395,27 +2407,7 @@ export function Login({ shell }: { shell: Shell }) {
   const login = useMutation({
     mutationFn: async (creds: { email: string; password: string }) => await api.login(creds),
     onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "dashboard" }); },
-    onError: (e) => {
-      const msg = e instanceof Error ? e.message : "No se pudo iniciar sesión.";
-      setError(msg);
-      // The server reports the locked admin account (no password set
-      // yet) with a dedicated message: surface the setup form for it.
-      if (msg.includes("aún no tiene una contraseña propia")) setShowSetup(true);
-    },
-  });
-  const demo = (em: string) => { setError(""); login.mutate({ email: em, password: "kyva1234" }); };
-  // One-time admin setup: the KYVA ADMIN account has no default password.
-  // Its owner sets the first strong password here; the server only
-  // accepts it while the account is in forced-setup state.
-  const [showSetup, setShowSetup] = useState(false);
-  const [setupEmail, setSetupEmail] = useState("");
-  const [setupPw, setSetupPw] = useState("");
-  const [setupPw2, setSetupPw2] = useState("");
-  const [setupError, setSetupError] = useState("");
-  const setup = useMutation({
-    mutationFn: async () => await api.setupAdminPassword({ email: setupEmail, newPassword: setupPw }),
-    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "admin" }); },
-    onError: (e) => setSetupError(e instanceof Error ? e.message : "No se pudo establecer la contraseña."),
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo iniciar sesión."),
   });
   return (
     <AuthShell title={t("auth.loginTitle")} subtitle={t("auth.loginSub")}>
@@ -2441,53 +2433,91 @@ export function Login({ shell }: { shell: Shell }) {
         {t("auth.noAccount")}{" "}
         <button type="button" onClick={() => shell.go({ name: "register" })} className="font-bold text-[var(--accent)]">{t("auth.registerFree")}</button>
       </p>
-      <div className="mt-6 border-t border-[var(--border)] pt-5">
-        <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">Acceso rápido de demostración</p>
-        <div className="mt-3 grid gap-2">
-          <button type="button" disabled={login.isPending} onClick={() => demo("demo.cliente@kyva.agency")} className="rounded-lg bg-[var(--surface-2)] px-3 py-2.5 text-sm font-bold text-[var(--text)]">Entrar como cliente demo (Dilan)</button>
-          <button type="button" disabled={login.isPending} onClick={() => demo("demo.pro@kyva.agency")} className="rounded-lg bg-[var(--surface-2)] px-3 py-2.5 text-sm font-bold text-[var(--text)]">Entrar como profesional demo (Dilan)</button>
-        </div>
-        <p className="mt-2 text-xs text-[var(--faint)]">Cuentas de demostración con contraseña kyva1234. La cuenta de KYVA ADMIN no tiene contraseña por defecto: su dueño establece la suya propia.</p>
-      </div>
-      <div className="mt-5 border-t border-[var(--border)] pt-5">
-        {!showSetup ? (
-          <button type="button" onClick={() => { setShowSetup(true); setSetupEmail("admin@kyva.agency"); }} className="w-full rounded-lg border border-[var(--border)] px-3 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)]">
-            Soy el administrador: establecer mi contraseña
+    </AuthShell>
+  );
+}
+
+/**
+ * The administrator's own door, served on the /admin route and nowhere
+ * else in the public site. Two states, both owner-only: while the
+ * account has no password, an activation form (private one-time code +
+ * the owner's new strong password); afterwards, a sign-in with the
+ * unique username dilan.admin. No demo access, no public claim form.
+ */
+export function AdminLogin({ shell }: { shell: Shell }) {
+  const status = useQuery({ queryKey: ["adminAuthStatus"], queryFn: () => api.adminAuthStatus({}) });
+  const [username, setUsername] = useState("dilan.admin");
+  const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [newPw2, setNewPw2] = useState("");
+  const [error, setError] = useState("");
+  const signIn = useMutation({
+    mutationFn: async () => await api.adminLogin({ username, password }),
+    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "admin" }); },
+    onError: (e) => setError(e instanceof Error ? e.message : t("adminlogin.error")),
+  });
+  const activate = useMutation({
+    mutationFn: async () => await api.adminActivate({ code, newPassword: newPw }),
+    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "admin" }); },
+    onError: (e) => setError(e instanceof Error ? e.message : t("adminlogin.error")),
+  });
+  const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
+  const labelCls = "text-sm font-bold text-[var(--text)]";
+  return (
+    <AuthShell title={t("adminlogin.title")} subtitle={t("adminlogin.sub")}>
+      {status.isPending ? (
+        <p className="mt-6 text-sm text-[var(--dim)]">{t("adminlogin.loading")}</p>
+      ) : status.data?.activationRequired ? (
+        <form
+          className="mt-6 grid gap-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (newPw.length < 12) { setError(t("adminlogin.pwShort")); return; }
+            if (newPw !== newPw2) { setError(t("adminlogin.pwMismatch")); return; }
+            setError("");
+            activate.mutate();
+          }}
+        >
+          <p className="rounded-lg bg-[var(--amber-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--amber)]" role="status">
+            {t("adminlogin.activationNote")}
+          </p>
+          <div>
+            <label htmlFor="admin-code" className={labelCls}>{t("adminlogin.code")}</label>
+            <input id="admin-code" {...FIELDS.adminActivate.code} autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} className={inputCls} placeholder="KYVA-______-______-______-______" />
+          </div>
+          <div>
+            <label htmlFor="admin-newpw" className={labelCls}>{t("adminlogin.newPw")}</label>
+            <input id="admin-newpw" {...FIELDS.adminActivate.newPassword} type="password" autoComplete="new-password" value={newPw} onChange={(e) => setNewPw(e.target.value)} className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="admin-newpw2" className={labelCls}>{t("adminlogin.newPw2")}</label>
+            <input id="admin-newpw2" type="password" autoComplete="new-password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)} className={inputCls} />
+          </div>
+          {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+          <button type="submit" disabled={activate.isPending} className="rounded-xl bg-[var(--navy)] py-3 text-sm font-bold text-white transition hover:opacity-90">
+            {activate.isPending ? t("adminlogin.activating") : t("adminlogin.activate")}
           </button>
-        ) : (
-          <form
-            className="grid gap-3"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (setupPw.length < 12) { setSetupError("La contraseña de administrador debe tener al menos 12 caracteres."); return; }
-              if (setupPw !== setupPw2) { setSetupError("Las contraseñas no coinciden."); return; }
-              setSetupError("");
-              setup.mutate();
-            }}
-          >
-            <p className="text-sm font-extrabold text-[var(--text)]">Configuración inicial de KYVA ADMIN</p>
-            <p className="text-xs leading-relaxed text-[var(--dim)]">
-              La cuenta administradora quedó sin contraseña por defecto: la anterior, conocida, fue eliminada. Establece aquí una contraseña nueva y fuerte (mínimo 12 caracteres, una frase que solo tú sepas). Este formulario solo funciona una vez, mientras la cuenta siga pendiente de configuración.
-            </p>
-            <div>
-              <label htmlFor="setup-email" className="text-sm font-bold text-[var(--text)]">Correo de administrador</label>
-              <input id="setup-email" {...FIELDS.setupAdminPassword.email} type="email" autoComplete="email" value={setupEmail} onChange={(e) => setSetupEmail(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
-            </div>
-            <div>
-              <label htmlFor="setup-pass" className="text-sm font-bold text-[var(--text)]">Contraseña nueva</label>
-              <input id="setup-pass" {...FIELDS.setupAdminPassword.newPassword} type="password" autoComplete="new-password" value={setupPw} onChange={(e) => setSetupPw(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
-            </div>
-            <div>
-              <label htmlFor="setup-pass2" className="text-sm font-bold text-[var(--text)]">Confirma tu contraseña</label>
-              <input id="setup-pass2" type="password" autoComplete="new-password" value={setupPw2} onChange={(e) => setSetupPw2(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
-            </div>
-            {setupError && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{setupError}</p>}
-            <button type="submit" disabled={setup.isPending} className="rounded-xl bg-[var(--navy)] py-3 text-sm font-bold text-white transition hover:opacity-90">
-              {setup.isPending ? "Estableciendo…" : "Establecer contraseña y entrar a KYVA ADMIN"}
-            </button>
-          </form>
-        )}
-      </div>
+        </form>
+      ) : (
+        <form
+          className="mt-6 grid gap-4"
+          onSubmit={(e) => { e.preventDefault(); setError(""); signIn.mutate(); }}
+        >
+          <div>
+            <label htmlFor="admin-username" className={labelCls}>{t("adminlogin.username")}</label>
+            <input id="admin-username" {...FIELDS.adminLogin.username} autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="admin-password" className={labelCls}>{t("auth.password")}</label>
+            <input id="admin-password" {...FIELDS.adminLogin.password} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className={inputCls} />
+          </div>
+          {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+          <button type="submit" disabled={signIn.isPending} className="rounded-xl bg-[var(--navy)] py-3 text-sm font-bold text-white transition hover:opacity-90">
+            {signIn.isPending ? t("auth.loggingIn") : t("adminlogin.enter")}
+          </button>
+        </form>
+      )}
     </AuthShell>
   );
 }

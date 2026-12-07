@@ -71,6 +71,20 @@
       "when": 1796684635597,
       "tag": "0010_provider_settlement_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796686871970,
+      "tag": "0011_app_settings_google_oauth",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796687118484,
+      "tag": "0012_admin_owner_only_lock_demo_accounts",
+      "breakpoints": true
     }
   ]
 }

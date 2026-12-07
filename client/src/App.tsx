@@ -18,7 +18,7 @@ import { Avatar, Logo, fmtDate, type SessionUser } from "./ui";
 import { getLang, setLang as setLangModule, t, type Lang, type ThemePref } from "./i18n";
 import { LanguageToggle, ThemeToggle, applyTheme, loadThemePref } from "./appearance";
 import {
-Explore, Help, Landing, Login, Plans, ProfessionalPage, Register,
+AdminLogin, Explore, Help, Landing, Login, Plans, ProfessionalPage, Register,
 RequestDetail, RequestsBoard, SupportPage,
 } from "./views-public";
 import {
@@ -242,7 +242,16 @@ function RoleSwitchModal({
 
 export function App() {
   const qc = useQueryClient();
-  const [route, setRoute] = useState<Route>({ name: "home" });
+  // The administrator's door lives on the /admin path (the deployed
+  // site serves this same app there): landing on it opens the special
+  // admin sign-in, never the public one.
+  const [route, setRoute] = useState<Route>(() => {
+    try {
+      const path = window.location.pathname.replace(/\/+$/, "");
+      if (path === "/admin" || path.endsWith("/admin")) return { name: "admin-login" };
+    } catch { /* noop */ }
+    return { name: "home" };
+  });
   const [mode, setMode] = useState<"client" | "professional">("client");
   const [theme, setThemeState] = useState<ThemePref>(() => loadThemePref());
   const [lang, setLangState] = useState<Lang>(() => getLang());
@@ -254,6 +263,7 @@ export function App() {
     }
   });
   const [menuOpen, setMenuOpen] = useState(false);
+  const [googleError, setGoogleError] = useState("");
   const prefsSyncedFor = useRef(0);
 
   // The account hub closes with Escape, like a native sheet.
@@ -476,6 +486,38 @@ export function App() {
     [qc],
   );
 
+  // Google sign-in return: Google redirects back to this page with
+  // ?code&state after consent. Exchange the code once for a KYVA
+  // session, then scrub the credentials out of the address bar.
+  const googleHandled = useRef(false);
+  useEffect(() => {
+    if (googleHandled.current) return;
+    let params: URLSearchParams;
+    try {
+      params = new URLSearchParams(window.location.search);
+    } catch {
+      return;
+    }
+    const code = params.get("code");
+    const state = params.get("state");
+    if (!code || !state) return;
+    googleHandled.current = true;
+    try {
+      window.history.replaceState({}, "", window.location.pathname);
+    } catch { /* noop */ }
+    api
+      .googleAuthCallback({
+        code,
+        state,
+        redirectUri: `${window.location.origin}${window.location.pathname}`,
+      })
+      .then((r) => {
+        setUser(r.user);
+        go({ name: "dashboard" });
+      })
+      .catch(() => setGoogleError(t("google.error")));
+  }, [setUser, go]);
+
   const requireAuth = useCallback(() => {
     if (user) return true;
     go({ name: "login" });
@@ -593,6 +635,19 @@ export function App() {
           style={{ transform: "scaleX(0)" }}
         />
       </div>
+      {googleError && (
+        <div className="fixed inset-x-0 top-3 z-[70] mx-auto flex w-fit max-w-[92vw] items-center gap-3 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-bold text-[var(--red)] shadow-[0_16px_40px_rgba(16,24,32,0.25)]" role="alert">
+          <span>{googleError}</span>
+          <button
+            type="button"
+            onClick={() => setGoogleError("")}
+            aria-label={lang === "es" ? "Cerrar aviso" : "Dismiss notice"}
+            className="rounded-full px-1.5 text-base leading-none"
+          >
+            ✕
+          </button>
+        </div>
+      )}
       <header
         ref={headerRef}
         className={`site-header sticky top-0 z-40 border-b pt-safe backdrop-blur-[22px] backdrop-saturate-[1.7] ${scrolled ? "border-[var(--border)] bg-[var(--glass-bg-strong)] shadow-[0_16px_40px_rgba(16,24,32,0.17)]" : "border-[var(--glass-border)] bg-[var(--glass-bg)] shadow-[0_6px_24px_rgba(16,24,32,0.06)]"}`}
@@ -817,7 +872,8 @@ export function App() {
         {route.name === "profileEdit" && (user ? <ProfileEdit shell={shell} /> : <Login shell={shell} />)}
         {route.name === "verification" && (user ? <Verification shell={shell} /> : <Login shell={shell} />)}
         {route.name === "account" && (user ? <Account shell={shell} /> : <Login shell={shell} />)}
-        {route.name === "admin" && (user ? <Admin shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "admin-login" && <AdminLogin shell={shell} />}
+        {route.name === "admin" && (user ? <Admin shell={shell} /> : <AdminLogin shell={shell} />)}
       </main>
 
       <footer className="border-t border-[var(--border)] bg-[var(--navy)] text-white">

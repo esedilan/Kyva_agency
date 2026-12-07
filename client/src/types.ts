@@ -15,6 +15,7 @@ export type Route =
   | { name: "support" }
   | { name: "help" }
   | { name: "login" }
+  | { name: "admin-login" }
   | { name: "register" }
   | { name: "dashboard" }
   | { name: "chat"; conversationId?: number }

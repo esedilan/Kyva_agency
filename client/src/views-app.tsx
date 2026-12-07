@@ -2233,6 +2233,108 @@ export function Account({ shell }: { shell: Shell }) {
 
 // ---------------- KYVA ADMIN ----------------
 
+// ---------------- KYVA ADMIN · Google sign-in configuration ----------------
+// The owner pastes his Google Cloud OAuth client here; the server stores
+// it (the secret is write-only and never comes back) and Google sign-in
+// turns on everywhere. The redirect URI the owner must authorize in
+// Google Cloud is this site's own public address.
+
+function AdminGooglePanel({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const cfg = useQuery({ queryKey: ["adminGoogle", adminId], queryFn: () => api.adminGetGoogleAuth({ adminId }) });
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  const save = useMutation({
+    mutationFn: async (args: { clientId: string; clientSecret: string }) => await api.adminSetGoogleAuth({ adminId, clientId: args.clientId, clientSecret: args.clientSecret }),
+    onSuccess: () => {
+      setMsg(t("google.saved"));
+      setErr("");
+      setClientSecret("");
+      qc.invalidateQueries({ queryKey: ["adminGoogle", adminId] });
+    },
+    onError: (e) => {
+      setErr(e instanceof Error ? e.message : t("google.saveError"));
+      setMsg("");
+    },
+  });
+  const configured = cfg.data?.configured ?? false;
+  return (
+    <section aria-labelledby="adm-google-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 id="adm-google-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+        <ShieldCheck size={20} className="text-[var(--accent)]" aria-hidden="true" /> {t("google.adminTitle")}
+      </h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("google.adminBody")}</p>
+      <p className={`mt-3 rounded-lg px-3 py-2.5 text-xs font-bold ${configured ? "bg-[var(--green-soft)] text-[var(--green)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`} role="status">
+        {cfg.isPending ? t("google.loading") : configured ? t("google.configured") : t("google.notConfigured")}
+      </p>
+      {configured && cfg.data && (
+        <p className="mt-2 break-all text-xs font-semibold text-[var(--dim)]">
+          Client ID: <span className="text-[var(--text)]">{cfg.data.clientId}</span>
+        </p>
+      )}
+      <form
+        className="mt-4 grid gap-3 sm:grid-cols-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setMsg("");
+          setErr("");
+          save.mutate({ clientId: clientId.trim(), clientSecret: clientSecret.trim() });
+        }}
+      >
+        <div>
+          <label className={labelCls} htmlFor="google-client-id">{t("google.clientId")}</label>
+          <input
+            id="google-client-id"
+            className={inputCls}
+            {...FIELDS.adminSetGoogleAuth.clientId}
+            value={clientId}
+            onChange={(e) => setClientId(e.target.value)}
+            placeholder="….apps.googleusercontent.com"
+            autoComplete="off"
+          />
+        </div>
+        <div>
+          <label className={labelCls} htmlFor="google-client-secret">{t("google.clientSecret")}</label>
+          <input
+            id="google-client-secret"
+            className={inputCls}
+            {...FIELDS.adminSetGoogleAuth.clientSecret}
+            type="password"
+            value={clientSecret}
+            onChange={(e) => setClientSecret(e.target.value)}
+            placeholder="GOCSPX-…"
+            autoComplete="off"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5 sm:col-span-2">
+          <button
+            type="submit"
+            disabled={save.isPending || !clientId.trim() || !clientSecret.trim()}
+            className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+          >
+            {t("google.save")}
+          </button>
+          {configured && (
+            <button
+              type="button"
+              disabled={save.isPending}
+              onClick={() => { setMsg(""); setErr(""); save.mutate({ clientId: "", clientSecret: "" }); }}
+              className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)] disabled:opacity-50"
+            >
+              {t("google.clear")}
+            </button>
+          )}
+        </div>
+      </form>
+      <p className="mt-3 text-xs leading-relaxed text-[var(--faint)]">{t("google.redirectHint")}</p>
+      {msg && <p className="mt-2.5 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-xs font-bold text-[var(--green)]" role="status">{msg}</p>}
+      {err && <p className="mt-2.5 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-xs font-bold text-[var(--red)]" role="alert">{err}</p>}
+    </section>
+  );
+}
+
 export function Admin({ shell }: { shell: Shell }) {
   const adminId = shell.user!.id;
   const qc = useQueryClient();
@@ -2345,6 +2447,8 @@ export function Admin({ shell }: { shell: Shell }) {
           {data.data.security.adminPasswordPending ? t("adminsec.adminPwPending") : t("adminsec.adminPwOk")}
         </p>
       </section>
+
+      <AdminGooglePanel adminId={adminId} />
 
       {/* KYVA SUPPORT — sponsorships, collaborations and donations
           supervision: only entries the admin activates appear on the
