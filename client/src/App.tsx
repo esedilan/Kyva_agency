@@ -1163,7 +1163,7 @@ export function App() {
         {route.name === "superadmin" && (user?.isSuperAdmin ? <SuperAdmin shell={shell} /> : <SuperAdminLogin shell={shell} />)}
       </main>
 
-      <footer className="border-t border-[var(--border)] bg-[var(--navy)] text-white">
+      <footer className="border-t border-[var(--border)] bg-[var(--navy)] pb-28 text-white lg:pb-0">
         <div className="mx-auto grid max-w-6xl gap-8 px-4 py-10 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <Logo light />

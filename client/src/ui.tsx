@@ -38,6 +38,19 @@ export const fmtDate = (iso: string) =>
 export const fmtDateTime = (iso: string) =>
   new Date(iso).toLocaleString(locale(), { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 
+// Los cambios de contenido dentro de una ruta (paso de asistente, pantalla de
+// éxito) deben devolver al lector arriba: el botón de enviar vive abajo, así
+// que sin esto el lector queda mirando el pie tras cada avance. Los cambios
+// de ruta ya lo hacen con la escalera de scroll del shell; esta es la misma
+// regla para los cambios dentro de una ruta. `top` se lee por ref porque la
+// identidad del objeto shell cambia con cada refetch de sesión y jamás debe
+// disparar el efecto.
+export function useTopOnSwap(top: () => void, deps: unknown[]) {
+  const topRef = useRef(top);
+  topRef.current = top;
+  useEffect(() => { topRef.current(); }, deps);
+}
+
 /**
  * Official KYVA AGENCY wordmark, following the brand owner's logo: just
  * "KYVΛ" in bold with the peak-A (Λ) as the final letter and "AGENCY"

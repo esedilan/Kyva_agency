@@ -12,7 +12,7 @@ import type { Shell } from "./types";
 import {
 Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, LevelBadge, Logo, PasswordChecklist, PasswordField, ShareButtons, availabilityInfo, modalityLabel,
 ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel, passwordMeetsPolicy,
-VerifiedBadges, fmtDate, money, moneyShort, useParallax, COUNTRIES, placeLabel, type Profile
+VerifiedBadges, fmtDate, money, moneyShort, useParallax, useTopOnSwap, COUNTRIES, placeLabel, type Profile
 } from "./ui";
 import { categoryImage, heroPros, phone3d, shield3d } from "./catimg";
 import { cmsHidden, cmsImage, cmsText } from "./cms";
@@ -3827,6 +3827,8 @@ export function ForgotPassword({ shell }: { shell: Shell }) {
   const [confirmPw, setConfirmPw] = useState("");
   const [resetError, setResetError] = useState("");
   const [done, setDone] = useState(false);
+  useTopOnSwap(shell.top, [step]);
+  useTopOnSwap(shell.top, [done]);
   const request = useMutation({
     mutationFn: async (addr: string) => await api.requestPasswordReset({ email: addr }),
     onSuccess: () => { setStep(2); setVerifyError(""); },
@@ -4294,6 +4296,7 @@ export function SupportPage({ shell: _shell }: { shell: Shell }) {
   const [website, setWebsite] = useState("");
   const [error, setError] = useState("");
   const [done, setDone] = useState<{ reference: string } | null>(null);
+  useTopOnSwap(_shell.top, [done]);
 
   const priceFor = (id: string) => info.data?.tiers.find((x) => x.id === id)?.priceMxn ?? TIER_FALLBACK[id] ?? 0;
   const scrollToForm = () => formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -4678,6 +4681,7 @@ export function ContactPage({ shell }: { shell: Shell }) {
   const [website, setWebsite] = useState("");
   const [error, setError] = useState("");
   const [done, setDone] = useState<{ delivered: boolean } | null>(null);
+  useTopOnSwap(shell.top, [done]);
   const [round, setRound] = useState(0);
   const mountedAt = useRef(Date.now());
   const prefilled = useRef(false);

@@ -13,7 +13,7 @@ import { api, type ApiResponse } from "./api";
 import type { Shell } from "./types";
 import {
 Avatar, Chip, EmptyState, FIELDS, LevelBadge, PasswordChecklist, PasswordField, RatingSummary, ShareButtons, Stars, VerifiedBadges,
-contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort,
+contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort, useTopOnSwap,
 passwordMeetsPolicy, proposalStatus, urgencyLabel, COUNTRIES,
 } from "./ui";
 import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody, rewrapChatKeyBackup } from "./e2ee";
@@ -49,6 +49,8 @@ export function PublishRequest({ shell }: { shell: Shell }) {
     location: "", country: "México", modality: "ambos" as "presencial" | "remoto" | "ambos",
     urgency: "media" as "baja" | "media" | "alta", desiredDate: "",
   });
+  useTopOnSwap(shell.top, [step]);
+  useTopOnSwap(shell.top, [done]);
 
   const create = useMutation({
     mutationFn: async () =>
@@ -4909,6 +4911,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   const [mpMethod, setMpMethod] = useState<"card" | "account" | "oxxo">("card");
   const [mpTicket, setMpTicket] = useState<{ mpPaymentId: number; reference: string; oxxoTicket: string; expiresAt: string; amountMxn: number } | null>(null);
   const mpStatus = useQuery({ queryKey: ["mpStatus"], queryFn: () => api.mpStatus({}) });
+  useTopOnSwap(shell.top, [done, pendingVerif, mpTicket]);
 
   const payContract = useMutation({
     mutationFn: async () =>
