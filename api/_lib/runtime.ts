@@ -10,8 +10,13 @@
 //     DATABASE_AUTH_TOKEN. That database is persistent — it survives
 //     deploys and function restarts, unlike the function's filesystem.
 //     The drizzle migrations are applied once, in order, on first use
-//     (tracked in kyva_migrations), and IMMEDIATELY after them — still
-//     inside the same first-use initialization, before any action is
+//     (tracked in kyva_migrations). Right after them, a schema-
+//     convergence pass (repairSchemaDrift below) compares the ACTUAL
+//     schema against every table/index/column the bundle promises and
+//     applies any missing DDL directly — the migration record alone
+//     proved it can claim objects the schema never received, and no
+//     name-based check can see that. Then — still inside the same
+//     first-use initialization, before any action is
 //     dispatched — the full catalog is seeded: the 15 categories, the
 //     starter professionals, the three showcase profiles and the
 //     locked KYVA ADMIN account (ensureCatalogSeed in
@@ -62,6 +67,138 @@ function databaseUrl(): string {
   // file lives in /tmp and is EPHEMERAL — production must set
   // DATABASE_URL to the owner's Turso database (see DEPLOY-VERCEL.md).
   return process.env.VERCEL ? "file:/tmp/kyva-agency.db" : "file:./kyva-local.db";
+}
+
+// ---------- boot-time schema convergence (actual-schema repair) ----------
+// The second half of the 2026-12-07 incident, found on 2026-12-07
+// 22:39 CST: even with the bundle fixed and deployed, production kept
+// showing an empty marketplace. The migration applier and the guard
+// below both key on NAMES — the bundle's list, the manifest's list and
+// kyva_migrations' records — and all three can agree while the REAL
+// schema diverges: a migration file that grows after an earlier,
+// shorter version of it was already recorded under the same name is
+// never re-applied, so the record claims columns and tables the schema
+// does not have. Every full select then throws ("no such column:
+// referral_code"), the seed dies at its first user lookup, and the
+// client renders honest empty states over a full database.
+//
+// This pass therefore ignores the record entirely and converges the
+// ACTUAL schema: it derives every table, index and added column the
+// bundle's migrations promise, checks each one against sqlite_master /
+// PRAGMA table_info, and applies the DDL of anything missing, in
+// bundle order. Data statements (INSERT / UPDATE) are NEVER replayed —
+// only CREATE / ALTER DDL, whose "already exists / duplicate column"
+// errors are the proof the object was already there. Repairs are
+// logged loudly; a repair that fails with any other error is logged
+// and the boot continues (the admin diagnostics surface it) rather
+// than bricking the site.
+
+type DdlExpectation =
+  | { kind: "table"; name: string; statement: string }
+  | { kind: "index"; name: string; statement: string }
+  | { kind: "column"; table: string; column: string; statement: string };
+
+function ddlExpectations(): DdlExpectation[] {
+  const out: DdlExpectation[] = [];
+  for (const migration of MIGRATIONS) {
+    for (const raw of migration.sql.split("--> statement-breakpoint")) {
+      const s = raw.trim();
+      if (!s) continue;
+      const drop = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?[`"]?(\w+)[`"]?/i.exec(s);
+      if (drop) {
+        // A table created by an earlier migration and dropped later
+        // (0001's `entries`, dropped by 0002) must never be "repaired"
+        // back into existence.
+        for (let i = out.length - 1; i >= 0; i--) {
+          const e = out[i]!;
+          if (e.kind === "table" && e.name === drop[1]) out.splice(i, 1);
+        }
+        continue;
+      }
+      const table = /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"]?(\w+)[`"]?/i.exec(s);
+      if (table) {
+        out.push({ kind: "table", name: table[1]!, statement: s });
+        continue;
+      }
+      const index = /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"]?(\w+)[`"]?/i.exec(s);
+      if (index) {
+        out.push({ kind: "index", name: index[1]!, statement: s });
+        continue;
+      }
+      const column = /^ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/i.exec(s);
+      if (column) {
+        out.push({ kind: "column", table: column[1]!, column: column[2]!, statement: s });
+        continue;
+      }
+    }
+  }
+  return out;
+}
+
+async function repairSchemaDrift(client: Client): Promise<void> {
+  const expectations = ddlExpectations();
+  const masterRows = await client.execute(
+    "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')",
+  );
+  const existing = new Set(masterRows.rows.map((r) => `${String(r.type)}:${String(r.name)}`));
+  const columnCache = new Map<string, Set<string>>();
+  const columnsOf = async (table: string): Promise<Set<string>> => {
+    const cached = columnCache.get(table);
+    if (cached) return cached;
+    const rows = await client.execute(`PRAGMA table_info(${table})`);
+    const cols = new Set(rows.rows.map((r) => String(r.name)));
+    columnCache.set(table, cols);
+    return cols;
+  };
+
+  const repairs: string[] = [];
+  const failures: string[] = [];
+  for (const e of expectations) {
+    let missing = false;
+    let label = "";
+    if (e.kind === "table") {
+      label = `table ${e.name}`;
+      missing = !existing.has(`table:${e.name}`);
+    } else if (e.kind === "index") {
+      label = `index ${e.name}`;
+      missing = !existing.has(`index:${e.name}`);
+    } else {
+      label = `column ${e.table}.${e.column}`;
+      if (!existing.has(`table:${e.table}`)) continue; // its CREATE above handles the base shape; its own ADD COLUMNs follow in order
+      missing = !(await columnsOf(e.table)).has(e.column);
+    }
+    if (!missing) continue;
+    try {
+      await client.execute(e.statement);
+      repairs.push(label);
+      if (e.kind === "table") existing.add(`table:${e.name}`);
+      if (e.kind === "index") existing.add(`index:${e.name}`);
+      if (e.kind === "column") columnCache.delete(e.table);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/already exists|duplicate column/i.test(message)) continue; // raced into place — that is the goal state
+      failures.push(`${label}: ${message}`);
+    }
+  }
+
+  if (repairs.length > 0 || failures.length > 0) {
+    console.error("");
+    console.error("================================================================");
+    console.error("  KYVA SCHEMA CONVERGENCE — THE REAL SCHEMA DIVERGED FROM ITS RECORD");
+    console.error("================================================================");
+    for (const r of repairs) console.error(`  repaired: ${r}`);
+    for (const f of failures) console.error(`  FAILED:   ${f}`);
+    console.error("");
+    console.error("  kyva_migrations claimed these objects were applied but the");
+    console.error("  actual schema did not have them. Missing DDL has been applied");
+    console.error("  directly; data statements are never replayed.");
+    console.error("================================================================");
+    console.error("");
+    return;
+  }
+  console.log(
+    `kyva: schema convergence OK — the actual schema holds all ${expectations.length} tables, indexes and columns the bundle promises.`,
+  );
 }
 
 // ---------- startup migration-coverage guard ----------
@@ -248,6 +385,12 @@ async function initDatabase(): Promise<{ client: Client; db: Db }> {
       args: [migration.name, Date.now()],
     });
   }
+
+  // Converge the ACTUAL schema before anything reads it: the record
+  // above can claim migrations the schema never received (a migration
+  // file that grew after being recorded under the same name), and
+  // only this pass looks at the schema itself.
+  await repairSchemaDrift(client);
 
   // Second line of defense (see verifyMigrationCoverage above): prove
   // at every cold start that the bundle matches the independent

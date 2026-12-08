@@ -3356,6 +3356,98 @@ export function Account({ shell }: { shell: Shell }) {
 // turns on everywhere. The redirect URI the owner must authorize in
 // Google Cloud is this site's own public address.
 
+function AdminDiagnosticsPanel({ adminId }: { adminId: number }) {
+  const diag = useQuery({ queryKey: ["adminDiagnostics", adminId], queryFn: () => api.adminDiagnostics({ adminId }) });
+  const d = diag.data;
+  const seedDate = (iso: string) => {
+    if (!iso) return "";
+    const dt = new Date(iso);
+    return Number.isNaN(dt.getTime()) ? iso : dt.toLocaleString();
+  };
+  return (
+    <section aria-labelledby="adm-diag-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 id="adm-diag-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+        <CheckCircle2 size={20} className="text-[var(--accent)]" aria-hidden="true" /> {t("diag.title")}
+      </h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("diag.body")}</p>
+      {diag.isPending && <p className="mt-3 text-sm font-semibold text-[var(--dim)]">{t("diag.loading")}</p>}
+      {d && (
+        <>
+          <p className="mt-4 text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("diag.counts")}</p>
+          <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+            {([
+              [String(d.counts.users), t("diag.users")],
+              [String(d.counts.profiles), t("diag.profiles")],
+              [String(d.counts.categories), t("diag.categories")],
+              [String(d.counts.services), t("diag.services")],
+              [String(d.counts.openRequests), t("diag.openRequests")],
+              [String(d.counts.contracts), t("diag.contracts")],
+            ] as Array<[string, string]>).map(([value, label]) => (
+              <div key={label} className="rounded-xl bg-[var(--surface-2)] px-3.5 py-3">
+                <p className="text-xl font-extrabold leading-none text-[var(--text)]">{value}</p>
+                <p className="mt-1.5 text-[11px] font-semibold leading-snug text-[var(--faint)]">{label}</p>
+              </div>
+            ))}
+          </div>
+
+          <p className="mt-5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("diag.catalog")}</p>
+          <p className={`mt-2 rounded-lg px-3 py-2.5 text-xs font-bold ${d.missingCatalogProfiles === 0 ? "bg-[var(--green-soft)] text-[var(--green)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`} role="status">
+            {d.missingCatalogProfiles === 0 ? t("diag.catalogOk") : t("diag.catalogMissing")}
+          </p>
+          <ul className="mt-3 grid gap-1.5 sm:grid-cols-2">
+            {d.catalog.map((c) => (
+              <li key={c.email} className="flex items-center gap-2 rounded-lg border border-[var(--border)] px-3 py-2 text-xs font-semibold text-[var(--text)]">
+                {c.profileExists
+                  ? <Check size={14} className="shrink-0 text-[var(--green)]" aria-hidden="true" />
+                  : <TriangleAlert size={14} className="shrink-0 text-[var(--amber)]" aria-hidden="true" />}
+                <span className="min-w-0 flex-1 truncate">{c.name}</span>
+                <span className="shrink-0 text-[var(--faint)]">
+                  {t("diag.account")}: {c.userExists ? "✓" : "✗"} · {t("diag.profile")}: {c.profileExists ? "✓" : "✗"} · {c.serviceCount} {t("diag.servicesCount")}
+                </span>
+              </li>
+            ))}
+          </ul>
+
+          <p className="mt-5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("diag.schema")}</p>
+          {!d.schema.available ? (
+            <p className="mt-2 rounded-lg bg-[var(--surface-2)] px-3 py-2.5 text-xs font-bold text-[var(--dim)]" role="status">{t("diag.schemaUnavailable")}</p>
+          ) : d.schema.missingTables.length === 0 && d.schema.missingColumns.length === 0 ? (
+            <p className="mt-2 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-xs font-bold text-[var(--green)]" role="status">{t("diag.schemaOk")}</p>
+          ) : (
+            <div className="mt-2 rounded-lg bg-[var(--amber-soft)] px-3 py-2.5 text-xs font-bold text-[var(--amber)]" role="status">
+              <p>{t("diag.schemaMissing")}</p>
+              <p className="mt-1 break-words font-mono font-semibold">
+                {[...d.schema.missingTables, ...d.schema.missingColumns].join(" · ")}
+              </p>
+            </div>
+          )}
+
+          <p className="mt-5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("diag.seed")}</p>
+          <div className="mt-2 space-y-1.5 text-sm font-semibold text-[var(--text)]">
+            <p>
+              {t("diag.seedLastOk")}:{" "}
+              <span className="text-[var(--dim)]">{d.seed.lastOkAt ? seedDate(d.seed.lastOkAt) : t("diag.seedNever")}</span>
+            </p>
+            {d.seed.lastCounts && (
+              <p>
+                {t("diag.seedCounts")}: <span className="break-all font-mono text-xs text-[var(--dim)]">{d.seed.lastCounts}</span>
+              </p>
+            )}
+          </div>
+          {d.seed.lastError ? (
+            <div className="mt-2 rounded-lg bg-[var(--amber-soft)] px-3 py-2.5 text-xs font-bold text-[var(--amber)]" role="alert">
+              <p>{t("diag.seedLastError")}{d.seed.lastErrorAt ? ` · ${seedDate(d.seed.lastErrorAt)}` : ""}</p>
+              <p className="mt-1 break-words font-mono font-semibold">{d.seed.lastError}</p>
+            </div>
+          ) : (
+            <p className="mt-2 rounded-lg bg-[var(--surface-2)] px-3 py-2.5 text-xs font-bold text-[var(--dim)]" role="status">{t("diag.seedNoError")}</p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 function AdminGooglePanel({ adminId }: { adminId: number }) {
   const qc = useQueryClient();
   const cfg = useQuery({ queryKey: ["adminGoogle", adminId], queryFn: () => api.adminGetGoogleAuth({ adminId }) });
@@ -3688,6 +3780,8 @@ export function Admin({ shell }: { shell: Shell }) {
           {data.data.security.adminPasswordPending ? t("adminsec.adminPwPending") : t("adminsec.adminPwOk")}
         </p>
       </section>
+
+      <AdminDiagnosticsPanel adminId={adminId} />
 
       <AdminGooglePanel adminId={adminId} />
 

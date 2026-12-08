@@ -5,7 +5,7 @@
 // the owner expressly activates real charges.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import * as schema from "./schema.js";
 
 type Db = ReturnType<Ctx["db"]>;
@@ -1099,7 +1099,66 @@ const CATEGORIES: Array<[string, string, string, string]> = [
   ["Belleza y bienestar", "belleza", "Estilismo, spa y cuidado personal", "flower"],
 ];
 
+// ---------- seed health record (admin-visible diagnostics) ----------
+// The 2026-12-07 empty-marketplace incident was diagnosed blind for
+// hours because a failing seed left no trace anywhere the owner could
+// see. Every seed run now records its outcome in app_settings: the
+// last error (with its timestamp) on failure, and — when a run
+// succeeds after a recorded failure, or for the first time — the
+// success timestamp plus a real counts snapshot. KYVA ADMIN reads
+// these through adminDiagnostics, next to the live counts and the
+// catalog/schema checklists, so the state of the catalog is never a
+// guess again. Recording is best-effort: it must never break the seed.
+
+async function noteSeedFailure(db: Db, err: unknown): Promise<void> {
+  try {
+    const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+    await setSetting(db, "seed_last_error", message);
+    await setSetting(db, "seed_last_error_at", new Date().toISOString());
+  } catch {
+    // Diagnostics never break the seed they describe.
+  }
+}
+
+async function noteSeedSuccess(db: Db): Promise<void> {
+  try {
+    const prevError = await getSetting(db, "seed_last_error");
+    const prevOk = await getSetting(db, "seed_last_ok_at");
+    if (prevError === "" && prevOk !== "") return; // steady state: stay silent
+    const [userRows, profileRows, catRows, reqRows] = await Promise.all([
+      db.select({ id: schema.users.id }).from(schema.users),
+      db.select({ id: schema.profiles.id }).from(schema.profiles),
+      db.select({ id: schema.categories.id }).from(schema.categories),
+      db.select({ id: schema.requests.id }).from(schema.requests),
+    ]);
+    await setSetting(db, "seed_last_error", "");
+    await setSetting(db, "seed_last_ok_at", new Date().toISOString());
+    await setSetting(
+      db,
+      "seed_last_counts",
+      JSON.stringify({
+        users: userRows.length,
+        profiles: profileRows.length,
+        categories: catRows.length,
+        requests: reqRows.length,
+      }),
+    );
+  } catch {
+    // Diagnostics never break the seed they describe.
+  }
+}
+
 async function ensureSeed(db: Db) {
+  try {
+    await seedCatalog(db);
+    await noteSeedSuccess(db);
+  } catch (err) {
+    await noteSeedFailure(db, err);
+    throw err;
+  }
+}
+
+async function seedCatalog(db: Db) {
   // Idempotent PER SECTION, never all-or-nothing: each block checks its
   // own rows by their natural key (category slug / account email) and
   // only inserts what is missing. A first run that died halfway — a
@@ -1302,16 +1361,22 @@ async function ensureSeed(db: Db) {
   ];
 
   for (const c of catalog) {
-    // Keyed by email like the showcase profiles: an existing catalog
-    // account (and whatever profile it owns today) is never duplicated
-    // or overwritten by a re-run.
-    const already = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.email, c.email))
-      .limit(1);
-    if (already.length > 0) continue;
+    // Keyed by PROFILE, not by account — the exact hole the first
+    // repair missed: an interrupted seed run can leave the catalog
+    // ACCOUNT in place with no profile behind it (user inserted, the
+    // function died before the profile insert), and keying the skip
+    // on the account made that state permanent: the marketplace
+    // stayed empty forever while every record claimed success. An
+    // account that already owns a profile is never duplicated or
+    // overwritten; an account without one gets exactly its profile
+    // and services created.
     const uid = await mkUser(c.name, c.email, "professional", c.location);
+    const owned = await db
+      .select()
+      .from(schema.profiles)
+      .where(eq(schema.profiles.userId, uid))
+      .limit(1);
+    if (owned.length > 0) continue;
     const [p] = await db
       .insert(schema.profiles)
       .values({
@@ -1385,8 +1450,10 @@ async function ensureSeed(db: Db) {
 // rule for real sign-ups: a provider who registers in the app still
 // only becomes KYVA VERIFIED by uploading their cédula and getting
 // KYVA ADMIN's approval (enforced in submitVerification /
-// adminReviewVerification). Keyed by email: existing rows are never
-// overwritten, so owner edits in production survive re-runs.
+// adminReviewVerification). Keyed by email + owned profile: existing
+// profiles are never overwritten, so owner edits in production
+// survive re-runs, and an account left profile-less by an interrupted
+// run is repaired instead of skipped.
 
 const SHOWCASE_PROFILES: Array<{
   name: string; email: string; business: string; headline: string; category: string;
@@ -1436,28 +1503,52 @@ const SHOWCASE_PROFILES: Array<{
 ];
 
 async function ensureShowcaseProfiles(db: Db): Promise<{ created: number; present: number }> {
+  try {
+    return await seedShowcaseProfiles(db);
+  } catch (err) {
+    await noteSeedFailure(db, err);
+    throw err;
+  }
+}
+
+async function seedShowcaseProfiles(db: Db): Promise<{ created: number; present: number }> {
   let created = 0;
   for (const s of SHOWCASE_PROFILES) {
     const existing = await db.select().from(schema.users).where(eq(schema.users.email, s.email)).limit(1);
-    if (existing.length > 0) continue;
-    const [u] = await db
-      .insert(schema.users)
-      .values({
-        name: s.name,
-        email: s.email,
-        // Locked sentinel: showcase profiles are marketplace content,
-        // not sign-in accounts — nobody can log in as them.
-        passwordHash: LOCKED_PASSWORD_HASH,
-        accountType: "professional",
-        location: s.location,
-        emailVerified: true,
-        phoneVerified: true,
-      })
-      .returning({ id: schema.users.id });
+    let uid: number;
+    if (existing.length > 0) {
+      // Same repair rule as the starter catalog: an existing account
+      // is only skipped when it actually owns its profile. An account
+      // orphaned by an interrupted seed run gets its profile created
+      // here — the account row itself is never touched.
+      uid = existing[0]!.id;
+      const owned = await db
+        .select()
+        .from(schema.profiles)
+        .where(eq(schema.profiles.userId, uid))
+        .limit(1);
+      if (owned.length > 0) continue;
+    } else {
+      const [u] = await db
+        .insert(schema.users)
+        .values({
+          name: s.name,
+          email: s.email,
+          // Locked sentinel: showcase profiles are marketplace content,
+          // not sign-in accounts — nobody can log in as them.
+          passwordHash: LOCKED_PASSWORD_HASH,
+          accountType: "professional",
+          location: s.location,
+          emailVerified: true,
+          phoneVerified: true,
+        })
+        .returning({ id: schema.users.id });
+      uid = u!.id;
+    }
     const [p] = await db
       .insert(schema.profiles)
       .values({
-        userId: u!.id,
+        userId: uid,
         businessName: s.business,
         headline: s.headline,
         category: s.category,
@@ -1707,6 +1798,76 @@ const supportSubmitResponse = z.object({
   reference: z.string(),
   status: z.string(),
 });
+
+// ---------- admin diagnostics expectations ----------
+// What a healthy KYVA database must contain, stated independently of
+// any migration record: the 12 catalog professionals the seed owns
+// (the demo practice profile, the 8 starter professionals and the 3
+// showcase profiles), every application table, and the columns later
+// migrations added to the original tables — the exact objects whose
+// silent absence emptied the marketplace on 2026-12-07 while every
+// name-based check reported success. adminDiagnostics compares the
+// LIVE database against this list; the Vercel runtime additionally
+// repairs missing DDL at boot (repairSchemaDrift in
+// api/_lib/runtime.ts).
+
+const CATALOG_EXPECTED: Array<{ name: string; email: string }> = [
+  { name: "Dilan Martínez (práctica demo)", email: "demo.pro@kyva.agency" },
+  { name: "Mariana Robles", email: "mariana.robles@catalogo.kyva.agency" },
+  { name: "Jorge Cárdenas", email: "jorge.cardenas@catalogo.kyva.agency" },
+  { name: "Lucía Ferrer", email: "lucia.ferrer@catalogo.kyva.agency" },
+  { name: "Andrés Molina", email: "andres.molina@catalogo.kyva.agency" },
+  { name: "Valeria Sosa", email: "valeria.sosa@catalogo.kyva.agency" },
+  { name: "Rodrigo Paz", email: "rodrigo.paz@catalogo.kyva.agency" },
+  { name: "Camila Duarte", email: "camila.duarte@catalogo.kyva.agency" },
+  { name: "Fernanda Ibarra", email: "fernanda.ibarra@catalogo.kyva.agency" },
+  { name: "Denisse Figueroa Díaz", email: "denisse.figueroa@catalogo.kyva.agency" },
+  { name: "Araceli Martínez", email: "araceli.martinez@catalogo.kyva.agency" },
+  { name: "Néstor Dilan Durán Martínez", email: "nestor.duran@catalogo.kyva.agency" },
+];
+
+const SCHEMA_TABLES: string[] = [
+  "users", "categories", "profiles", "services", "requests", "proposals",
+  "conversations", "messages", "favorites", "contracts", "payments",
+  "payouts", "security_events", "subscriptions", "reviews",
+  "notifications", "verifications", "wallet_deposits", "bookings",
+  "profile_views", "project_tasks", "project_deliverables", "disputes",
+  "reports", "support_entries", "abuse_events", "app_settings",
+  "password_resets", "skill_tests", "referrals", "saved_searches",
+  "recurring_plans",
+];
+
+const SCHEMA_COLUMNS: Array<[string, string]> = [
+  ["users", "username"], ["users", "theme_pref"], ["users", "lang_pref"],
+  ["users", "chat_public_key"], ["users", "chat_key_backup"],
+  ["users", "tour_completed_at"], ["users", "avatar_blob_key"],
+  ["users", "wallet_balance_mxn"], ["users", "referral_code"],
+  ["users", "referred_by_id"], ["users", "must_change_password"],
+  ["profiles", "availability_status"], ["profiles", "response_time"],
+  ["profiles", "stripe_account_id"], ["profiles", "banner_blob_key"],
+  ["profiles", "is_vip"], ["profiles", "is_pro"],
+  ["services", "tiers"], ["services", "extras"],
+  ["contracts", "refund_from_status"], ["contracts", "payment_mode"],
+  ["contracts", "escrow_status"], ["contracts", "delivered_at"],
+  ["contracts", "include_nda"], ["contracts", "ip_transfer"],
+  ["contracts", "recurring_plan_id"],
+  ["payments", "commission_mxn"], ["payments", "pro_net_mxn"],
+  ["payments", "referral_discount_mxn"],
+  ["messages", "kind"], ["messages", "image_blob_key"],
+  ["messages", "payload"], ["messages", "edited_at"],
+  ["verifications", "cedula_blob_key"], ["verifications", "cedula_number"],
+  ["verifications", "review_note"],
+];
+
+/** Raw read-only SQL for schema introspection (diagnostics only). */
+async function rawAll(db: Db, text: string): Promise<Array<Record<string, unknown>>> {
+  const runner = db as unknown as {
+    all?: (q: unknown) => Promise<Array<Record<string, unknown>>>;
+  };
+  if (typeof runner.all !== "function") throw new Error("raw queries unavailable");
+  const rows = await runner.all(sql.raw(text));
+  return rows ?? [];
+}
 
 // ---------- actions ----------
 
@@ -4993,6 +5154,116 @@ export const Actions = {
               requestedAt: c.updatedAt.toISOString(),
             };
           }),
+      };
+    },
+  }),
+
+  adminDiagnostics: defineAction({
+    description: "KYVA ADMIN diagnostics: live table counts, the catalog checklist (each expected professional's account/profile/services), the actual-schema checklist (tables and columns the code needs) and the recorded seed health (last success, last error). Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      counts: z.object({
+        users: z.number(),
+        profiles: z.number(),
+        categories: z.number(),
+        services: z.number(),
+        openRequests: z.number(),
+        totalRequests: z.number(),
+        contracts: z.number(),
+        activeSubscriptions: z.number(),
+      }),
+      catalog: z.array(
+        z.object({
+          name: z.string(),
+          email: z.string(),
+          userExists: z.boolean(),
+          profileExists: z.boolean(),
+          serviceCount: z.number(),
+        }),
+      ),
+      missingCatalogProfiles: z.number(),
+      schema: z.object({
+        available: z.boolean(),
+        missingTables: z.array(z.string()),
+        missingColumns: z.array(z.string()),
+      }),
+      seed: z.object({
+        lastOkAt: z.string(),
+        lastError: z.string(),
+        lastErrorAt: z.string(),
+        lastCounts: z.string(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const [allUsers, allProfiles, allCats, allServices, allRequests, allContracts, activeSubs] = await Promise.all([
+        db.select().from(schema.users),
+        db.select().from(schema.profiles),
+        db.select().from(schema.categories),
+        db.select().from(schema.services),
+        db.select().from(schema.requests),
+        db.select().from(schema.contracts),
+        db.select().from(schema.subscriptions).where(eq(schema.subscriptions.status, "active")),
+      ]);
+      const catalog = CATALOG_EXPECTED.map((e) => {
+        const user = allUsers.find((u) => u.email === e.email);
+        const profile = user ? allProfiles.find((p) => p.userId === user.id) : undefined;
+        return {
+          name: e.name,
+          email: e.email,
+          userExists: !!user,
+          profileExists: !!profile,
+          serviceCount: profile ? allServices.filter((s) => s.profileId === profile.id).length : 0,
+        };
+      });
+      // Actual-schema checklist: reads sqlite_master / PRAGMA directly,
+      // because the whole point is to catch a schema that diverges
+      // from what the migration record claims. Best-effort: if raw
+      // introspection is unavailable in this runtime, the panel says
+      // so instead of guessing.
+      const schemaCheck: { available: boolean; missingTables: string[]; missingColumns: string[] } = {
+        available: false,
+        missingTables: [],
+        missingColumns: [],
+      };
+      try {
+        const master = await rawAll(db, "SELECT name FROM sqlite_master WHERE type = 'table'");
+        const tables = new Set(master.map((r) => String(r.name)));
+        schemaCheck.missingTables = SCHEMA_TABLES.filter((t) => !tables.has(t));
+        const tablesToCheck = [...new Set(SCHEMA_COLUMNS.map(([t]) => t))].filter((t) => tables.has(t));
+        for (const t of tablesToCheck) {
+          const cols = await rawAll(db, `PRAGMA table_info(${t})`);
+          const names = new Set(cols.map((r) => String(r.name)));
+          for (const [ct, cc] of SCHEMA_COLUMNS) {
+            if (ct === t && !names.has(cc)) schemaCheck.missingColumns.push(`${ct}.${cc}`);
+          }
+        }
+        schemaCheck.available = true;
+      } catch {
+        schemaCheck.available = false;
+      }
+      return {
+        counts: {
+          users: allUsers.length,
+          profiles: allProfiles.length,
+          categories: allCats.length,
+          services: allServices.length,
+          openRequests: allRequests.filter((r) => r.status === "open").length,
+          totalRequests: allRequests.length,
+          contracts: allContracts.length,
+          activeSubscriptions: activeSubs.length,
+        },
+        catalog,
+        missingCatalogProfiles: catalog.filter((c) => !c.profileExists).length,
+        schema: schemaCheck,
+        seed: {
+          lastOkAt: await getSetting(db, "seed_last_ok_at"),
+          lastError: await getSetting(db, "seed_last_error"),
+          lastErrorAt: await getSetting(db, "seed_last_error_at"),
+          lastCounts: await getSetting(db, "seed_last_counts"),
+        },
       };
     },
   }),
