@@ -1,11 +1,11 @@
 // KYVA shared UI kit: brand mark, monogram avatars, badges, formatting.
 
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
 BookOpen, Briefcase, Calculator, Camera, Compass, Flower2, Hammer, HeartPulse,
 Home, MapPin, Megaphone, PartyPopper, PenTool, Scale, Sparkles, Truck, Code2, Star,
 BadgeCheck, ShieldCheck, MailCheck, PhoneCall, FileCheck2, Check, CircleDashed,
-Crown, TriangleAlert, Building2,
+Crown, TriangleAlert, Building2, ChevronLeft, ChevronRight,
 } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -21,10 +21,13 @@ export type Category = ApiResponse<typeof api, "bootstrap">["categories"][number
 export type SessionUser = ApiResponse<typeof api, "login">["user"];
 export type Subscription = ApiResponse<typeof api, "getSession">["subscriptions"][number];
 
-export const money = (n: number) =>
-  n === 0 ? "$0" : `$${n.toLocaleString(locale())} MXN`;
+// Every KYVA price is in Mexican pesos, and the amount ALWAYS carries
+// its currency mark — "MX$" in the compact form, "MXN" in the full
+// form — in both interface languages, so a price can never be misread
+// as US dollars when the language switches.
+export const money = (n: number) => `$${n.toLocaleString(locale())} MXN`;
 
-export const moneyShort = (n: number) => `$${n.toLocaleString(locale())}`;
+export const moneyShort = (n: number) => `MX$${n.toLocaleString(locale())}`;
 
 export const fmtDate = (iso: string) =>
   new Date(iso).toLocaleDateString(locale(), { day: "numeric", month: "short", year: "numeric" });
@@ -38,9 +41,25 @@ export const fmtDateTime = (iso: string) =>
  * letter-spaced between two hairlines underneath — no symbol mark, a
  * minimalist and professional signature for the header.
  */
-export function Logo({ light = false, compact = false }: { light?: boolean; compact?: boolean }) {
+export function Logo({ light = false, compact = false, horizontal = false }: { light?: boolean; compact?: boolean; horizontal?: boolean }) {
   const main = light ? "#ffffff" : "#163b5c";
   const sub = light ? "rgba(255,255,255,0.6)" : "#8b949e";
+  if (horizontal) {
+    // One-line cut for the site header: wordmark + hairline + AGENCY on
+    // a single baseline, so the header stays one slim line at every
+    // desktop width instead of stacking into two rows.
+    return (
+      <span className="inline-flex items-center gap-2.5 leading-none" aria-label="KYVA AGENCY">
+        <span className="text-[20px] font-extrabold tracking-[0.09em]" style={{ color: main }} aria-hidden="true">
+          KYV<span className="inline-block -translate-y-[1px]">Λ</span>
+        </span>
+        <span className="h-4 w-px shrink-0" style={{ background: sub }} aria-hidden="true" />
+        <span className="text-[9.5px] font-bold tracking-[0.44em]" style={{ color: sub }} aria-hidden="true">
+          AGENCY
+        </span>
+      </span>
+    );
+  }
   return (
     <span className="inline-flex flex-col leading-none" aria-label="KYVA AGENCY">
       <span className="text-[21px] font-extrabold tracking-[0.09em]" style={{ color: main }} aria-hidden="true">
@@ -301,6 +320,126 @@ export function Reveal({
   );
 }
 
+/**
+ * Horizontal rail that works with every pointer, not just touch:
+ * native swipe on mobile, click-and-drag with the mouse on desktop,
+ * vertical mouse wheel translated into horizontal travel, and — with
+ * `arrows` — edge buttons that glide the rail on wide screens. A real
+ * drag never fires the click of the card it started on.
+ */
+export function DragRail({
+  children,
+  className = "",
+  label,
+  arrows = false,
+  group = false,
+}: {
+  children: ReactNode;
+  className?: string;
+  label?: string;
+  arrows?: boolean;
+  group?: boolean;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const drag = useRef({ down: false, startX: 0, startL: 0, moved: false, suppress: false });
+
+  // Mouse wheel: vertical scrolling over the rail travels it sideways
+  // while it still has room in that direction; at the ends the page
+  // scroll takes over again, so the rail never traps the reader.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      const max = el.scrollWidth - el.clientWidth;
+      if (max <= 0) return;
+      const next = el.scrollLeft + e.deltaY;
+      if (next < 0 || next > max) return;
+      e.preventDefault();
+      el.scrollLeft = next;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const el = ref.current;
+    if (!el || e.pointerType !== "mouse" || e.button !== 0) return;
+    drag.current = { down: true, startX: e.clientX, startL: el.scrollLeft, moved: false, suppress: false };
+  };
+  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const el = ref.current;
+    if (!el || !drag.current.down) return;
+    const dx = e.clientX - drag.current.startX;
+    if (Math.abs(dx) > 5 && !drag.current.moved) {
+      drag.current.moved = true;
+      el.classList.add("dragging");
+      try { el.setPointerCapture(e.pointerId); } catch { /* noop */ }
+    }
+    if (drag.current.moved) el.scrollLeft = drag.current.startL - dx;
+  };
+  const endDrag = () => {
+    const el = ref.current;
+    if (drag.current.moved) {
+      // Swallow the click this drag ends with — it was a pull, not a tap.
+      drag.current.suppress = true;
+      window.setTimeout(() => { drag.current.suppress = false; }, 80);
+    }
+    drag.current.down = false;
+    drag.current.moved = false;
+    el?.classList.remove("dragging");
+  };
+  const onClickCapture = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!drag.current.suppress) return;
+    e.preventDefault();
+    e.stopPropagation();
+    drag.current.suppress = false;
+  };
+  const glide = (dir: 1 | -1) => {
+    const el = ref.current;
+    if (el) el.scrollBy({ left: dir * Math.min(560, el.clientWidth * 0.85), behavior: "smooth" });
+  };
+
+  const rail = (
+    <div
+      ref={ref}
+      role={group ? "group" : label ? "navigation" : undefined}
+      aria-label={label}
+      className={`drag-rail no-scrollbar flex overflow-x-auto ${className}`}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onPointerLeave={endDrag}
+      onClickCapture={onClickCapture}
+    >
+      {children}
+    </div>
+  );
+  if (!arrows) return rail;
+  return (
+    <div className="rail-shell relative">
+      {rail}
+      <button
+        type="button"
+        onClick={() => glide(-1)}
+        aria-label={t("rail.prev")}
+        className="rail-arrow glass-strong absolute left-2 top-1/2 z-10 hidden h-10 w-10 place-items-center rounded-full text-[var(--text)] shadow-[0_10px_24px_rgba(16,24,32,0.2)] lg:grid"
+      >
+        <ChevronLeft size={19} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        onClick={() => glide(1)}
+        aria-label={t("rail.next")}
+        className="rail-arrow glass-strong absolute right-2 top-1/2 z-10 hidden h-10 w-10 place-items-center rounded-full text-[var(--text)] shadow-[0_10px_24px_rgba(16,24,32,0.2)] lg:grid"
+      >
+        <ChevronRight size={19} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 /** Animated number that counts up the first time it scrolls into view. */
 export function CountUp({ value, className = "" }: { value: number; className?: string }) {
   const ref = useRef<HTMLSpanElement>(null);
@@ -511,15 +650,15 @@ export function ProCard({
   const name = profile.businessName || profile.ownerName;
   const live = availabilityInfo(profile.availabilityStatus);
   return (
-    <Tilt innerClassName="rounded-[26px]">
+    <Tilt className="h-full" innerClassName="h-full rounded-[26px]">
     <button
       type="button"
       onClick={() => onOpen(profile.id)}
-      className="group lift block w-full overflow-hidden rounded-[26px] text-left"
+      className="group lift flex h-full w-full flex-col overflow-hidden rounded-[26px] text-left"
       aria-label={`${t("common.viewProfileOf")} ${name}`}
     >
       <span
-        className="relative block aspect-[16/10] overflow-hidden"
+        className="relative block aspect-[16/10] shrink-0 overflow-hidden"
         style={{ viewTransitionName: `kyva-pro-${profile.id}` } as CSSProperties}
       >
         <img
@@ -570,14 +709,19 @@ export function ProCard({
           </span>
         )}
       </span>
-      <span className="glass-strong block border-t-0 px-4 pb-4 pt-3">
+      <span className="glass-strong flex flex-1 flex-col border-t-0 px-4 pb-4 pt-3">
         <span className="line-clamp-2 block min-h-[40px] text-[14px] font-bold leading-snug text-[var(--text)]">{profile.headline}</span>
-        {!profile.credentialsReviewed && (
-          <span className="mt-2 inline-flex items-center gap-1 rounded-full bg-[var(--amber-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--amber)]">
-            <TriangleAlert size={11} aria-hidden="true" /> {t("alert.nocedulaChip")}
-          </span>
-        )}
-        <span className="mt-2.5 flex items-end justify-between">
+        {/* Fixed-height badge row: present on every card (empty when the
+            professional is verified) so all cards in a grid line up at
+            exactly the same height. */}
+        <span className="mt-2 flex h-6 items-center">
+          {!profile.credentialsReviewed && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--amber-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--amber)]">
+              <TriangleAlert size={11} aria-hidden="true" /> {t("alert.nocedulaChip")}
+            </span>
+          )}
+        </span>
+        <span className="mt-auto flex items-end justify-between pt-2.5">
           <span className="text-xs font-medium text-[var(--faint)]">
             {profile.yearsExperience} {t("common.yearsExp")} · {modalityLabel(profile.modality)}
           </span>
@@ -603,10 +747,10 @@ export function RequestCard({
     <button
       type="button"
       onClick={() => onOpen(request.id)}
-      className="group lift glass block w-full overflow-hidden rounded-[26px] text-left"
+      className="group lift glass block h-full w-full overflow-hidden rounded-[26px] text-left"
       aria-label={`${request.title}`}
     >
-      <span className="flex">
+      <span className="flex h-full">
         <span
           className="relative hidden w-32 shrink-0 overflow-hidden sm:block"
           style={{ viewTransitionName: `kyva-req-${request.id}` } as CSSProperties}
@@ -618,7 +762,7 @@ export function RequestCard({
             loading="lazy"
           />
         </span>
-        <span className="min-w-0 flex-1 p-5">
+        <span className="flex min-w-0 flex-1 flex-col p-5">
           <span className="flex flex-wrap items-center gap-1.5">
             <Chip tone="blue">{request.category}</Chip>
             {request.urgency === "alta" && <Chip tone="red">{urgencyLabel("alta")}</Chip>}
@@ -628,6 +772,7 @@ export function RequestCard({
             {request.title}
           </span>
           <span className="mt-1.5 line-clamp-2 block text-sm text-[var(--dim)]">{request.description}</span>
+          <span className="flex-1" aria-hidden="true" />
           <span className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3 text-xs text-[var(--faint)]">
             <span>{request.location || t("common.noLocation")} · {fmtDate(request.createdAt)}</span>
             <span className="font-bold text-[var(--text)]">

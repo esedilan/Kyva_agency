@@ -358,7 +358,7 @@ export function App() {
     retry: false,
     // Live badges: unread message / notification counters refresh on
     // their own, so new KYVA CONNECT messages surface without a reload.
-    refetchInterval: 10000,
+    refetchInterval: 6000,
   });
 
   useEffect(() => {
@@ -425,7 +425,11 @@ export function App() {
     const apply = () => {
       setRoute(r);
       setMenuOpen(false);
-      requestAnimationFrame(() => window.scrollTo({ top: 0 }));
+      // Land at the TOP of the new screen, always: the scroll happens
+      // synchronously with the route change (not in a later frame the
+      // view transition could outrun), and the route effect below
+      // repeats it after the new screen has painted.
+      window.scrollTo({ top: 0, left: 0, behavior: "instant" as ScrollBehavior });
     };
     const doc = document as Document & {
       startViewTransition?: (cb: () => void) => unknown;
@@ -439,6 +443,12 @@ export function App() {
       apply();
     }
   }, []);
+
+  // Every route change starts at the top of the new screen — including
+  // the ones that bypass `go` (sign-out, admin door, Google return).
+  useEffect(() => {
+    window.scrollTo({ top: 0, left: 0 });
+  }, [route]);
 
   // Role switching under the per-role membership rule: leaving a role
   // whose membership you PAID for, toward a role you have NOT paid for,
@@ -500,7 +510,19 @@ export function App() {
     }
     const code = params.get("code");
     const state = params.get("state");
-    if (!code || !state) return;
+    if (!code || !state) {
+      // Google can also return with an error (the person closed the
+      // consent screen or denied access): surface it instead of
+      // silently landing back on the page.
+      if (params.get("error")) {
+        googleHandled.current = true;
+        try {
+          window.history.replaceState({}, "", window.location.pathname);
+        } catch { /* noop */ }
+        setGoogleError(t("google.error"));
+      }
+      return;
+    }
     googleHandled.current = true;
     try {
       window.history.replaceState({}, "", window.location.pathname);
@@ -538,7 +560,7 @@ export function App() {
         (session.data?.subscriptions ?? []).some(
           (s) => s.plan === plan && s.status === "active" && new Date(s.currentPeriodEnd).getTime() > Date.now(),
         ),
-      top: () => window.scrollTo({ top: 0 }),
+      top: () => window.scrollTo({ top: 0, left: 0, behavior: "instant" as ScrollBehavior }),
       theme,
       setTheme,
       lang,
@@ -583,13 +605,13 @@ export function App() {
   // the sheet owns the whole screen until it is dismissed.
   const navHidden = isDetailRoute || menuOpen;
 
-  const navLink = (label: string, r: Route, active: boolean) => (
+  const navLink = (label: string, r: Route, active: boolean, className = "") => (
     <button
       key={label}
       type="button"
       onClick={() => go(r)}
       aria-current={active ? "page" : undefined}
-      className={`rounded-lg px-3 py-2 text-sm font-bold transition ${active ? "text-[var(--accent)]" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
+      className={`whitespace-nowrap rounded-full px-2.5 py-2 text-[13px] font-bold transition-all duration-300 active:scale-95 xl:px-3 ${active ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.28)]" : "text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"} ${className}`}
     >
       {label}
     </button>
@@ -652,35 +674,36 @@ export function App() {
         ref={headerRef}
         className={`site-header sticky top-0 z-40 border-b pt-safe backdrop-blur-[22px] backdrop-saturate-[1.7] ${scrolled ? "border-[var(--border)] bg-[var(--glass-bg-strong)] shadow-[0_16px_40px_rgba(16,24,32,0.17)]" : "border-[var(--glass-border)] bg-[var(--glass-bg)] shadow-[0_6px_24px_rgba(16,24,32,0.06)]"}`}
       >
-        {/* Padding condenses ONLY on desktop (lg+): on mobile the header
-            height is constant in both states, so scrolling can never push
-            the page content up or down — the condense there is purely
-            visual (logo scale, deeper glass, accent hairline). */}
-        <div className={`header-inner mx-auto flex max-w-6xl items-center gap-2 px-4 ${scrolled ? "py-2 lg:py-1" : "py-2 lg:py-2.5"}`}>
-          <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="shrink-0 rounded-lg px-1 py-1">
-            <span className="header-logo block" style={{ transform: scrolled ? "scale(0.78)" : "scale(1)" }}>
-              <Logo />
-            </span>
+        {/* One slim line at EVERY width: the one-line wordmark, a pill
+            nav that never wraps, and the secondary controls (theme,
+            role switch) stepping aside below xl — they live in the
+            account hub and the footer — so the bar can never break
+            into two rows on desktop again. The condense on scroll is
+            purely visual (deeper glass, shadow, accent hairline): the
+            height never changes, so nothing below it ever jumps. */}
+        <div className="header-inner mx-auto flex max-w-7xl flex-nowrap items-center gap-2 px-4 py-2">
+          <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="shrink-0 rounded-lg px-1 py-1.5 transition hover:bg-[var(--surface-2)]">
+            <Logo horizontal />
           </button>
-          <nav className="ml-2 hidden items-center lg:flex" aria-label={t("nav.main")}>
+          <nav className="ml-1 hidden flex-nowrap items-center gap-0.5 lg:flex" aria-label={t("nav.main")}>
             {navLink(t("nav.home"), { name: "home" }, route.name === "home")}
-            {navLink(t("nav.explore"), { name: "explore" }, route.name === "explore")}
-            {navLink(t("nav.professionals"), { name: "explore" }, route.name === "professional")}
+            {navLink(t("nav.explore"), { name: "explore" }, route.name === "explore" && route.focus !== "professionals")}
+            {navLink(t("nav.professionals"), { name: "explore", focus: "professionals" }, (route.name === "explore" && route.focus === "professionals") || route.name === "professional")}
             {navLink(t("nav.requests"), { name: "requests" }, route.name === "requests" || route.name === "request")}
             {navLink(t("nav.aimatch"), { name: "aimatch" }, route.name === "aimatch")}
             {navLink(t("nav.plans"), { name: "plans" }, route.name === "plans")}
-            {navLink(t("nav.help"), { name: "help" }, route.name === "help")}
+            {navLink(t("nav.help"), { name: "help" }, route.name === "help", "hidden xl:inline-flex")}
           </nav>
-          <div className="ml-auto flex items-center gap-1.5">
-            <span className="hidden md:inline-flex">
+          <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
+            <span className="hidden xl:inline-flex">
               <ThemeToggle value={theme} onChange={setTheme} />
             </span>
-            <span className="hidden sm:inline-flex">
+            <span className="hidden md:inline-flex">
               <LanguageToggle value={lang} onChange={setLang} />
             </span>
             {user ? (
               <>
-                <div className="mr-1 hidden items-center rounded-full border border-[var(--border)] bg-[var(--surface-2)] p-1 sm:flex" role="group" aria-label={t("mode.label")}>
+                <div className="mr-1 hidden items-center rounded-full border border-[var(--border)] bg-[var(--surface-2)] p-1 xl:flex" role="group" aria-label={t("mode.label")}>
                   <button
                     type="button"
                     onClick={() => switchMode("client")}
@@ -827,10 +850,10 @@ export function App() {
               </>
             ) : (
               <>
-                <button type="button" onClick={() => go({ name: "login" })} className="rounded-lg px-3 py-2 text-sm font-bold text-[var(--dim)] transition hover:text-[var(--text)]">
+                <button type="button" onClick={() => go({ name: "login" })} className="whitespace-nowrap rounded-full px-3 py-2 text-sm font-bold text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)]">
                   {t("nav.login")}
                 </button>
-                <button type="button" onClick={() => go({ name: "register" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90">
+                <button type="button" onClick={() => go({ name: "register" })} className="whitespace-nowrap rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white shadow-[0_8px_20px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-95">
                   {t("nav.register")}
                 </button>
               </>
@@ -849,7 +872,7 @@ export function App() {
       <main className="clip-x flex-1 pb-32 lg:pb-0">
         {route.name === "home" && <Landing shell={shell} />}
         {route.name === "aimatch" && <AiMatch shell={shell} />}
-        {route.name === "explore" && <Explore shell={shell} initialQuery={route.query ?? ""} initialCategory={route.category ?? ""} key={`${route.query ?? ""}|${route.category ?? ""}`} />}
+        {route.name === "explore" && <Explore shell={shell} initialQuery={route.query ?? ""} initialCategory={route.category ?? ""} focus={route.focus} key={`${route.query ?? ""}|${route.category ?? ""}|${route.focus ?? ""}`} />}
         {route.name === "professional" && <ProfessionalPage shell={shell} profileId={route.profileId} />}
         {route.name === "requests" && <RequestsBoard shell={shell} initialCategory={route.category ?? ""} />}
         {route.name === "request" && <RequestDetail shell={shell} requestId={route.requestId} />}

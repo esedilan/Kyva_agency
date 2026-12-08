@@ -6,7 +6,7 @@ export type { Lang, ThemePref };
 export type Route =
   | { name: "home" }
   | { name: "aimatch" }
-  | { name: "explore"; query?: string; category?: string }
+  | { name: "explore"; query?: string; category?: string; focus?: "professionals" }
   | { name: "professional"; profileId: number }
   | { name: "requests"; category?: string }
   | { name: "request"; requestId: number }

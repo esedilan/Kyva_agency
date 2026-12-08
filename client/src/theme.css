@@ -110,6 +110,16 @@ img, video, svg {
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2rem;
   }
+  /* Everything clickable shows the hand cursor on desktop — buttons,
+     links, cards, chips, toggles and labels alike. Text fields keep
+     their text cursor; disabled controls say so. */
+  button:not(:disabled), [role="button"], a[href], summary, select:not(:disabled),
+  label[for], input[type="checkbox"], input[type="radio"], input[type="file"] {
+    cursor: pointer;
+  }
+  button:disabled, select:disabled {
+    cursor: not-allowed;
+  }
 }
 
 @keyframes kyva-rise {
@@ -342,6 +352,54 @@ body {
 }
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* Shadow room for horizontal rails: a scroll container clips anything
+   painted outside its box, so card shadows inside a rail were sliced
+   at the top and bottom edges. The rail gets real vertical padding
+   (room for the full shadow) and matching negative margins, so the
+   surrounding layout spacing does not change. */
+.rail-pad {
+  padding-top: 12px;
+  padding-bottom: 28px;
+  margin-top: -12px;
+  margin-bottom: -16px;
+}
+.rail-pad-sm {
+  padding-top: 8px;
+  padding-bottom: 14px;
+  margin-top: -8px;
+  margin-bottom: -8px;
+}
+
+/* Draggable desktop rails (DragRail): grab cursor on fine pointers,
+   no text selection or image drag while pulling the rail. */
+@media (hover: hover) and (pointer: fine) {
+  .drag-rail {
+    cursor: grab;
+  }
+  .drag-rail.dragging {
+    cursor: grabbing;
+  }
+}
+.drag-rail.dragging, .drag-rail.dragging * {
+  user-select: none !important;
+}
+.drag-rail img {
+  -webkit-user-drag: none;
+}
+/* Rail edge arrows fade in on hover (desktop) and glide the rail. */
+.rail-arrow {
+  opacity: 0;
+  transform: translateY(-50%) scale(0.85);
+  transition: opacity 0.3s ease, transform 0.35s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.25s ease;
+}
+.rail-shell:hover .rail-arrow, .rail-shell:focus-within .rail-arrow {
+  opacity: 1;
+  transform: translateY(-50%) scale(1);
+}
+@media (hover: none) {
+  .rail-arrow { display: none; }
 }
 
 /* Card lift used across discovery surfaces */
@@ -669,6 +727,22 @@ body {
   animation: kyva-beam-v 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
+/* ---- Plans hero stage ---- */
+/* A slow conic sheen sweeps the navy stage's edge light. */
+@keyframes kyva-sheen {
+  to { transform: rotate(360deg); }
+}
+.plans-sheen {
+  animation: kyva-sheen 14s linear infinite;
+  will-change: transform;
+}
+/* Benefit ticker inside the plans hero (marquee-track does the move;
+   this strip just masks its edges). */
+.plans-ticker {
+  -webkit-mask-image: linear-gradient(90deg, transparent, black 8%, black 92%, transparent);
+  mask-image: linear-gradient(90deg, transparent, black 8%, black 92%, transparent);
+}
+
 /* The match form breathes with an accent halo while it works. */
 @keyframes kyva-scan-glow {
   0%, 100% { box-shadow: 0 0 0 0 rgba(36, 107, 253, 0.0), 0 18px 44px rgba(36, 107, 253, 0.10); }
@@ -681,7 +755,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .kyva-rise, .kenburns, .kyva-float { animation: none; }
   .orbit-glow, .orbit-ring, .ticker-in { animation: none; }
-  .menu-in, .backdrop-in, .msg-in, .thread-in, .scan-ring, .scan-ring-2, .scan-ring-3, .scan-step, .scan-glow, .beam-pulse, .beam-pulse-v { animation: none; }
+  .menu-in, .backdrop-in, .msg-in, .thread-in, .scan-ring, .scan-ring-2, .scan-ring-3, .scan-step, .scan-glow, .beam-pulse, .beam-pulse-v, .plans-sheen { animation: none; }
   .reveal { opacity: 1; transform: none; transition: none; }
   .shine::after { display: none; }
   .lift:hover { transform: none; }

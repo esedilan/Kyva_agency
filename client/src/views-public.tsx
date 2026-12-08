@@ -10,7 +10,7 @@ MapPin, Megaphone, MessageCircle, PlusCircle, Scale, Search, ShieldCheck, Slider
 import { api } from "./api";
 import type { Shell } from "./types";
 import {
-Avatar, Chip, CountUp, EmptyState, FIELDS, Kubi, Logo, availabilityInfo, modalityLabel,
+Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, Logo, availabilityInfo, modalityLabel,
 ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel,
 VerifiedBadges, fmtDate, money, moneyShort, useParallax, type Profile
 } from "./ui";
@@ -460,7 +460,7 @@ export function Landing({ shell }: { shell: Shell }) {
         </div>
       </section>
       {/* CATEGORY RAIL */}
-      <nav className="no-scrollbar kyva-rise -mx-4 mt-6 flex gap-4 overflow-x-auto px-4 pb-2" style={{ animationDelay: "170ms" }} aria-label={t("cats.label")}>
+      <DragRail label={t("cats.label")} className="kyva-rise rail-pad-sm -mx-4 mt-6 gap-4 px-4">
         {boot.data?.categories.map((c) => (
           <button
             key={c.id}
@@ -482,7 +482,7 @@ export function Landing({ shell }: { shell: Shell }) {
               <span className="shimmer mx-auto mt-2 block h-3 w-12 rounded" />
             </span>
           ))}
-      </nav>
+      </DragRail>
 
       {/* LIVE ACTIVITY MARQUEE — real open requests, straight from the board.
           One single control (the whole strip opens the board): the moving
@@ -525,14 +525,14 @@ export function Landing({ shell }: { shell: Shell }) {
             </button>
           </div>
         </Reveal>
-        <div className="no-scrollbar -mx-4 mt-5 flex snap-x snap-mandatory gap-4 overflow-x-auto px-4 pb-3">
+        <DragRail arrows className="rail-pad -mx-4 mt-5 snap-x gap-4 px-4">
           {railPros.map((p, i) => (
             <div key={p.id} className="kyva-rise w-[290px] shrink-0 snap-start sm:w-[320px]" style={{ animationDelay: `${i * 70}ms` }}>
               <ProCard profile={p} onOpen={(id) => shell.go({ name: "professional", profileId: id })} />
             </div>
           ))}
           {boot.isPending && <p className="text-sm text-[var(--dim)]">{t("home.loadingPros")}</p>}
-        </div>
+        </DragRail>
       </section>
 
       {/* CATEGORY MOSAIC */}
@@ -577,7 +577,7 @@ export function Landing({ shell }: { shell: Shell }) {
             </button>
           </div>
         </Reveal>
-        <div className="no-scrollbar -mx-4 mt-5 flex snap-x gap-4 overflow-x-auto px-4 pb-3">
+        <DragRail arrows className="rail-pad -mx-4 mt-5 snap-x gap-4 px-4">
           {boot.data?.popularServices.map((s, i) => (
             <button
               key={s.id}
@@ -602,7 +602,7 @@ export function Landing({ shell }: { shell: Shell }) {
               </span>
             </button>
           ))}
-        </div>
+        </DragRail>
       </section>
 
       {/* LIVE REQUESTS */}
@@ -624,9 +624,9 @@ export function Landing({ shell }: { shell: Shell }) {
             </button>
           </div>
         </Reveal>
-        <div className="mt-5 grid gap-4 md:grid-cols-2">
+        <div className="mt-5 grid items-stretch gap-4 md:grid-cols-2">
           {boot.data?.latestRequests.map((r, i) => (
-            <Reveal key={r.id} delay={i * 70}>
+            <Reveal key={r.id} delay={i * 70} className="h-full">
               <RequestCard request={r} onOpen={(id) => shell.go({ name: "request", requestId: id })} />
             </Reveal>
           ))}
@@ -998,7 +998,7 @@ export function Landing({ shell }: { shell: Shell }) {
 
 // ---------------- Explorer ----------------
 
-export function Explore({ shell, initialQuery = "", initialCategory = "" }: { shell: Shell; initialQuery?: string; initialCategory?: string }) {
+export function Explore({ shell, initialQuery = "", initialCategory = "", focus }: { shell: Shell; initialQuery?: string; initialCategory?: string; focus?: "professionals" }) {
   const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
   const [query, setQuery] = useState(initialQuery);
   const [category, setCategory] = useState(initialCategory);
@@ -1023,6 +1023,12 @@ export function Explore({ shell, initialQuery = "", initialCategory = "" }: { sh
 
   return (
     <div className="mx-auto max-w-6xl px-4 pb-8">
+      {focus === "professionals" && (
+        <div className="kyva-rise pb-1 pt-6">
+          <h1 className="text-[26px] font-extrabold tracking-tight text-[var(--text)] sm:text-3xl">{t("explore.prosTitle")}</h1>
+          <p className="mt-1 max-w-2xl text-sm leading-relaxed text-[var(--dim)]">{t("explore.prosSub")}</p>
+        </div>
+      )}
       <div className="sticky top-[var(--kyva-header-h,57px)] z-30 -mx-4 px-4 pb-3 pt-4">
         <div className="relative">
           <div className="glass-strong shine flex items-center gap-2 rounded-full p-2 pl-5">
@@ -1058,7 +1064,7 @@ export function Explore({ shell, initialQuery = "", initialCategory = "" }: { sh
           )}
         </div>
 
-        <div className="no-scrollbar mt-3.5 flex gap-2 overflow-x-auto pb-1" role="group" aria-label={t("explore.categories")}>
+        <DragRail group label={t("explore.categories")} className="rail-pad-sm mt-3.5 gap-2">
           <button
             type="button"
             onClick={() => setCategory("")}
@@ -1079,7 +1085,7 @@ export function Explore({ shell, initialQuery = "", initialCategory = "" }: { sh
               {c.name}
             </button>
           ))}
-        </div>
+        </DragRail>
       </div>
 
       {showFilters && (
@@ -1101,10 +1107,10 @@ export function Explore({ shell, initialQuery = "", initialCategory = "" }: { sh
             <label htmlFor="f-price" className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("explore.maxPrice")}</label>
             <select id="f-price" value={maxPrice} onChange={(e) => setMaxPrice(Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]">
               <option value={0}>{t("explore.noLimit")}</option>
-              <option value={500}>{t("explore.upTo")} $500</option>
-              <option value={1500}>{t("explore.upTo")} $1,500</option>
-              <option value={5000}>{t("explore.upTo")} $5,000</option>
-              <option value={10000}>{t("explore.upTo")} $10,000</option>
+              <option value={500}>{t("explore.upTo")} {moneyShort(500)}</option>
+              <option value={1500}>{t("explore.upTo")} {moneyShort(1500)}</option>
+              <option value={5000}>{t("explore.upTo")} {moneyShort(5000)}</option>
+              <option value={10000}>{t("explore.upTo")} {moneyShort(10000)}</option>
             </select>
           </div>
           <div>
@@ -1140,9 +1146,9 @@ export function Explore({ shell, initialQuery = "", initialCategory = "" }: { sh
           </EmptyState>
         </div>
       )}
-      <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="mt-4 grid items-stretch gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {results.data?.professionals.map((p, i) => (
-          <div key={p.id} className="kyva-rise" style={{ animationDelay: `${Math.min(i, 8) * 55}ms` }}>
+          <div key={p.id} className="kyva-rise h-full" style={{ animationDelay: `${Math.min(i, 8) * 55}ms` }}>
             <ProCard profile={p} onOpen={(id) => shell.go({ name: "professional", profileId: id })} />
           </div>
         ))}
@@ -1652,7 +1658,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               {selectedService ? selectedService.title : t("common.from")}
             </span>
             <span key={selectedService?.id ?? 0} className="price-pop truncate text-[15px] font-extrabold text-[var(--text)]">
-              {moneyShort(selectedService?.price ?? profile.priceFrom)} <span className="text-[10px] font-bold text-[var(--faint)]">MXN</span>
+              {moneyShort(selectedService?.price ?? profile.priceFrom)}
             </span>
           </span>
           <button
@@ -1721,7 +1727,7 @@ export function RequestsBoard({ shell, initialCategory = "" }: { shell: Shell; i
         <label htmlFor="req-search" className="sr-only">Buscar solicitudes</label>
         <input id="req-search" {...FIELDS.listRequests.query} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar solicitudes por palabra clave…" className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold text-[var(--text)] outline-none placeholder:font-medium placeholder:text-[var(--faint)]" />
       </div>
-      <div className="no-scrollbar mt-4 flex gap-2 overflow-x-auto pb-1" role="group" aria-label="Filtrar por categoría">
+      <DragRail group label="Filtrar por categoría" className="rail-pad-sm mt-4 gap-2">
         <button type="button" onClick={() => setCategory("")} aria-pressed={category === ""} className={`shrink-0 rounded-full px-4 py-2 text-sm font-bold transition active:scale-95 ${category === "" ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}>Todas</button>
         {boot.data?.categories.map((c) => (
           <button key={c.id} type="button" onClick={() => setCategory(category === c.name ? "" : c.name)} aria-pressed={category === c.name} className={`inline-flex shrink-0 items-center gap-2 rounded-full py-1.5 pl-1.5 pr-4 text-sm font-bold transition active:scale-95 ${category === c.name ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}>
@@ -1729,14 +1735,14 @@ export function RequestsBoard({ shell, initialCategory = "" }: { shell: Shell; i
             {c.name}
           </button>
         ))}
-      </div>
+      </DragRail>
       {list.isPending && <p className="mt-6 text-sm text-[var(--dim)]">Cargando solicitudes…</p>}
       {list.data && list.data.requests.length === 0 && (
         <div className="mt-6"><EmptyState title="No hay solicitudes abiertas aquí" body="Cambia de categoría o vuelve pronto: los clientes publican solicitudes todos los días." /></div>
       )}
-      <div className="mt-6 grid gap-4 md:grid-cols-2">
+      <div className="mt-6 grid items-stretch gap-4 md:grid-cols-2">
         {list.data?.requests.map((r, i) => (
-          <div key={r.id} className="kyva-rise" style={{ animationDelay: `${Math.min(i, 6) * 55}ms` }}>
+          <div key={r.id} className="kyva-rise h-full" style={{ animationDelay: `${Math.min(i, 6) * 55}ms` }}>
             <RequestCard request={r} onOpen={(id) => shell.go({ name: "request", requestId: id })} />
           </div>
         ))}
@@ -2168,14 +2174,104 @@ export function Plans({ shell }: { shell: Shell }) {
       ],
     },
   ];
+  const heroCta = (key: "client" | "professional", name: string, primary: boolean) =>
+    shell.hasPlan(key) ? (
+      <span key={key} className="inline-flex items-center gap-2 rounded-full bg-white/12 px-5 py-3 text-sm font-extrabold text-white ring-1 ring-white/25">
+        <BadgeCheck size={16} className="text-[#3ddc97]" aria-hidden="true" /> {name} activa
+      </span>
+    ) : (
+      <button
+        key={key}
+        type="button"
+        onClick={() => (shell.requireAuth() ? shell.go({ name: "checkout", kind: "plan", plan: key, title: name, amount: 50 }) : undefined)}
+        className={`rounded-full px-5 py-3 text-sm font-extrabold transition active:scale-95 ${primary ? "bg-[var(--accent)] text-white shadow-[0_14px_30px_rgba(36,107,253,0.5)] hover:opacity-90" : "bg-white/10 text-white ring-1 ring-white/30 backdrop-blur hover:bg-white/20"}`}
+      >
+        Activar {name}
+      </button>
+    );
   return (
-    <div className="mx-auto max-w-5xl px-4 py-10">
-      <h1 className="text-center text-3xl font-extrabold text-[var(--text)]">Planes KYVA</h1>
-      <p className="mx-auto mt-2 max-w-xl text-center text-sm text-[var(--dim)]">
-        Dos membresías independientes, $50 MXN al mes cada una. Sin cargos ocultos, con una comisión transparente del 5%
-        solo cuando se concreta una contratación pagada, y con cancelación sencilla en cualquier momento. Explorar el marketplace siempre es gratis.
-      </p>
-      <div className="mx-auto mt-5 flex max-w-2xl items-start gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-5 py-4 text-left">
+    <div className="mx-auto max-w-6xl px-4 pb-10 pt-6 sm:pt-8">
+      {/* PLANS HERO — a navy stage with the same visual language as the
+          home hero and AI MATCH: breathing orbit glow, a rotating conic
+          sheen, blur-in display type, floating glass proof chips over
+          the 3D phone render, and a live benefits ticker along the
+          bottom edge. */}
+      <section aria-labelledby="plans-h" className="clip-x relative overflow-hidden rounded-[36px] text-white shadow-[0_36px_80px_rgba(9,13,25,0.45)]" style={{ background: "linear-gradient(135deg, #0a1120 0%, var(--navy) 46%, #1d4e79 100%)" }}>
+        <span aria-hidden="true" className="plans-sheen pointer-events-none absolute -right-44 -top-44 h-[500px] w-[500px] rounded-full opacity-25" style={{ background: "conic-gradient(from 0deg, transparent 0deg, rgba(67,132,255,0.55) 40deg, transparent 95deg, rgba(32,164,122,0.45) 200deg, transparent 265deg)" }} />
+        <span aria-hidden="true" className="orbit-glow pointer-events-none absolute -bottom-[55%] left-[4%] h-[560px] w-[560px] rounded-full" style={{ background: "radial-gradient(circle, rgba(36,107,253,0.5), rgba(36,107,253,0.12) 55%, transparent 70%)" }} />
+        <span aria-hidden="true" className="iso-grid pointer-events-none absolute inset-0 opacity-50" />
+        <div className="relative grid gap-9 p-7 sm:p-10 lg:grid-cols-[1.12fr_0.88fr] lg:items-center">
+          <div>
+            <p className="blur-in inline-flex items-center gap-2 rounded-full bg-white/10 px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-white ring-1 ring-white/20 backdrop-blur" style={{ animationDelay: "60ms" }}>
+              <Sparkles size={13} className="text-[#7fb0ff]" aria-hidden="true" /> Membresías KYVA · Sin permanencia
+            </p>
+            <h1 id="plans-h" className="font-display mt-5 uppercase">
+              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "140ms" }}>Dos roles.</span>
+              <span className="serif-accent blur-in my-1 block pl-1 text-[26px] text-[#9fc2ff] sm:text-4xl" style={{ animationDelay: "240ms" }}>un solo</span>
+              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "320ms" }}>Ecosistema<span className="text-[#4384ff]">.</span></span>
+            </h1>
+            <p className="blur-in mt-4 max-w-lg text-[15px] leading-relaxed text-white/70" style={{ animationDelay: "400ms" }}>
+              Dos membresías independientes para contratar y para ofrecer servicios: chat privado KYVA CONNECT,
+              propuestas sin créditos, pagos con KYVA PAY y reputación verificable, desde el primer día.
+            </p>
+            <div className="blur-in mt-6 flex flex-wrap items-end gap-x-5 gap-y-2" style={{ animationDelay: "470ms" }}>
+              <p className="leading-none">
+                <span className="text-[44px] font-extrabold tracking-tight">{money(50)}</span>
+                <span className="ml-2 text-sm font-bold text-white/60">/ mes por rol</span>
+              </p>
+              <p className="pb-1 text-xs font-semibold leading-snug text-white/50">
+                Comisión transparente del 5% solo<br />cuando se concreta una contratación.
+              </p>
+            </div>
+            <div className="blur-in mt-7 flex flex-wrap gap-3" style={{ animationDelay: "540ms" }}>
+              {heroCta("client", "KYVA CLIENT", true)}
+              {heroCta("professional", "KYVA PROFESSIONAL", false)}
+            </div>
+            <p className="blur-in mt-4 text-xs font-medium text-white/45" style={{ animationDelay: "600ms" }}>
+              Explorar el marketplace y publicar solicitudes siempre es gratis.
+            </p>
+          </div>
+          <div className="relative">
+            <img
+              src={phone3d}
+              alt="Render 3D de un teléfono con la app de KYVA y paneles de cristal de chat, pago y verificación flotando alrededor"
+              className="kenburns h-56 w-full rounded-[28px] object-cover shadow-[0_30px_60px_rgba(0,0,0,0.45)] ring-1 ring-white/20 sm:h-64 lg:h-80"
+              loading="lazy"
+            />
+            <span className="glass-dark kyva-float absolute -left-2 top-4 inline-flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-extrabold sm:left-4" aria-hidden="true">
+              <MessageCircle size={15} className="text-[#3ddc97]" /> KYVA CONNECT en vivo
+            </span>
+            <span className="glass-dark kyva-float absolute -right-2 top-1/3 inline-flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-extrabold sm:right-4" style={{ animationDelay: "1.4s" }} aria-hidden="true">
+              <ShieldCheck size={15} className="text-[#7fb0ff]" /> KYVA VERIFIED
+            </span>
+            <span className="glass-dark kyva-float absolute bottom-4 left-4 inline-flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-extrabold" style={{ animationDelay: "2.6s" }} aria-hidden="true">
+              <CreditCard size={15} className="text-[#ffd479]" /> KYVA PAY · 95% al profesional
+            </span>
+          </div>
+        </div>
+        <div className="plans-ticker relative overflow-hidden border-t border-white/10 py-3" aria-hidden="true">
+          <div className="marquee-track items-center gap-10 pr-10">
+            {[...Array(2)].flatMap((_, dup) =>
+              [
+                "Sin créditos por propuesta ni por contacto",
+                "Comisión del 5% solo al concretar",
+                "Cancela cuando quieras",
+                "Chat privado KYVA CONNECT",
+                "Pagos con tarjeta o SPEI",
+                "Tus datos no se venden",
+                "El profesional recibe el 95%",
+              ].map((label) => (
+                <span key={`${dup}-${label}`} className="flex shrink-0 items-center gap-2.5 whitespace-nowrap text-[13px] font-bold text-white/75">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#3ddc97]" />
+                  {label}
+                </span>
+              )),
+            )}
+          </div>
+        </div>
+      </section>
+
+      <div className="glass mx-auto mt-6 flex max-w-3xl items-start gap-3 rounded-[26px] px-5 py-4 text-left">
         <ArrowLeftRight size={20} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
         <p className="text-sm leading-relaxed text-[var(--dim)]">
           <strong className="font-extrabold text-[var(--text)]">Importante: la membresía es por rol y no se transfiere.</strong>{" "}
@@ -2186,29 +2282,13 @@ export function Plans({ shell }: { shell: Shell }) {
           se borran de forma permanente y no podrán recuperarse.
         </p>
       </div>
-      <Reveal className="mt-8">
-        <div className="relative overflow-hidden rounded-[32px] shadow-[0_26px_54px_rgba(16,24,32,0.3)]">
-          <img
-            src={phone3d}
-            alt="Render 3D de un teléfono con la app de KYVA y paneles de cristal de chat, pago y verificación flotando alrededor"
-            className="kenburns h-60 w-full object-cover sm:h-72"
-            loading="lazy"
-          />
-          <span className="glass-dark absolute bottom-4 left-4 max-w-xs rounded-3xl px-5 py-4">
-            <span className="block text-[15px] font-extrabold leading-snug">Una membresía. Todo el ecosistema.</span>
-            <span className="mt-1 block text-xs leading-relaxed text-white/75">
-              Chat privado, propuestas, pagos con KYVA PAY y reputación verificable, desde el primer día.
-            </span>
-          </span>
-        </div>
-      </Reveal>
       <div className="mt-8 grid gap-5 md:grid-cols-2">
         {plans.map((p) => {
           const active = shell.hasPlan(p.key);
           return (
             <div key={p.key} className="flex flex-col rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-7">
               <p className="text-xs font-extrabold tracking-[0.22em] text-[var(--accent)]">{p.name}</p>
-              <p className="mt-3 text-4xl font-extrabold text-[var(--text)]">$50 <span className="text-base font-bold text-[var(--faint)]">MXN / mes</span></p>
+              <p className="mt-3 text-4xl font-extrabold text-[var(--text)]">{money(50)} <span className="text-base font-bold text-[var(--faint)]">/ mes</span></p>
               <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{p.tagline}</p>
               <ul className="mt-5 flex-1 space-y-2.5 text-sm font-medium text-[var(--text)]">
                 {p.items.map((i) => (
@@ -2358,7 +2438,7 @@ function GoogleMark() {
 /**
  * "Continue with Google" entry point: asks the server for Google's
  * OAuth consent URL (issued only when the owner has saved his Google
- * Cloud client in KYVA ADMIN) and opens it in a new tab; Google
+ * Cloud client in KYVA ADMIN) and navigates this tab to it; Google
  * redirects back to this page with a one-time code that App exchanges
  * for the KYVA session. Until the client is configured the button
  * reports that state honestly instead of simulating a Google sign-in.
@@ -2375,8 +2455,13 @@ function GoogleSignInButton() {
         setNote(t("google.note"));
         return;
       }
-      window.open(r.url, "_blank", "noopener");
+      // Same-tab redirect: Google blocks its consent screen inside
+      // popups and embedded webviews, and a popup is exactly what the
+      // old window.open relied on. Navigating this tab to Google and
+      // letting Google redirect back (App exchanges the code on
+      // return) is the flow Google supports everywhere.
       setNote(t("google.opened"));
+      window.location.assign(r.url);
     },
     onError: () => setNote(t("google.note")),
   });

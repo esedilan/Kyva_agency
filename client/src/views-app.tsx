@@ -1005,7 +1005,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     queryFn: () => api.listConversations({ userId }),
     // Real-time inbox: the conversation list refreshes itself, and every
     // incoming message also lands as a KYVA notification (server-side).
-    refetchInterval: 4000,
+    refetchInterval: 3000,
   });
   const [activeId, setActiveId] = useState<number | null>(conversationId ?? null);
   // Mobile: the inbox and the open thread are two full-screen views.
@@ -1019,8 +1019,10 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     queryKey: ["messages", active, userId],
     queryFn: () => api.getMessages({ conversationId: active!, userId }),
     enabled: active !== null,
-    // Real-time thread: new messages and read receipts land on their own.
-    refetchInterval: 2500,
+    // Real-time thread: new messages and read receipts land on their
+    // own within ~1.5s, and React Query also refetches the moment the
+    // tab regains focus, so a conversation left open stays live.
+    refetchInterval: 1500,
   });
 
   useEffect(() => {
@@ -1035,14 +1037,39 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     if (el) el.scrollTop = el.scrollHeight;
   }, [thread.data?.messages.length, threadOpen]);
 
+  type ThreadData = ApiResponse<typeof api, "getMessages">;
   const send = useMutation({
     mutationFn: async () => await api.sendMessage({ conversationId: active!, senderId: userId, body: draft }),
-    onSuccess: () => {
+    // Optimistic send: the bubble appears the instant the user hits
+    // send (marked "Enviado"), the composer clears immediately, and if
+    // the server rejects it the thread rolls back and the text returns
+    // to the composer — the conversation feels live, never laggy.
+    onMutate: async () => {
+      const key = ["messages", active, userId];
+      await qc.cancelQueries({ queryKey: key });
+      const prev = qc.getQueryData<ThreadData>(key);
+      const body = draft;
       setDraft("");
+      if (prev && active !== null) {
+        qc.setQueryData<ThreadData>(key, {
+          ...prev,
+          messages: [
+            ...prev.messages,
+            { id: -Date.now(), senderId: userId, body, mine: true, read: false, createdAt: new Date().toISOString() },
+          ],
+        });
+      }
+      return { prev, key, body };
+    },
+    onError: (e, _vars, context) => {
+      if (context?.prev) qc.setQueryData(context.key, context.prev);
+      if (context?.body) setDraft(context.body);
+      setNotice(e instanceof Error ? e.message : "No se pudo enviar el mensaje.");
+    },
+    onSettled: () => {
       qc.invalidateQueries({ queryKey: ["messages", active, userId] });
       qc.invalidateQueries({ queryKey: ["conversations", userId] });
     },
-    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo enviar el mensaje."),
   });
 
   const submit = (e: FormEvent) => {
@@ -2259,6 +2286,22 @@ function AdminGooglePanel({ adminId }: { adminId: number }) {
       setMsg("");
     },
   });
+  const test = useMutation({
+    mutationFn: async () =>
+      await api.googleAuthStart({ redirectUri: `${window.location.origin}${window.location.pathname}` }),
+    onSuccess: (r) => {
+      if (r.configured && r.url) {
+        window.location.assign(r.url);
+      } else {
+        setErr(t("google.notConfigured"));
+        setMsg("");
+      }
+    },
+    onError: (e) => {
+      setErr(e instanceof Error ? e.message : t("google.saveError"));
+      setMsg("");
+    },
+  });
   const configured = cfg.data?.configured ?? false;
   return (
     <section aria-labelledby="adm-google-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
@@ -2269,11 +2312,34 @@ function AdminGooglePanel({ adminId }: { adminId: number }) {
       <p className={`mt-3 rounded-lg px-3 py-2.5 text-xs font-bold ${configured ? "bg-[var(--green-soft)] text-[var(--green)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`} role="status">
         {cfg.isPending ? t("google.loading") : configured ? t("google.configured") : t("google.notConfigured")}
       </p>
-      {configured && cfg.data && (
-        <p className="mt-2 break-all text-xs font-semibold text-[var(--dim)]">
-          Client ID: <span className="text-[var(--text)]">{cfg.data.clientId}</span>
-        </p>
+      {cfg.data && (
+        <div className="mt-3 rounded-xl border border-[var(--border)] px-4 py-3">
+          <p className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("google.checklistTitle")}</p>
+          <ul className="mt-2 space-y-1.5 text-sm font-semibold text-[var(--text)]">
+            <li className="flex items-center gap-2">
+              {cfg.data.clientId
+                ? <Check size={15} className="shrink-0 text-[var(--green)]" aria-hidden="true" />
+                : <TriangleAlert size={15} className="shrink-0 text-[var(--amber)]" aria-hidden="true" />}
+              {cfg.data.clientId ? t("google.idSaved") : t("google.idMissing")}
+            </li>
+            <li className="flex items-center gap-2">
+              {cfg.data.secretSet
+                ? <Check size={15} className="shrink-0 text-[var(--green)]" aria-hidden="true" />
+                : <TriangleAlert size={15} className="shrink-0 text-[var(--amber)]" aria-hidden="true" />}
+              {cfg.data.secretSet ? t("google.secretSaved") : t("google.secretMissing")}
+            </li>
+          </ul>
+          {configured && (
+            <p className="mt-2 break-all text-xs font-semibold text-[var(--dim)]">
+              Client ID: <span className="text-[var(--text)]">{cfg.data.clientId}</span>
+            </p>
+          )}
+        </div>
       )}
+      <div className="mt-3 rounded-xl bg-[var(--surface-2)] px-4 py-3">
+        <p className="text-xs font-extrabold text-[var(--text)]">{t("google.whereTitle")}</p>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{t("google.whereBody")}</p>
+      </div>
       <form
         className="mt-4 grid gap-3 sm:grid-cols-2"
         onSubmit={(e) => {
@@ -2329,6 +2395,16 @@ function AdminGooglePanel({ adminId }: { adminId: number }) {
         </div>
       </form>
       <p className="mt-3 text-xs leading-relaxed text-[var(--faint)]">{t("google.redirectHint")}</p>
+      {configured && (
+        <button
+          type="button"
+          disabled={test.isPending}
+          onClick={() => { setMsg(""); setErr(""); test.mutate(); }}
+          className="mt-3 rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+        >
+          {t("google.test")}
+        </button>
+      )}
       {msg && <p className="mt-2.5 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-xs font-bold text-[var(--green)]" role="status">{msg}</p>}
       {err && <p className="mt-2.5 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-xs font-bold text-[var(--red)]" role="alert">{err}</p>}
     </section>
