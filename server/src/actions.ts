@@ -6,7 +6,7 @@
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
-import * as schema from "./schema";
+import * as schema from "./schema.js";
 
 type Db = ReturnType<Ctx["db"]>;
 
@@ -579,10 +579,17 @@ const CATEGORIES: Array<[string, string, string, string]> = [
 ];
 
 async function ensureSeed(db: Db) {
-  const existing = await db.select().from(schema.categories).limit(1);
-  if (existing.length > 0) return;
-  for (const [name, slug, blurb, icon] of CATEGORIES) {
-    await db.insert(schema.categories).values({ name, slug, blurb, icon });
+  // Idempotent PER SECTION, never all-or-nothing: each block checks its
+  // own rows by their natural key (category slug / account email) and
+  // only inserts what is missing. A first run that died halfway — a
+  // cold serverless function timing out against the remote database,
+  // a transient network error — therefore HEALS on the next call
+  // instead of bricking the catalog forever behind an early return.
+  const existingCats = await db.select().from(schema.categories).limit(1);
+  if (existingCats.length === 0) {
+    for (const [name, slug, blurb, icon] of CATEGORIES) {
+      await db.insert(schema.categories).values({ name, slug, blurb, icon });
+    }
   }
   // EVERY seeded account (starter catalog, showcase profiles and the
   // two legacy demo accounts) is seeded with the LOCKED sentinel hash:
@@ -598,6 +605,12 @@ async function ensureSeed(db: Db) {
     mustChangePassword = false,
     username = "",
   ) => {
+    const existing = await db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.email, email))
+      .limit(1);
+    if (existing[0]) return existing[0].id;
     const [u] = await db
       .insert(schema.users)
       .values({
@@ -626,54 +639,65 @@ async function ensureSeed(db: Db) {
   await mkUser("Dilan", "admin@kyva.agency", "admin", "Ciudad de México", true, LOCKED_PASSWORD_HASH, true, ADMIN_USERNAME);
 
   const periodEnd = new Date(Date.now() + 30 * 864e5);
-  await db.insert(schema.subscriptions).values({
-    userId: demoClient,
-    plan: "client",
-    status: "active",
-    currentPeriodEnd: periodEnd,
-  });
-  await db.insert(schema.subscriptions).values({
-    userId: demoPro,
-    plan: "professional",
-    status: "active",
-    currentPeriodEnd: periodEnd,
-  });
+  const ensureSub = async (userId: number, plan: "client" | "professional") => {
+    const subs = await db
+      .select()
+      .from(schema.subscriptions)
+      .where(eq(schema.subscriptions.userId, userId))
+      .limit(1);
+    if (subs.length > 0) return;
+    await db.insert(schema.subscriptions).values({
+      userId,
+      plan,
+      status: "active",
+      currentPeriodEnd: periodEnd,
+    });
+  };
+  await ensureSub(demoClient, "client");
+  await ensureSub(demoPro, "professional");
 
   // The demo professional is Dilan's own practice, from his real listings.
-  const [demoProfile] = await db
-    .insert(schema.profiles)
-    .values({
-      userId: demoPro,
-      businessName: "Asesorías Dilan Martínez",
-      headline: "Asesoría psicológica y legal en línea",
-      category: "Salud y psicología",
-      specialties: "Ansiedad, Estrés, Terapia de pareja, Asesoría legal",
-      bio: "Asesorías psicológicas en línea por videollamada o llamada de voz, y asesoría legal profesional. Atención en Cuauhtémoc, Ciudad de México, y en línea para todo México.",
-      location: "Cuauhtémoc, Ciudad de México",
-      modality: "remoto",
-      priceFrom: 350,
-      yearsExperience: 3,
-      availableToday: true,
-      identityVerified: true,
-      credentialsReviewed: false,
-    })
-    .returning({ id: schema.profiles.id });
-  await db.insert(schema.services).values([
-    {
-      profileId: demoProfile!.id,
-      title: "Asesoría psicológica en línea (ansiedad, depresión, pareja)",
-      description: "Sesión por videollamada o llamada de voz. Primera orientación y plan de acompañamiento.",
-      price: 350,
-      deliveryTime: "Cita el mismo día",
-    },
-    {
-      profileId: demoProfile!.id,
-      title: "Asesoría legal y jurídica",
-      description: "Consulta legal profesional: divorcio, pensión alimenticia, despido, contratos y materia mercantil. Presencial o por WhatsApp.",
-      price: 450,
-      deliveryTime: "Respuesta en 24 h",
-    },
-  ]);
+  const demoProfiles = await db
+    .select()
+    .from(schema.profiles)
+    .where(eq(schema.profiles.userId, demoPro))
+    .limit(1);
+  if (demoProfiles.length === 0) {
+    const [demoProfile] = await db
+      .insert(schema.profiles)
+      .values({
+        userId: demoPro,
+        businessName: "Asesorías Dilan Martínez",
+        headline: "Asesoría psicológica y legal en línea",
+        category: "Salud y psicología",
+        specialties: "Ansiedad, Estrés, Terapia de pareja, Asesoría legal",
+        bio: "Asesorías psicológicas en línea por videollamada o llamada de voz, y asesoría legal profesional. Atención en Cuauhtémoc, Ciudad de México, y en línea para todo México.",
+        location: "Cuauhtémoc, Ciudad de México",
+        modality: "remoto",
+        priceFrom: 350,
+        yearsExperience: 3,
+        availableToday: true,
+        identityVerified: true,
+        credentialsReviewed: false,
+      })
+      .returning({ id: schema.profiles.id });
+    await db.insert(schema.services).values([
+      {
+        profileId: demoProfile!.id,
+        title: "Asesoría psicológica en línea (ansiedad, depresión, pareja)",
+        description: "Sesión por videollamada o llamada de voz. Primera orientación y plan de acompañamiento.",
+        price: 350,
+        deliveryTime: "Cita el mismo día",
+      },
+      {
+        profileId: demoProfile!.id,
+        title: "Asesoría legal y jurídica",
+        description: "Consulta legal profesional: divorcio, pensión alimenticia, despido, contratos y materia mercantil. Presencial o por WhatsApp.",
+        price: 450,
+        deliveryTime: "Respuesta en 24 h",
+      },
+    ]);
+  }
 
   // Starter catalog of professionals (platform catalog content, no reviews yet).
   const catalog: Array<{
@@ -757,6 +781,15 @@ async function ensureSeed(db: Db) {
   ];
 
   for (const c of catalog) {
+    // Keyed by email like the showcase profiles: an existing catalog
+    // account (and whatever profile it owns today) is never duplicated
+    // or overwritten by a re-run.
+    const already = await db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.email, c.email))
+      .limit(1);
+    if (already.length > 0) continue;
     const uid = await mkUser(c.name, c.email, "professional", c.location);
     const [p] = await db
       .insert(schema.profiles)
@@ -789,6 +822,15 @@ async function ensureSeed(db: Db) {
   ];
   const clientIds: number[] = [];
   for (const [n, e] of reqClients) clientIds.push(await mkUser(n, e, "client", "Ciudad de México"));
+  // Starter requests are seeded only when those catalog clients have
+  // none yet — a re-run never duplicates them, and real client
+  // requests (from other accounts) never block the seed.
+  const seededReqs = await db
+    .select()
+    .from(schema.requests)
+    .where(inArray(schema.requests.clientId, clientIds))
+    .limit(1);
+  if (seededReqs.length > 0) return;
   const starterRequests: Array<[number, string, string, string, string, number, string, "presencial" | "remoto" | "ambos", "baja" | "media" | "alta"]> = [
     [0, "Necesito un abogado de arrendamiento: conflicto con mi arrendador", "Legal", "Arrendamiento", "Mi arrendador se niega a devolver el depósito y amenaza con cambiar la cerradura. Necesito asesoría y, si procede, iniciar el juicio de arrendamiento.", 3000, "Benito Juárez, Ciudad de México", "ambos", "alta"],
     [1, "Tienda en línea para mi negocio de repostería", "Tecnología", "Tiendas en línea", "Vendo pasteles por encargo y quiero una tienda en línea con pagos y agenda de entregas en Guadalajara.", 10000, "Guadalajara, Jalisco", "remoto", "media"],
@@ -915,6 +957,20 @@ async function ensureShowcaseProfiles(db: Db): Promise<{ created: number; presen
     created++;
   }
   return { created, present: SHOWCASE_PROFILES.length };
+}
+
+/**
+ * The full catalog bootstrap — taxonomy, starter catalog, showcase
+ * profiles, locked KYVA ADMIN account — as ONE idempotent operation.
+ * Exported for the production runtime adapter (api/_lib/runtime.ts),
+ * which runs it automatically on first use of the production database
+ * (right after applying the migrations), so a fresh production
+ * database is fully seeded by the very first action call of any kind,
+ * with no manual step and no duplicate rows on re-runs.
+ */
+export async function ensureCatalogSeed(db: Db): Promise<void> {
+  await ensureSeed(db);
+  await ensureShowcaseProfiles(db);
 }
 
 // ---------- shared shapes ----------

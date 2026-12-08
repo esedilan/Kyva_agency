@@ -1,4 +1,4 @@
-import type { JsonValue } from "./server-contract";
+import type { JsonValue } from "./server-contract.js";
 /** `error_code` the daemon sets when the invocation doesn't act for the owner. */
 export declare const SAVED_PRODUCT_LISTS_OWNER_ONLY_CODE: "saved_product_lists_owner_only";
 /** Blob keys the daemon may name for product photos; the worker refuses others. */

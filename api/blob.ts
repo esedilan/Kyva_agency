@@ -6,7 +6,7 @@
 // Keys are the unguessable per-upload keys the actions generate.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { readBlob } from "./_lib/runtime";
+import { readBlob } from "./_lib/runtime.js";
 
 export const config = { maxDuration: 30 };
 

@@ -10,11 +10,16 @@
 //     DATABASE_AUTH_TOKEN. That database is persistent — it survives
 //     deploys and function restarts, unlike the function's filesystem.
 //     The drizzle migrations are applied once, in order, on first use
-//     (tracked in kyva_migrations), and the first `bootstrap` call seeds
-//     the category catalog, the starter professionals, the three
-//     showcase profiles and the locked KYVA ADMIN account — the exact
-//     same seed code the Muse runtime runs (ensureSeed /
-//     ensureShowcaseProfiles in server/src/actions.ts).
+//     (tracked in kyva_migrations), and IMMEDIATELY after them — still
+//     inside the same first-use initialization, before any action is
+//     dispatched — the full catalog is seeded: the 15 categories, the
+//     starter professionals, the three showcase profiles and the
+//     locked KYVA ADMIN account (ensureCatalogSeed in
+//     server/src/actions.ts, the exact same seed code the Muse
+//     runtime runs). The seed is idempotent per section, so a first
+//     run interrupted halfway heals on the next cold instance instead
+//     of leaving the marketplace empty, and a populated database is
+//     never duplicated.
 //   - Blobs (avatars, banners, cédula images): stored as rows in the
 //     same database (kyva_blobs) and served by api/blob.ts, so uploads
 //     are persistent too and never live on the ephemeral filesystem.
@@ -32,9 +37,9 @@
 import { createClient, type Client } from "@libsql/client";
 import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
 import { z, type Ctx } from "@hatch/space-sdk";
-import { Actions } from "../../server/src/actions";
-import * as schema from "../../server/src/schema";
-import { MIGRATIONS } from "../_migrations";
+import { Actions, ensureCatalogSeed } from "../../server/src/actions.js";
+import * as schema from "../../server/src/schema.js";
+import { MIGRATIONS } from "../_migrations.js";
 
 type Db = LibSQLDatabase<typeof schema>;
 
@@ -88,6 +93,24 @@ async function initDatabase(): Promise<{ client: Client; db: Db }> {
   }
 
   const db = drizzle(client, { schema });
+
+  // Automatic catalog bootstrap on first use: with the schema in place,
+  // seed the catalog (categories, starter + showcase professionals,
+  // locked admin account) before the first action is dispatched, so no
+  // client call has to trigger it and the marketplace never opens
+  // empty on a fresh production database. Fail-soft on purpose: a seed
+  // error is logged and the request still proceeds — the seed is
+  // idempotent per section, the read/write actions re-run it on their
+  // own calls, and the next cold instance retries whatever is missing.
+  try {
+    await ensureCatalogSeed(db as unknown as Parameters<typeof ensureCatalogSeed>[0]);
+  } catch (err) {
+    console.error(
+      "kyva: catalog seed did not complete on this instance; it will be retried on demand.",
+      err instanceof Error ? err.message : err,
+    );
+  }
+
   return { client, db };
 }
 

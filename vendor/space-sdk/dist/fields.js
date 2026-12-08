@@ -3,7 +3,7 @@
 // the client, so the page carries no zod and no copy of any limit.
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { describeRequest } from "./client/field-props";
+import { describeRequest } from "./client/field-props.js";
 /**
  * Must be imported `with { type: "macro" }`; it reads the Space's
  * `server/src/actions.ts`, relative to the client build's working directory

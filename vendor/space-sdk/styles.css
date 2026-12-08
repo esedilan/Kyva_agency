@@ -52,6 +52,53 @@ html canvas {
   color: var(--text, #0f172a);
 }
 
+/* A `OneScreen` (sdk/src/client/one-screen.ts) already ends at the top of the
+ * host's bottom bar, so the root pads only by that bar: a page that is just the
+ * column does not scroll, and anything outside it can still scroll clear. */
+.hatch-space-root[data-hatch-space-root]:has([data-hatch-one-screen]) {
+  min-height: 100%;
+  min-height: 100dvh;
+  padding-bottom: max(
+    var(--bottom-padding, 0px),
+    var(--twsa-safe-area-inset-bottom, 0px)
+  );
+}
+
+[data-hatch-one-screen] > :not([data-hatch-one-screen-fill]) {
+  flex-shrink: 0;
+}
+
+/* The column already ends above the host's bar, so `pb-safe` on it or inside
+ * it would reserve the bar twice and leave an empty band. CSS can't select by
+ * computed position, so `pb-safe` stays on an element with a `fixed` or
+ * `absolute` class or an inline position, on a `<dialog>` or popover (the
+ * browser positions both), and inside any of them, even one outside the
+ * column, such as muse-ui's TabBar or a `fixed inset-0` shell; a bar fixed by
+ * the Space's own CSS class loses it. */
+[data-hatch-one-screen].pb-safe,
+[data-hatch-one-screen]
+  .pb-safe:not(
+    [class*="fixed"],
+    [class*="absolute"],
+    [style*="position"],
+    dialog,
+    [popover],
+    [class*="fixed"] *,
+    [class*="absolute"] *,
+    [style*="position"] *,
+    dialog *,
+    [popover] *
+  ) {
+  padding-bottom: 0;
+}
+
+/* The column's inline height is the viewport's, so a `OneScreen` inside
+ * another one's fill is capped to that fill and its rows stay above the outer
+ * column's rows. */
+[data-hatch-one-screen-fill] [data-hatch-one-screen] {
+  max-height: 100%;
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-hatch-host-theme][data-hatch-color-scheme="light"])
     .hatch-space-root[data-hatch-space-root] {

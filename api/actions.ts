@@ -8,7 +8,7 @@
 // Muse runtime: 200 { data } on success, non-200 { error } on failure.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { dispatchAction } from "./_lib/runtime";
+import { dispatchAction } from "./_lib/runtime.js";
 
 export const config = { maxDuration: 60 };
 

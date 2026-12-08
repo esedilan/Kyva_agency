@@ -1,6 +1,6 @@
-import { actionDescription, createPrivilegedExecutor, definePrivilegedContracts, definePrivilegedHandlers, isPrivilegedContract, isPrivilegedHandlers, z, type ActionDefinition as SharedActionDefinition, type ActionsModuleFor, type JsonValue, type PortableCtx } from "./server-contract";
-export { ACTION_BRAND, PRIVILEGED_CONTRACT_BRAND, PRIVILEGED_HANDLERS_FORMAT, z, type ActionRequest, type ActionResponse, type BlobClient, type BlobMetadata, type BlobPutData, type BlobPutOptions, type BlobUrlOptions, type JsonValue, type PortableCtx, type PrivilegedContract, type PrivilegedContractSpec, type PrivilegedContractsFor, type PrivilegedExecutor, type PrivilegedHandler, type PrivilegedHandlerEntry, type PrivilegedHandlers, type PrivilegedHandlersFor, type PrivilegedRequest, type PrivilegedResponse, type PrivilegedTransport, type SpaceDb, type SpaceDbAccessor, type Viewer, type LocalViewer, type CloudflareViewer, type PeerViewer, type SpaceRole, } from "./server-contract";
-import { type SpaceToolClient } from "./verticals";
+import { actionDescription, createPrivilegedExecutor, definePrivilegedContracts, definePrivilegedHandlers, isPrivilegedContract, isPrivilegedHandlers, z, type ActionDefinition as SharedActionDefinition, type ActionsModuleFor, type JsonValue, type PortableCtx } from "./server-contract.js";
+export { ACTION_BRAND, PRIVILEGED_CONTRACT_BRAND, PRIVILEGED_HANDLERS_FORMAT, z, type ActionRequest, type ActionResponse, type BlobClient, type BlobMetadata, type BlobPutData, type BlobPutOptions, type BlobUrlOptions, type JsonValue, type PortableCtx, type PrivilegedContract, type PrivilegedContractSpec, type PrivilegedContractsFor, type PrivilegedExecutor, type PrivilegedHandler, type PrivilegedHandlerEntry, type PrivilegedHandlers, type PrivilegedHandlersFor, type PrivilegedRequest, type PrivilegedResponse, type PrivilegedTransport, type SpaceDb, type SpaceDbAccessor, type Viewer, type LocalViewer, type CloudflareViewer, type PeerViewer, type SpaceRole, } from "./server-contract.js";
+import { type SpaceToolClient } from "./verticals.js";
 export { actionDescription, createPrivilegedExecutor, definePrivilegedContracts, definePrivilegedHandlers, isPrivilegedContract, isPrivilegedHandlers, };
 /** React Query key that can be invalidated across open clients for this space. */
 export type SpaceQueryKey = readonly JsonValue[];
@@ -177,9 +177,9 @@ export interface InferenceClient {
      */
     complete<T extends z.ZodType>(prompt: string, options: InferenceCompleteOptions<T>): Promise<z.infer<T>>;
 }
-export { TOOL_FINANCE_RESULT_SCHEMA, TOOL_FINANCE_SCHEMA, TOOL_FINANCE_TICKER_RESULT_SCHEMA, TOOL_FINANCE_TICKER_SCHEMA, TOOL_SPORTS_DATA_RESULT_SCHEMA, TOOL_SPORTS_DATA_SCHEMA, TOOL_WEATHER_RESULT_SCHEMA, TOOL_WEATHER_SCHEMA, TOOL_WEB_SEARCH_RESULT_SCHEMA, TOOL_WEB_SEARCH_SCHEMA, type GeneratedMedia, type GenerateMediaOptions, type GenerateMediaOrientation, type SpaceToolClient, type ToolFinanceInterval, type ToolFinanceOptions, type ToolFinanceResult, type ToolFinanceTickerResult, type ToolSearchLocation, type ToolSearchOptions, type ToolSearchResponse, type ToolSearchVertical, type ToolSportsDataResult, type ToolWeatherOptions, type ToolWeatherResult, type ToolWebSearchResult, } from "./verticals";
-export { SAVED_PRODUCT_IMAGE_KEY_PREFIX, SAVED_PRODUCT_LISTS_OWNER_ONLY_CODE, SAVED_PRODUCT_LISTS_UNAVAILABLE_BRAND, SavedProductListsUnavailableError, type SavedProductList, type SavedProductListItem, type SavedProductLists, type SavedProductPrice, type SavedProductRecord, } from "./saved_product_lists";
-export { SAVED_PRODUCTS_REQUEST_SCHEMA, SAVED_PRODUCTS_RESPONSE_SCHEMA, type SavedProducts, type SavedProductsActionOptions, type SavedProductsMessages, } from "./saved_products_action";
+export { TOOL_FINANCE_RESULT_SCHEMA, TOOL_FINANCE_SCHEMA, TOOL_FINANCE_TICKER_RESULT_SCHEMA, TOOL_FINANCE_TICKER_SCHEMA, TOOL_SPORTS_DATA_RESULT_SCHEMA, TOOL_SPORTS_DATA_SCHEMA, TOOL_WEATHER_RESULT_SCHEMA, TOOL_WEATHER_SCHEMA, TOOL_WEB_SEARCH_RESULT_SCHEMA, TOOL_WEB_SEARCH_SCHEMA, type GeneratedMedia, type GenerateMediaOptions, type GenerateMediaOrientation, type SpaceToolClient, type ToolFinanceInterval, type ToolFinanceOptions, type ToolFinanceResult, type ToolFinanceTickerResult, type ToolSearchLocation, type ToolSearchOptions, type ToolSearchResponse, type ToolSearchVertical, type ToolSportsDataResult, type ToolWeatherOptions, type ToolWeatherResult, type ToolWebSearchResult, } from "./verticals.js";
+export { SAVED_PRODUCT_IMAGE_KEY_PREFIX, SAVED_PRODUCT_LISTS_OWNER_ONLY_CODE, SAVED_PRODUCT_LISTS_UNAVAILABLE_BRAND, SavedProductListsUnavailableError, type SavedProductList, type SavedProductListItem, type SavedProductLists, type SavedProductPrice, type SavedProductRecord, } from "./saved_product_lists.js";
+export { SAVED_PRODUCTS_REQUEST_SCHEMA, SAVED_PRODUCTS_RESPONSE_SCHEMA, type SavedProducts, type SavedProductsActionOptions, type SavedProductsMessages, } from "./saved_products_action.js";
 /** Per-invocation context passed to every action handler. */
 export interface Ctx extends PortableCtx {
     readonly agent: AgentClient;
@@ -202,14 +202,14 @@ export declare function isAction(value: unknown): value is ActionDefinition;
  * Define a single action. The schemas drive both runtime validation (in the
  * worker) and static typing (on the client via `createActionClient`).
  */
-export declare const defineAction: <Req extends z.ZodType, Res extends z.ZodType>(spec: import("./server-contract").ActionFactoryInput<Ctx, Req, Res>) => SharedActionDefinition<Ctx, Req, Res>;
+export declare const defineAction: <Req extends z.ZodType, Res extends z.ZodType>(spec: import("./server-contract.js").ActionFactoryInput<Ctx, Req, Res>) => SharedActionDefinition<Ctx, Req, Res>;
 /**
  * The whole server side of a page of the owner's saved products: export
  * `getProducts: savedProductsAction({ messages })` and render its response.
  * Pass `"en"` for an English Space or supply all six messages in the Space's
  * UI language. Pass `lists` for a section of the declared lists.
  */
-export declare const savedProductsAction: (options: import("./saved_products_action").SavedProductsActionOptions) => SharedActionDefinition<Ctx, z.ZodObject<{}, z.core.$strict>, z.ZodObject<{
+export declare const savedProductsAction: (options: import("./saved_products_action.js").SavedProductsActionOptions) => SharedActionDefinition<Ctx, z.ZodObject<{}, z.core.$strict>, z.ZodObject<{
     lists: z.ZodArray<z.ZodObject<{
         list: z.ZodString;
         missing: z.ZodBoolean;
