@@ -418,6 +418,27 @@ body {
 @media (hover: none) {
   .rail-arrow { display: none; }
 }
+/* Slider progress track: a slim groove under a rail whose thumb is
+   sized to the visible fraction and travels with the scroll — the
+   element that makes a rail read as a slider at a glance. */
+.rail-progress {
+  position: relative;
+  margin-top: 12px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.rail-progress-thumb {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  min-width: 30px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), #7fb0ff);
+  will-change: transform;
+}
 
 /* Card lift used across discovery surfaces */
 .lift {
@@ -659,13 +680,21 @@ body {
   animation: kyva-backdrop-in 0.25s ease both;
 }
 
-/* ---- Shrinking site header ----
-   Once the page scrolls, the header condenses: its inner padding
-   eases down, the wordmark scales toward its compact cut, the shadow
-   deepens and an accent hairline sweeps in along the bottom edge.
-   One spring curve everywhere, transform/opacity/padding only. */
+/* ---- Site header ----
+   The header's box never changes size (fixed h-14 row in the shell);
+   once the page scrolls only its skin deepens — stronger glass and a
+   deeper shadow. One spring curve, transform/opacity only, so the
+   content below can never be pushed around by the bar. */
 .site-header {
   transition: box-shadow 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* Phones: the header row is a fixed-height box (h-14 in the shell)
+   and the wordmark takes its compact cut, so logo + sign-in +
+   create-account always fit the viewport's width on one line and
+   the header can never widen or re-measure the page under it. */
+@media (max-width: 480px) {
+  .site-header .logo-mark { font-size: 17px; }
+  .site-header .logo-sub { font-size: 8.5px; letter-spacing: 0.32em; }
 }
 .header-inner {
   transition: padding 0.55s cubic-bezier(0.22, 1, 0.36, 1);
@@ -673,10 +702,6 @@ body {
 .header-logo {
   transform-origin: left center;
   transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
-}
-.header-accent {
-  transform-origin: left center;
-  transition: transform 0.8s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.5s ease;
 }
 
 /* ---- Living header logo ----
@@ -723,6 +748,11 @@ body {
   display: inline;
   transform: none;
 }
+/* THE one gradient line of the brand mark — a single blue-only
+   hairline under the wordmark (accent into light blue, no green
+   anywhere in it). The header used to carry a second gradient line
+   along its bottom edge and the loader a second one as its bar;
+   both are gone: one line, shared by header and loader alike. */
 .logo-live::after {
   content: "";
   position: absolute;
@@ -732,7 +762,7 @@ body {
   height: 2px;
   border-radius: 999px;
   pointer-events: none;
-  background: linear-gradient(90deg, var(--accent), #20a47a);
+  background: linear-gradient(90deg, var(--accent), #7fb0ff);
   transform: scaleX(0);
   transform-origin: left center;
   animation: kyva-logo-rule 5.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
@@ -771,17 +801,15 @@ body {
   animation: kyva-connect-beam-v 2.7s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-/* ---- Plans hero: animated 95 / 5 split bar ---- */
-@keyframes kyva-split-pro {
-  from { width: 0%; }
-  to { width: 95%; }
+/* ---- Plans hero: the 95 / 5 split bar ----
+   A REAL element, not a picture of one: two plain spans whose widths
+   are set inline by the SplitBar component the first time the bar
+   scrolls into view, easing from 0 to their 95% / 5% shares on this
+   transition. Nothing is keyframed at page load anymore, so the fill
+   is always there to be seen — and verified — when the bar arrives. */
+.split-fill {
+  transition: width 1.6s cubic-bezier(0.22, 1, 0.36, 1);
 }
-@keyframes kyva-split-kyva {
-  from { width: 0%; }
-  to { width: 5%; }
-}
-.split-pro { animation: kyva-split-pro 1.5s cubic-bezier(0.22, 1, 0.36, 1) 0.35s both; }
-.split-kyva { animation: kyva-split-kyva 1.5s cubic-bezier(0.22, 1, 0.36, 1) 0.35s both; }
 
 /* ---- Splash loader: the K brand mark, staged ----
    The loader no longer uses the mascot: the official K logo tile
@@ -799,7 +827,7 @@ body {
   to { transform: rotate(360deg); }
 }
 .splash-ring {
-  background: conic-gradient(from 0deg, transparent 0deg, var(--accent) 70deg, transparent 150deg, rgba(32, 164, 122, 0.7) 230deg, transparent 310deg);
+  background: conic-gradient(from 0deg, transparent 0deg, var(--accent) 70deg, transparent 150deg, rgba(67, 132, 255, 0.7) 230deg, transparent 310deg);
   animation: kyva-splash-ring 2.8s linear infinite;
   will-change: transform;
 }
@@ -933,8 +961,9 @@ body {
   .shimmer { animation: none; }
   .splash-letter, .splash-kubi, .splash-bar, .splash-fade, .cine-img, .blur-in, .price-pop, .panel-in, .dot-ring, .bar-in, .type-caret { animation: none; }
   .splash-logo, .splash-ring, .splash-tile-sheen, .logo-live .logo-mark, .logo-live::after { animation: none; }
-  .connect-l, .connect-r, .connect-beam-dot, .connect-beam-dot-v, .split-pro, .split-kyva { animation: none; }
+  .connect-l, .connect-r, .connect-beam-dot, .connect-beam-dot-v { animation: none; }
+  .split-fill { transition: none; }
   .splash { transition: none; }
-  .site-header, .header-inner, .header-logo, .header-accent { transition: none; }
+  .site-header, .header-inner, .header-logo { transition: none; }
   ::view-transition-old(root), ::view-transition-new(root), ::view-transition-group(*) { animation: none; }
 }

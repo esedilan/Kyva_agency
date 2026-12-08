@@ -57,7 +57,7 @@ export function Logo({ light = false, compact = false, horizontal = false }: { l
           KYV<span className="inline-block -translate-y-[1px]">Λ</span>
         </span>
         <span className="h-4 w-px shrink-0" style={{ background: sub }} aria-hidden="true" />
-        <span className="text-[9.5px] font-bold tracking-[0.44em]" style={{ color: sub }} aria-hidden="true">
+        <span className="logo-sub text-[9.5px] font-bold tracking-[0.44em]" style={{ color: sub }} aria-hidden="true">
           AGENCY
         </span>
       </span>
@@ -428,16 +428,61 @@ export function DragRail({
   className = "",
   label,
   arrows = false,
+  controls = false,
+  progress = false,
   group = false,
 }: {
   children: ReactNode;
   className?: string;
   label?: string;
   arrows?: boolean;
+  /** Render a header row — the rail's label plus always-visible
+   *  prev / next buttons — so the rail reads as a slider at every
+   *  width, touch included (the floating edge arrows are hover-only
+   *  and never appear on phones). */
+  controls?: boolean;
+  /** Render a scroll progress track under the rail: the unmistakable
+   *  signature of a slider. The thumb is driven straight to the DOM
+   *  from the scroll handler, so scrolling never re-renders the rail. */
+  progress?: boolean;
   group?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLSpanElement>(null);
   const drag = useRef({ down: false, startX: 0, startL: 0, moved: false, suppress: false });
+
+  const paintProgress = () => {
+    const el = ref.current;
+    const track = trackRef.current;
+    const thumb = thumbRef.current;
+    if (!el || !track || !thumb) return;
+    const sw = el.scrollWidth;
+    const cw = el.clientWidth;
+    if (sw <= cw + 1) {
+      track.style.display = "none";
+      return;
+    }
+    track.style.display = "";
+    const trackW = track.clientWidth;
+    const w = Math.max(30, (cw / sw) * trackW);
+    const x = Math.min(trackW - w, (el.scrollLeft / sw) * trackW);
+    thumb.style.width = `${w}px`;
+    thumb.style.transform = `translateX(${x}px)`;
+  };
+
+  useEffect(() => {
+    if (!progress) return;
+    paintProgress();
+    const t1 = window.setTimeout(paintProgress, 350);
+    const t2 = window.setTimeout(paintProgress, 1200);
+    window.addEventListener("resize", paintProgress);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.removeEventListener("resize", paintProgress);
+    };
+  });
 
   // Mouse wheel: vertical scrolling over the rail travels it sideways
   // while it still has room in that direction; at the ends the page
@@ -508,30 +553,63 @@ export function DragRail({
       onPointerCancel={endDrag}
       onPointerLeave={endDrag}
       onClickCapture={onClickCapture}
+      onScroll={progress ? paintProgress : undefined}
     >
       {children}
     </div>
   );
-  if (!arrows) return rail;
+  if (!arrows && !progress && !controls) return rail;
   return (
     <div className="rail-shell relative">
+      {controls && (
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <p className="text-[12px] font-extrabold uppercase tracking-[0.18em] text-[var(--faint)]">{label}</p>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => glide(-1)}
+              aria-label={t("rail.prev")}
+              className="grid h-9 w-9 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-[0_6px_16px_rgba(16,24,32,0.1)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-90"
+            >
+              <ChevronLeft size={17} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={() => glide(1)}
+              aria-label={t("rail.next")}
+              className="grid h-9 w-9 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-[0_6px_16px_rgba(16,24,32,0.1)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-90"
+            >
+              <ChevronRight size={17} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
       {rail}
-      <button
-        type="button"
-        onClick={() => glide(-1)}
-        aria-label={t("rail.prev")}
-        className="rail-arrow glass-strong absolute left-2 top-1/2 z-10 hidden h-10 w-10 place-items-center rounded-full text-[var(--text)] shadow-[0_10px_24px_rgba(16,24,32,0.2)] lg:grid"
-      >
-        <ChevronLeft size={19} aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        onClick={() => glide(1)}
-        aria-label={t("rail.next")}
-        className="rail-arrow glass-strong absolute right-2 top-1/2 z-10 hidden h-10 w-10 place-items-center rounded-full text-[var(--text)] shadow-[0_10px_24px_rgba(16,24,32,0.2)] lg:grid"
-      >
-        <ChevronRight size={19} aria-hidden="true" />
-      </button>
+      {arrows && (
+        <>
+          <button
+            type="button"
+            onClick={() => glide(-1)}
+            aria-label={t("rail.prev")}
+            className="rail-arrow glass-strong absolute left-2 top-1/2 z-10 hidden h-10 w-10 place-items-center rounded-full text-[var(--text)] shadow-[0_10px_24px_rgba(16,24,32,0.2)] lg:grid"
+          >
+            <ChevronLeft size={19} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => glide(1)}
+            aria-label={t("rail.next")}
+            className="rail-arrow glass-strong absolute right-2 top-1/2 z-10 hidden h-10 w-10 place-items-center rounded-full text-[var(--text)] shadow-[0_10px_24px_rgba(16,24,32,0.2)] lg:grid"
+          >
+            <ChevronRight size={19} aria-hidden="true" />
+          </button>
+        </>
+      )}
+      {progress && (
+        <div ref={trackRef} className="rail-progress" aria-hidden="true">
+          <span ref={thumbRef} className="rail-progress-thumb" />
+        </div>
+      )}
     </div>
   );
 }

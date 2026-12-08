@@ -484,27 +484,36 @@ export function Landing({ shell }: { shell: Shell }) {
           </div>
         </div>
       </section>
-      {/* CATEGORY RAIL */}
-      <DragRail label={t("cats.label")} className="kyva-rise rail-pad-sm -mx-4 mt-6 gap-4 px-4">
+      {/* CATEGORY SLIDER — unmistakably a slider: a labeled header row
+          with real prev / next buttons, snap points, and a progress
+          track under the rail. Every item is the SAME fixed geometry
+          (84px column, centered 68px circle, a label zone that always
+          reserves exactly two lines), so a long category name can no
+          longer break the symmetry of the row. */}
+      <DragRail controls progress label={t("cats.label")} className="kyva-rise rail-pad-sm -mx-4 mt-6 snap-x gap-2 px-4">
         {boot.data?.categories.map((c) => (
           <button
             key={c.id}
             type="button"
             onClick={() => shell.go({ name: "explore", category: c.name })}
-            className="group w-[76px] shrink-0 text-center"
+            className="group flex w-[84px] shrink-0 snap-start flex-col items-center text-center"
             aria-label={`${t("cats.explore")} ${c.name}`}
           >
-            <span className="block h-[68px] w-[68px] overflow-hidden rounded-full border-2 border-white shadow-[0_8px_20px_rgba(16,24,32,0.16)] ring-1 ring-black/5 transition duration-500 group-hover:scale-105 group-active:scale-95">
+            <span className="block h-[68px] w-[68px] shrink-0 overflow-hidden rounded-full border-2 border-white shadow-[0_8px_20px_rgba(16,24,32,0.16)] ring-1 ring-black/5 transition duration-500 group-hover:scale-105 group-active:scale-95">
               <img src={categoryImage(c.name, c.slug)} alt="" className="h-full w-full object-cover" loading="lazy" />
             </span>
-            <span className="mt-2 line-clamp-2 block text-[11px] font-bold leading-tight text-[var(--dim)] transition group-hover:text-[var(--text)]">{c.name}</span>
+            <span className="mt-2 flex h-[30px] w-full items-start justify-center">
+              <span className="line-clamp-2 text-[11px] font-bold leading-tight text-[var(--dim)] transition group-hover:text-[var(--text)]">{c.name}</span>
+            </span>
           </button>
         ))}
         {boot.isPending &&
           Array.from({ length: 8 }).map((_, i) => (
-            <span key={i} className="block w-[76px] shrink-0" aria-hidden="true">
-              <span className="shimmer block h-[68px] w-[68px] rounded-full" />
-              <span className="shimmer mx-auto mt-2 block h-3 w-12 rounded" />
+            <span key={i} className="flex w-[84px] shrink-0 flex-col items-center" aria-hidden="true">
+              <span className="shimmer block h-[68px] w-[68px] shrink-0 rounded-full" />
+              <span className="mt-2 flex h-[30px] w-full items-start justify-center">
+                <span className="shimmer block h-3 w-12 rounded" />
+              </span>
             </span>
           ))}
       </DragRail>
@@ -1048,8 +1057,9 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
            profiles, so its hero is built out of them: monumental type
            over the orbit glow, a living stack of REAL featured profiles'
            avatars, the platform's real counters, and the trust rules
-           stated up front. Below it, the same search + filters + grid
-           of profile cards — nothing here is a request or an ad. */
+           stated up front. Below it, ONLY the grid of profile cards:
+           no search bar, no category rail, no filters — that listing
+           chrome belongs to Explore services alone. */
         <section aria-labelledby="pros-h" className="clip-x relative pb-2 pt-8 sm:pt-10">
           <div
             aria-hidden="true"
@@ -1138,6 +1148,8 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
           {t("explore.intro")}
         </p>
       )}
+      {focus !== "professionals" && (
+      <>
       <div className="explore-sticky sticky top-[var(--kyva-header-h,57px)] z-30 -mx-4 px-4 pb-4 pt-4">
         <div className="relative">
           <div className="glass-strong shine flex items-center gap-2 rounded-full p-2 pl-5">
@@ -1241,6 +1253,8 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
             {t("explore.onlyVerified")}
           </label>
         </div>
+      )}
+      </>
       )}
 
       <p className="mt-6 text-sm font-semibold text-[var(--dim)]" role="status">
@@ -2249,6 +2263,49 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
 
 // ---------------- Plans ----------------
 
+/**
+ * The 95 / 5 revenue-split bar as a REAL animated element: two plain
+ * spans that start at 0% width and ease out to their shares the first
+ * time the bar scrolls into view (IntersectionObserver, with a safety
+ * fallback so it can never sit empty). It is deliberately NOT a
+ * role="img" picture of a bar — the fill is live layout, visible and
+ * verifiable in the DOM, and the figures are also spoken by the text
+ * labels beside it, so the bar itself is aria-hidden decoration.
+ */
+function SplitBar() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [filled, setFilled] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const fallback = window.setTimeout(() => setFilled(true), 2000);
+    if (!("IntersectionObserver" in window)) {
+      setFilled(true);
+      return () => window.clearTimeout(fallback);
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setFilled(true);
+          io.disconnect();
+        }
+      },
+      { threshold: 0.35 },
+    );
+    io.observe(el);
+    return () => {
+      window.clearTimeout(fallback);
+      io.disconnect();
+    };
+  }, []);
+  return (
+    <div ref={ref} className="mt-3 flex h-4 gap-[3px] overflow-hidden rounded-full bg-white/10" aria-hidden="true">
+      <span className="split-fill block h-full rounded-full bg-[#20a47a]" style={{ width: filled ? "95%" : "0%" }} />
+      <span className="split-fill block h-full rounded-full bg-[#4384ff]" style={{ width: filled ? "5%" : "0%", transitionDelay: "150ms" }} />
+    </div>
+  );
+}
+
 export function Plans({ shell }: { shell: Shell }) {
   const plans: Array<{
     key: "client" | "professional";
@@ -2374,10 +2431,7 @@ export function Plans({ shell }: { shell: Shell }) {
               <p className="flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.18em] text-white/70">
                 <Scale size={14} className="text-[#ffd479]" aria-hidden="true" /> Así se reparte cada contratación pagada
               </p>
-              <div className="mt-3 flex h-4 gap-[3px] overflow-hidden rounded-full" role="img" aria-label="De cada contratación pagada, el 95% es para el profesional y el 5% es la comisión de KYVA">
-                <span className="split-pro block h-full rounded-full bg-[#20a47a]" />
-                <span className="split-kyva block h-full rounded-full bg-[#4384ff]" />
-              </div>
+              <SplitBar />
               <div className="mt-2.5 flex items-start justify-between gap-3 text-xs font-bold">
                 <span className="text-[#7fe3c3]">95% · el profesional</span>
                 <span className="text-right text-[#9fc2ff]">5% · KYVA</span>

@@ -87,7 +87,7 @@ function Splash({ leaving, onDismiss }: { leaving: boolean; onDismiss: () => voi
       className={`splash fixed inset-0 z-[100] grid place-items-center overflow-hidden ${leaving ? "splash-exit" : ""}`}
       style={{
         background:
-          "radial-gradient(40rem 26rem at 85% -10%, rgba(36,107,253,0.22), transparent 60%), radial-gradient(36rem 24rem at -10% 90%, rgba(32,164,122,0.16), transparent 60%), var(--bg)",
+          "radial-gradient(40rem 26rem at 85% -10%, rgba(36,107,253,0.22), transparent 60%), radial-gradient(36rem 24rem at -10% 90%, rgba(67,132,255,0.14), transparent 60%), var(--bg)",
       }}
       role="status"
       aria-label={t("splash.loading")}
@@ -109,7 +109,7 @@ function Splash({ leaving, onDismiss }: { leaving: boolean; onDismiss: () => voi
           {t("splash.tagline")}
         </p>
         <div className="splash-fade mt-7 h-[3px] w-52 overflow-hidden rounded-full bg-[var(--surface-2)]" style={{ animationDelay: "0.3s" }} aria-hidden="true">
-          <div className="splash-bar h-full w-full rounded-full bg-[linear-gradient(90deg,var(--accent),#20a47a)]" />
+          <div className="splash-bar h-full w-full rounded-full bg-[var(--accent)]" />
         </div>
         <p className="splash-fade mt-5 text-[11px] font-semibold text-[var(--faint)]" style={{ animationDelay: "0.9s" }}>
           {t("splash.skip")}
@@ -646,7 +646,12 @@ export function App() {
       payments: t("menu.payments"),
       membership: t("menu.membership"),
     };
-    const label = titles[route.name];
+    // The professionals destination is its own page (profiles only),
+    // so it carries its own tab title instead of inheriting Explore's.
+    const label =
+      route.name === "explore" && route.focus === "professionals"
+        ? t("nav.professionals")
+        : titles[route.name];
     document.title = label ? `${label} | KYVA AGENCY` : brand;
   }, [route, lang]);
   const isAdmin = user?.accountType === "admin";
@@ -726,17 +731,22 @@ export function App() {
       )}
       <header
         ref={headerRef}
-        className={`site-header sticky top-0 z-40 border-b pt-safe backdrop-blur-[22px] backdrop-saturate-[1.7] ${scrolled ? "border-[var(--border)] bg-[var(--glass-bg-strong)] shadow-[0_16px_40px_rgba(16,24,32,0.17)]" : "border-[var(--glass-border)] bg-[var(--glass-bg)] shadow-[0_6px_24px_rgba(16,24,32,0.06)]"}`}
+        className={`site-header sticky top-0 z-40 overflow-x-clip border-b pt-safe backdrop-blur-[22px] backdrop-saturate-[1.7] ${scrolled ? "border-[var(--border)] bg-[var(--glass-bg-strong)] shadow-[0_16px_40px_rgba(16,24,32,0.17)]" : "border-[var(--glass-border)] bg-[var(--glass-bg)] shadow-[0_6px_24px_rgba(16,24,32,0.06)]"}`}
       >
         {/* One slim line at EVERY width: the one-line wordmark, a pill
             nav that never wraps, and the secondary controls (theme,
             role switch) stepping aside below xl — they live in the
             account hub and the footer — so the bar can never break
-            into two rows on desktop again. The condense on scroll is
-            purely visual (deeper glass, shadow, accent hairline): the
-            height never changes, so nothing below it ever jumps. */}
-        <div className="header-inner mx-auto flex max-w-7xl flex-nowrap items-center gap-2 px-4 py-2">
-          <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="logo-live shrink-0 rounded-lg px-1.5 pb-2 pt-1.5 transition duration-300 hover:bg-[var(--surface-2)] hover:scale-[1.02] active:scale-95">
+            into two rows on desktop again. The row's height is FIXED
+            (h-14, no vertical padding): on mobile the bar used to
+            re-measure itself as webfonts and avatars settled and as
+            the condense state toggled, and every re-measure shoved
+            the whole page up or down. A fixed box, min-w-0 children
+            and an overflow clip make the header physically unable to
+            move the content under it; the condense on scroll stays
+            purely visual (deeper glass, shadow, accent hairline). */}
+        <div className="header-inner mx-auto flex h-14 min-w-0 max-w-7xl flex-nowrap items-center gap-1.5 px-3 sm:gap-2 sm:px-4">
+          <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="logo-live shrink-0 rounded-lg px-1 py-1.5 transition duration-300 hover:bg-[var(--surface-2)] hover:scale-[1.02] active:scale-95 sm:px-1.5">
             <Logo horizontal />
           </button>
           <nav className="ml-1 hidden flex-nowrap items-center gap-0.5 lg:flex" aria-label={t("nav.main")}>
@@ -909,23 +919,19 @@ export function App() {
               </>
             ) : (
               <>
-                <button type="button" onClick={() => go({ name: "login" })} className="whitespace-nowrap rounded-full px-3 py-2 text-sm font-bold text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)]">
+                <button type="button" onClick={() => go({ name: "login" })} className="whitespace-nowrap rounded-full px-2 py-2 text-[13px] font-bold text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)] sm:px-3 sm:text-sm">
                   {t("nav.login")}
                 </button>
-                <button type="button" onClick={() => go({ name: "register" })} className="whitespace-nowrap rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white shadow-[0_8px_20px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-95">
+                <button type="button" onClick={() => go({ name: "register" })} className="whitespace-nowrap rounded-full bg-[var(--accent)] px-3 py-2 text-[13px] font-bold text-white shadow-[0_8px_20px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-95 sm:px-4 sm:py-2.5 sm:text-sm">
                   {t("nav.register")}
                 </button>
               </>
             )}
           </div>
         </div>
-        {/* Accent hairline: sweeps in along the bottom edge exactly when
-            the header condenses — the visible signature of the shrink. */}
-        <span
-          aria-hidden="true"
-          className="header-accent pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-[linear-gradient(90deg,var(--accent),#20a47a_55%,var(--accent))]"
-          style={{ transform: scrolled ? "scaleX(1)" : "scaleX(0)", opacity: scrolled ? 1 : 0 }}
-        />
+        {/* No second gradient line along the header's bottom edge:
+            the brand carries exactly ONE gradient line — the blue
+            hairline under the wordmark itself (.logo-live::after). */}
       </header>
 
       <main className="clip-x flex-1 pb-32 lg:pb-0">
