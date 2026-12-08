@@ -342,11 +342,13 @@ async function isImmediateTrack(db: Db, clientId: number, professionalId: number
  * the immediate track, held on the escrow track), moves the contract
  * to `paid` and notifies both parties with the full breakdown.
  */
+type PayMethod = "card" | "spei" | "mercadopago" | "oxxo";
+
 async function settleContractPayment(
   db: Db,
   contract: ContractRow,
   payerId: number,
-  method: "card" | "spei",
+  method: PayMethod,
 ): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutId: number; payoutReference: string; mode: "immediate" | "escrow"; discountApplied: number }> {
   const immediate = await isImmediateTrack(db, contract.clientId, contract.professionalId);
   const mode: "immediate" | "escrow" = immediate ? "immediate" : "escrow";
@@ -1403,6 +1405,91 @@ function ref(prefix: string): string {
 async function notify(db: Db, userId: number, kind: string, text: string) {
   await db.insert(schema.notifications).values({ userId, kind, text });
 }
+
+// ---------- KYVA CONNECT calls (WebRTC) + Conferencias ----------
+
+type CallRow = typeof schema.calls.$inferSelect;
+
+/** Keeps the thread's call card (the message payload JSON) in step
+ * with the call row: outcome + duration, and the conference id once
+ * the post-call summary has been filed. */
+async function syncCallCard(db: Db, call: CallRow, conferenceId?: number) {
+  if (!call.messageId) return;
+  const msg = (await db.select().from(schema.messages).where(eq(schema.messages.id, call.messageId)).limit(1))[0];
+  if (!msg) return;
+  let payload: Record<string, unknown> = {};
+  if (msg.payload) {
+    try { payload = JSON.parse(msg.payload) as Record<string, unknown>; } catch { payload = {}; }
+  }
+  payload.callId = call.id;
+  payload.callKind = call.kind;
+  payload.outcome = call.status;
+  payload.durationSec = call.durationSec;
+  if (conferenceId !== undefined) payload.conferenceId = conferenceId;
+  await db.update(schema.messages).set({ payload: JSON.stringify(payload) }).where(eq(schema.messages.id, msg.id));
+}
+
+/** Lazy ring expiry: a call nobody answers within 75 seconds is
+ * missed. Runs wherever the call is read, so no scheduler is needed. */
+async function expireStaleCall(db: Db, call: CallRow): Promise<CallRow> {
+  if (call.status === "ringing" && Date.now() - call.createdAt.getTime() > 75_000) {
+    const endedAt = new Date();
+    await db
+      .update(schema.calls)
+      .set({ status: "missed", endedAt, updatedAt: endedAt })
+      .where(eq(schema.calls.id, call.id));
+    const updated: CallRow = { ...call, status: "missed", endedAt, updatedAt: endedAt };
+    await syncCallCard(db, updated);
+    return updated;
+  }
+  return call;
+}
+
+/** Loads a call and proves the user is one of its two participants. */
+async function loadCallFor(db: Db, callId: number, userId: number): Promise<CallRow> {
+  const call = (await db.select().from(schema.calls).where(eq(schema.calls.id, callId)).limit(1))[0];
+  if (!call || (call.callerId !== userId && call.calleeId !== userId)) {
+    throw new Error("Llamada no encontrada.");
+  }
+  return call;
+}
+
+/** The contract a conversation's calls belong to: the conversation's
+ * own contract when it has one, else the pair's newest live contract,
+ * else null (the conference then lives on the conversation alone). */
+async function resolveCallContractId(db: Db, conv: ConvRow): Promise<number | null> {
+  if (conv.contractId) return conv.contractId;
+  const rows = await db
+    .select()
+    .from(schema.contracts)
+    .where(and(eq(schema.contracts.clientId, conv.clientId), eq(schema.contracts.professionalId, conv.professionalId)))
+    .orderBy(desc(schema.contracts.id));
+  const live = rows.find((c) => c.status !== "cancelled" && c.status !== "refunded");
+  return live?.id ?? null;
+}
+
+function parseStringList(s: string): string[] {
+  try {
+    const v = JSON.parse(s) as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+const conferenceView = (c: typeof schema.conferences.$inferSelect) => ({
+  conferenceId: c.id,
+  contractId: c.contractId ?? 0,
+  summary: c.summary,
+  agreements: parseStringList(c.agreements),
+  decisions: parseStringList(c.decisions),
+  nextSteps: parseStringList(c.nextSteps),
+  topics: parseStringList(c.topics),
+  durationSec: c.durationSec,
+  kind: c.kind,
+  sourceKind: c.sourceKind,
+  createdAt: c.createdAt.toISOString(),
+});
 
 type ConvRow = typeof schema.conversations.$inferSelect;
 
@@ -2606,6 +2693,7 @@ const SCHEMA_TABLES: string[] = [
   "reports", "support_entries", "abuse_events", "app_settings",
   "password_resets", "skill_tests", "referrals", "saved_searches",
   "recurring_plans", "contact_messages", "contact_challenges",
+  "mp_payments", "fiscal_profiles", "invoices",
 ];
 
 const SCHEMA_COLUMNS: Array<[string, string]> = [
@@ -2638,6 +2726,235 @@ async function rawAll(db: Db, text: string): Promise<Array<Record<string, unknow
   if (typeof runner.all !== "function") throw new Error("raw queries unavailable");
   const rows = await runner.all(sql.raw(text));
   return rows ?? [];
+}
+
+// ---------- Mercado Pago + CFDI (facturación) ----------
+// Second payment rail, owner-chosen: Mercado Pago — card, MP account
+// balance and cash at OXXO with a payment slip. Like KYVA PAY/Stripe,
+// the rail runs in a clearly labeled TEST mode: charges are recorded
+// with their real references and no real money moves until the owner
+// pastes his Mercado Pago credentials in KYVA ADMIN and expressly
+// activates live charging. CFDI invoicing follows the same rule: the
+// full request → issue → cancel flow works in test mode with KYVA
+// test folios, and real SAT-stamped CFDIs start only when the owner
+// connects a PAC and each emisor loads their CSD certificates.
+
+const MP_PROVIDER = {
+  name: "Mercado Pago",
+  mode: "test" as "test" | "live",
+  liveCharges: false,
+  oxxoExpiryHours: 72,
+};
+
+type MpRow = typeof schema.mpPayments.$inferSelect;
+
+/** OXXO slip number: 14 numeric digits, grouped for display by the UI. */
+function oxxoTicketNumber(): string {
+  const bytes = new Uint8Array(14);
+  try {
+    crypto.getRandomValues(bytes);
+  } catch {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => String(b % 10)).join("");
+}
+
+/** Marks every overdue pending OXXO slip as expired (lazy, on read). */
+async function expireMpPayments(db: Db): Promise<void> {
+  const now = new Date();
+  const pending = await db
+    .select()
+    .from(schema.mpPayments)
+    .where(and(eq(schema.mpPayments.status, "pending"), eq(schema.mpPayments.mpMethod, "oxxo")));
+  for (const p of pending) {
+    if (p.expiresAt && p.expiresAt.getTime() <= now.getTime()) {
+      await db
+        .update(schema.mpPayments)
+        .set({ status: "expired", updatedAt: now })
+        .where(eq(schema.mpPayments.id, p.id));
+    }
+  }
+}
+
+/** Membership activation shared by the Mercado Pago rail (mirrors `subscribe`). */
+async function activateSubscriptionMp(db: Db, userId: number, plan: "client" | "professional", method: PayMethod, reference: string) {
+  await db.insert(schema.payments).values({
+    userId,
+    kind: "subscription",
+    plan,
+    amount: 50,
+    method,
+    status: "confirmed_test",
+    reference,
+    commissionMxn: 50,
+    proNetMxn: 0,
+  });
+  const now = new Date();
+  const end = new Date(now.getTime() + 30 * 864e5);
+  const cancelled = await db
+    .select()
+    .from(schema.subscriptions)
+    .where(and(eq(schema.subscriptions.userId, userId), eq(schema.subscriptions.plan, plan), eq(schema.subscriptions.status, "cancelled")))
+    .limit(1);
+  if (cancelled[0]) {
+    await db
+      .update(schema.subscriptions)
+      .set({ status: "active", startedAt: now, currentPeriodEnd: end })
+      .where(eq(schema.subscriptions.id, cancelled[0].id));
+  } else {
+    await db
+      .insert(schema.subscriptions)
+      .values({ userId, plan, status: "active", priceMxn: 50, startedAt: now, currentPeriodEnd: end });
+  }
+  await notify(db, userId, "subscription", `Tu membresía ${plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL"} pagada con Mercado Pago está activa hasta el ${end.toLocaleDateString("es-MX")}.`);
+}
+
+/** Wallet deposit effect shared by the Mercado Pago rail (2% fee, mirrors `depositWallet`). */
+async function applyWalletDepositMp(db: Db, userId: number, gross: number, method: PayMethod, reference: string): Promise<void> {
+  const feeMxn = Math.round(gross * WALLET_DEPOSIT_FEE_RATE);
+  const netMxn = gross - feeMxn;
+  await db.insert(schema.walletDeposits).values({ userId, grossMxn: gross, feeMxn, netMxn, method, reference });
+  await creditWallet(db, userId, netMxn);
+  await notify(db, userId, "payment", `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${reference}.`);
+}
+
+/**
+ * Applies a confirmed Mercado Pago payment's real effects, exactly
+ * once: contract → the shared KYVA PAY settlement (95/5 split, escrow
+ * double track); subscription → membership activation; wallet deposit
+ * → 2% fee + balance credit. Throws when the underlying operation is
+ * no longer applicable (e.g. the contract was already paid another
+ * way), so a late OXXO confirmation can never double-charge.
+ */
+async function applyMpEffects(db: Db, mp: MpRow): Promise<void> {
+  const ledgerMethod: PayMethod = mp.mpMethod === "oxxo" ? "oxxo" : "mercadopago";
+  if (mp.purpose === "contract") {
+    if (!mp.contractId) throw new Error("Este pago no está ligado a una contratación.");
+    const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, mp.contractId)).limit(1);
+    const c = rows[0];
+    if (!c || c.clientId !== mp.userId) throw new Error("Contratación no encontrada para este pago.");
+    if (c.status !== "pending_payment") throw new Error("Esta contratación ya no está pendiente de pago: el pago de OXXO llegó después de otro pago o de una cancelación. KYVA ADMIN debe revisar la devolución.");
+    const existing = await db
+      .select()
+      .from(schema.payments)
+      .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.status, "confirmed_test")));
+    if (existing.length > 0) throw new Error("Este pago ya fue registrado (protección contra pagos duplicados).");
+    await settleContractPayment(db, c, mp.userId, ledgerMethod);
+  } else if (mp.purpose === "subscription") {
+    const plan = mp.plan === "professional" ? "professional" : "client";
+    const current = await activeSub(db, mp.userId, plan);
+    if (current) throw new Error("Ya tienes esta membresía activa: el pago llegó después de otra activación. KYVA ADMIN debe revisar la devolución.");
+    await activateSubscriptionMp(db, mp.userId, plan, ledgerMethod, mp.reference);
+  } else {
+    await applyWalletDepositMp(db, mp.userId, mp.amountMxn, ledgerMethod, mp.reference);
+  }
+}
+
+/** Confirms a Mercado Pago payment (test-mode stand-in for the webhook) and applies its effects. */
+async function confirmMpPaymentRow(db: Db, mp: MpRow): Promise<void> {
+  await applyMpEffects(db, mp);
+  await db
+    .update(schema.mpPayments)
+    .set({ status: "confirmed_test", confirmedAt: new Date(), updatedAt: new Date() })
+    .where(eq(schema.mpPayments.id, mp.id));
+}
+
+// ---------- Fiscal data (CFDI) ----------
+// SAT catalogs used by the invoice forms. Codes are the official
+// c_RegimenFiscal / c_UsoCFDI keys; the labels are their official
+// names. Only the common regimes/usos are listed — the profile stores
+// the code, so the full catalog can grow without a migration.
+
+const REGIMENES_FISCALES: Array<{ code: string; label: string }> = [
+  { code: "601", label: "General de Ley Personas Morales" },
+  { code: "603", label: "Personas Morales con Fines no Lucrativos" },
+  { code: "605", label: "Sueldos y Salarios e Ingresos Asimilados a Salarios" },
+  { code: "606", label: "Arrendamiento" },
+  { code: "607", label: "Régimen de Enajenación o Adquisición de Bienes" },
+  { code: "608", label: "Demás ingresos" },
+  { code: "610", label: "Residentes en el Extranjero sin Establecimiento Permanente en México" },
+  { code: "611", label: "Ingresos por Dividendos (socios y accionistas)" },
+  { code: "612", label: "Personas Físicas con Actividades Empresariales y Profesionales" },
+  { code: "614", label: "Ingresos por intereses" },
+  { code: "615", label: "Régimen de los ingresos por obtención de premios" },
+  { code: "616", label: "Sin obligaciones fiscales" },
+  { code: "620", label: "Sociedades Cooperativas de Producción que optan por diferir sus ingresos" },
+  { code: "621", label: "Incorporación Fiscal" },
+  { code: "622", label: "Actividades Agrícolas, Ganaderas, Silvícolas y Pesqueras" },
+  { code: "623", label: "Opcional para Grupos de Sociedades" },
+  { code: "624", label: "Coordinados" },
+  { code: "625", label: "Régimen de las Actividades Empresariales con ingresos a través de Plataformas Tecnológicas" },
+  { code: "626", label: "Régimen Simplificado de Confianza" },
+];
+
+const USOS_CFDI: Array<{ code: string; label: string }> = [
+  { code: "G01", label: "Adquisición de mercancías" },
+  { code: "G03", label: "Gastos en general" },
+  { code: "I01", label: "Construcciones" },
+  { code: "I08", label: "Otra maquinaria y equipo" },
+  { code: "D01", label: "Honorarios médicos, dentales y gastos hospitalarios" },
+  { code: "D10", label: "Pagos por servicios educativos (colegiaturas)" },
+  { code: "CP01", label: "Pagos" },
+  { code: "S01", label: "Sin efectos fiscales" },
+];
+
+const RFC_RE = /^([A-ZÑ&]{4}\d{6}[A-Z0-9]{3}|[A-ZÑ&]{3}\d{6}[A-Z0-9]{3})$/;
+
+function normalizeRfc(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[\s-]/g, "");
+}
+
+type FiscalRow = typeof schema.fiscalProfiles.$inferSelect;
+
+function fiscalComplete(f: FiscalRow | undefined): boolean {
+  return !!f && f.rfc !== "" && f.razonSocial !== "" && f.regimenFiscal !== "" && f.codigoPostal !== "";
+}
+
+function fiscalShape(f: FiscalRow) {
+  return {
+    rfc: f.rfc,
+    razonSocial: f.razonSocial,
+    regimenFiscal: f.regimenFiscal,
+    codigoPostal: f.codigoPostal,
+    usoCfdiDefault: f.usoCfdiDefault,
+    complete: fiscalComplete(f),
+    csdCerName: f.csdCerName,
+    csdKeyName: f.csdKeyName,
+    csdPasswordSet: f.csdKeyPassword !== "",
+    hasCsd: f.csdCerBlobKey !== "" && f.csdKeyBlobKey !== "",
+  };
+}
+
+type InvoiceRow = typeof schema.invoices.$inferSelect;
+
+async function invoiceShape(db: Db, inv: InvoiceRow) {
+  const contract = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, inv.contractId)).limit(1))[0];
+  const client = (await db.select().from(schema.users).where(eq(schema.users.id, inv.clientId)).limit(1))[0];
+  const pro = (await db.select().from(schema.users).where(eq(schema.users.id, inv.professionalId)).limit(1))[0];
+  return {
+    id: inv.id,
+    contractId: inv.contractId,
+    contractTitle: contract?.title ?? "",
+    clientName: client?.name ?? "",
+    professionalName: pro?.name ?? "",
+    status: inv.status,
+    receptorRfc: inv.receptorRfc,
+    receptorRazonSocial: inv.receptorRazonSocial,
+    receptorRegimen: inv.receptorRegimen,
+    receptorCp: inv.receptorCp,
+    usoCfdi: inv.usoCfdi,
+    emisorRfc: inv.emisorRfc,
+    emisorRazonSocial: inv.emisorRazonSocial,
+    emisorRegimen: inv.emisorRegimen,
+    totalMxn: inv.totalMxn,
+    commissionMxn: inv.commissionMxn,
+    proNetMxn: inv.proNetMxn,
+    folio: inv.folio,
+    cancelReason: inv.cancelReason,
+    requestedAt: inv.requestedAt.toISOString(),
+    issuedAt: inv.issuedAt ? inv.issuedAt.toISOString() : "",
+    cancelledAt: inv.cancelledAt ? inv.cancelledAt.toISOString() : "",
+  };
 }
 
 // ---------- actions ----------
@@ -4481,8 +4798,11 @@ export const Actions = {
           otherName: other[0]?.name ?? "",
           otherAvatarUrl: other[0] ? await blobUrl(ctx, other[0].avatarBlobKey) : "",
           otherHeadline: prof[0]?.headline ?? "",
-          lastMessage: last && !last.body.startsWith("e2ee1:") ? last.body : "",
-          lastEncrypted: !!last && last.body.startsWith("e2ee1:"),
+          // Call cards render from their kind, never from the body:
+          // the preview shows "Llamada / Videollamada" instead of the
+          // encrypted label's lock placeholder.
+          lastMessage: last && last.kind !== "call" && !last.body.startsWith("e2ee1:") ? last.body : "",
+          lastEncrypted: !!last && last.kind !== "call" && last.body.startsWith("e2ee1:"),
           lastKind: last?.kind ?? "text",
           lastAt: (last?.createdAt ?? c.createdAt).toISOString(),
           unread: msgs.filter((m) => m.senderId !== args.userId && m.readAt === null).length,
@@ -4522,6 +4842,14 @@ export const Actions = {
           contractId: z.number(),
           chargeAmount: z.number(),
           chargeStatus: z.string(),
+          // Call-card metadata (kind "call"): the payload JSON carries
+          // the call's id, kind, live outcome and duration, plus the
+          // conference id once the post-call summary exists.
+          callId: z.number(),
+          callKind: z.string(),
+          callOutcome: z.string(),
+          callDurationSec: z.number(),
+          conferenceId: z.number(),
         }),
       ),
       otherName: z.string(),
@@ -4629,6 +4957,11 @@ export const Actions = {
           contractId: payloadContractId,
           chargeAmount: typeof payload.amount === "number" ? payload.amount : 0,
           chargeStatus,
+          callId: typeof payload.callId === "number" ? payload.callId : 0,
+          callKind: typeof payload.callKind === "string" ? payload.callKind : "",
+          callOutcome: typeof payload.outcome === "string" ? payload.outcome : "",
+          callDurationSec: typeof payload.durationSec === "number" ? payload.durationSec : 0,
+          conferenceId: typeof payload.conferenceId === "number" ? payload.conferenceId : 0,
         });
       }
       return {
@@ -5454,6 +5787,767 @@ export const Actions = {
       await notify(db, args.userId, "payment", "Recibimos tu solicitud para conectar tus cobros con Stripe Connect. La cuenta de la plataforma ya está conectada; cuando se active el cobro real completarás tu registro seguro directamente en Stripe (KYVA nunca te pedirá tu tarjeta o cuenta bancaria por chat). Por ahora KYVA PAY sigue en modo de pruebas y no se mueve dinero real.");
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // ---------- Mercado Pago: card / MP account / OXXO cash ----------
+
+  mpStatus: defineAction({
+    description: "Mercado Pago rail status for the checkout: provider, test/live mode, whether the owner has connected his Mercado Pago credentials in KYVA ADMIN, and the OXXO slip validity window.",
+    request: z.object({}),
+    response: z.object({
+      provider: z.string(),
+      mode: z.string(),
+      liveCharges: z.boolean(),
+      credentialsConnected: z.boolean(),
+      oxxoExpiryHours: z.number(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const token = await getSetting(db, "mp_access_token");
+      const pub = await getSetting(db, "mp_public_key");
+      return {
+        provider: MP_PROVIDER.name,
+        mode: MP_PROVIDER.mode,
+        liveCharges: MP_PROVIDER.liveCharges,
+        credentialsConnected: token !== "" && pub !== "",
+        oxxoExpiryHours: MP_PROVIDER.oxxoExpiryHours,
+      };
+    },
+  }),
+
+  createMpPayment: defineAction({
+    description: "Creates a Mercado Pago payment for a contract, a membership or a KYVA WALLET deposit. Card and MP-account payments confirm immediately in test mode and apply their effects at once; OXXO creates a pending payment slip (ticket number + barcode digits) with a 72-hour expiry and applies nothing until the cash payment is confirmed.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      purpose: z.enum(["contract", "subscription", "wallet_deposit"]),
+      contractId: z.number().int().positive().optional(),
+      plan: z.enum(["client", "professional"]).optional(),
+      amount: z.number().int().min(50).max(100000).optional(),
+      mpMethod: z.enum(["card", "account", "oxxo"]),
+    }),
+    response: z.object({
+      mpPaymentId: z.number(),
+      reference: z.string(),
+      status: z.string(),
+      amountMxn: z.number(),
+      oxxoTicket: z.string(),
+      expiresAt: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "mp_payment", 15, 60);
+      let amountMxn = 0;
+      let contractId: number | null = null;
+      let plan = "";
+      if (args.purpose === "contract") {
+        if (!args.contractId) throw new Error("Falta la contratación a pagar.");
+        const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1);
+        const c = rows[0];
+        if (!c || c.clientId !== args.userId) throw new Error("Contratación no encontrada.");
+        if (c.status !== "pending_payment") throw new Error("Esta contratación ya no está pendiente de pago.");
+        const existing = await db
+          .select()
+          .from(schema.payments)
+          .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.status, "confirmed_test")));
+        if (existing.length > 0) throw new Error("Este pago ya fue registrado (protección contra pagos duplicados).");
+        amountMxn = c.amount;
+        contractId = c.id;
+      } else if (args.purpose === "subscription") {
+        if (!args.plan) throw new Error("Falta la membresía a activar.");
+        const current = await activeSub(db, args.userId, args.plan);
+        if (current) throw new Error("Ya tienes esta membresía activa.");
+        amountMxn = 50;
+        plan = args.plan;
+      } else {
+        if (!args.amount) throw new Error("Escribe el monto del depósito.");
+        amountMxn = args.amount;
+      }
+      // One live OXXO slip per operation: re-asking for the same
+      // contract/plan/deposit returns the existing pending slip
+      // instead of stacking duplicates at the store counter.
+      if (args.mpMethod === "oxxo") {
+        await expireMpPayments(db);
+        const pending = await db
+          .select()
+          .from(schema.mpPayments)
+          .where(and(eq(schema.mpPayments.userId, args.userId), eq(schema.mpPayments.status, "pending"), eq(schema.mpPayments.mpMethod, "oxxo")));
+        const dupe = pending.find(
+          (p) =>
+            p.purpose === args.purpose &&
+            (args.purpose !== "contract" || p.contractId === contractId) &&
+            (args.purpose !== "subscription" || p.plan === plan) &&
+            (args.purpose !== "wallet_deposit" || p.amountMxn === amountMxn),
+        );
+        if (dupe) {
+          return {
+            mpPaymentId: dupe.id,
+            reference: dupe.reference,
+            status: dupe.status,
+            amountMxn: dupe.amountMxn,
+            oxxoTicket: dupe.oxxoTicket,
+            expiresAt: dupe.expiresAt ? dupe.expiresAt.toISOString() : "",
+          };
+        }
+      }
+      const reference = ref("KYVA-MP");
+      const now = new Date();
+      const expiresAt = args.mpMethod === "oxxo" ? new Date(now.getTime() + MP_PROVIDER.oxxoExpiryHours * 3600_000) : null;
+      const [row] = await db
+        .insert(schema.mpPayments)
+        .values({
+          userId: args.userId,
+          purpose: args.purpose,
+          contractId,
+          plan,
+          amountMxn,
+          mpMethod: args.mpMethod,
+          status: "pending",
+          reference,
+          oxxoTicket: args.mpMethod === "oxxo" ? oxxoTicketNumber() : "",
+          expiresAt,
+        })
+        .returning();
+      const mp = row!;
+      if (args.mpMethod !== "oxxo") {
+        // Card / MP account: in test mode the charge confirms at once,
+        // exactly like the KYVA PAY card flow.
+        await confirmMpPaymentRow(db, mp);
+        ctx.invalidateQueries();
+        return { mpPaymentId: mp.id, reference, status: "confirmed_test", amountMxn, oxxoTicket: "", expiresAt: "" };
+      }
+      await notify(db, args.userId, "payment", `Tu ficha de pago OXXO (entorno de pruebas) quedó generada: ${moneyFmt(amountMxn)} con la referencia ${mp.oxxoTicket}. Vence el ${expiresAt!.toLocaleString("es-MX")}; tu pago queda pendiente hasta que se confirme el depósito en tienda.`);
+      ctx.invalidateQueries();
+      return {
+        mpPaymentId: mp.id,
+        reference,
+        status: "pending",
+        amountMxn,
+        oxxoTicket: mp.oxxoTicket,
+        expiresAt: expiresAt!.toISOString(),
+      };
+    },
+  }),
+
+  confirmMpPayment: defineAction({
+    description: "Confirms a pending Mercado Pago / OXXO payment and applies its effects (contract settlement, membership or wallet credit). In production this confirmation arrives from Mercado Pago's webhook; in the labeled test mode the payer confirms from the app to simulate the cash landing. Expired slips can never be confirmed.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      mpPaymentId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true), status: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; status: string }> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await expireMpPayments(db);
+      const rows = await db.select().from(schema.mpPayments).where(eq(schema.mpPayments.id, args.mpPaymentId)).limit(1);
+      const mp = rows[0];
+      if (!mp || mp.userId !== args.userId) throw new Error("Pago no encontrado.");
+      if (mp.status === "confirmed_test") return { ok: true as const, status: mp.status };
+      if (mp.status === "expired") throw new Error("Esta ficha de OXXO ya venció. Genera una nueva para pagar.");
+      if (mp.status !== "pending") throw new Error("Este pago ya no puede confirmarse.");
+      await confirmMpPaymentRow(db, mp);
+      await notify(db, args.userId, "payment", `Pago confirmado con Mercado Pago (entorno de pruebas): ${moneyFmt(mp.amountMxn)}. Referencia ${mp.reference}.`);
+      ctx.invalidateQueries();
+      return { ok: true as const, status: "confirmed_test" };
+    },
+  }),
+
+  myMpPayments: defineAction({
+    description: "Lists the user's Mercado Pago payments (pending OXXO slips with their expiry, confirmed and expired), expiring overdue slips first.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      payments: z.array(
+        z.object({
+          id: z.number(),
+          purpose: z.string(),
+          contractId: z.number(),
+          contractTitle: z.string(),
+          plan: z.string(),
+          amountMxn: z.number(),
+          mpMethod: z.string(),
+          status: z.string(),
+          reference: z.string(),
+          oxxoTicket: z.string(),
+          expiresAt: z.string(),
+          confirmedAt: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await expireMpPayments(db);
+      const rows = await db
+        .select()
+        .from(schema.mpPayments)
+        .where(eq(schema.mpPayments.userId, args.userId))
+        .orderBy(desc(schema.mpPayments.id));
+      const out = [];
+      for (const p of rows) {
+        let contractTitle = "";
+        if (p.contractId) {
+          const c = await db.select().from(schema.contracts).where(eq(schema.contracts.id, p.contractId)).limit(1);
+          contractTitle = c[0]?.title ?? "";
+        }
+        out.push({
+          id: p.id,
+          purpose: p.purpose,
+          contractId: p.contractId ?? 0,
+          contractTitle,
+          plan: p.plan,
+          amountMxn: p.amountMxn,
+          mpMethod: p.mpMethod,
+          status: p.status,
+          reference: p.reference,
+          oxxoTicket: p.oxxoTicket,
+          expiresAt: p.expiresAt ? p.expiresAt.toISOString() : "",
+          confirmedAt: p.confirmedAt ? p.confirmedAt.toISOString() : "",
+          createdAt: p.createdAt.toISOString(),
+        });
+      }
+      return { payments: out };
+    },
+  }),
+
+  // ---------- Fiscal profile + CFDI invoices ----------
+
+  getFiscalProfile: defineAction({
+    description: "Reads the user's own fiscal profile (RFC, razón social, régimen fiscal, código postal, default uso CFDI and CSD certificate state). The CSD key password is never returned.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      profile: z
+        .object({
+          rfc: z.string(),
+          razonSocial: z.string(),
+          regimenFiscal: z.string(),
+          codigoPostal: z.string(),
+          usoCfdiDefault: z.string(),
+          complete: z.boolean(),
+          csdCerName: z.string(),
+          csdKeyName: z.string(),
+          csdPasswordSet: z.boolean(),
+          hasCsd: z.boolean(),
+        })
+        .nullable(),
+      regimenes: z.array(z.object({ code: z.string(), label: z.string() })),
+      usosCfdi: z.array(z.object({ code: z.string(), label: z.string() })),
+      pacConfigured: z.boolean(),
+      mode: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.fiscalProfiles).where(eq(schema.fiscalProfiles.userId, args.userId)).limit(1);
+      const pacName = await getSetting(db, "pac_provider");
+      const pacKey = await getSetting(db, "pac_api_key");
+      return {
+        profile: rows[0] ? fiscalShape(rows[0]) : null,
+        regimenes: REGIMENES_FISCALES,
+        usosCfdi: USOS_CFDI,
+        pacConfigured: pacName !== "" && pacKey !== "",
+        mode: MP_PROVIDER.mode,
+      };
+    },
+  }),
+
+  saveFiscalProfile: defineAction({
+    description: "Saves the user's fiscal data (RFC validated against the official format, razón social, régimen fiscal, código postal, default uso CFDI) used to receive and to issue CFDI invoices. Only data the user typed is stored — KYVA never invents fiscal data.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      rfc: z.string().trim().max(20),
+      razonSocial: z.string().trim().min(3).max(160),
+      regimenFiscal: z.string().trim().max(4),
+      codigoPostal: z.string().trim().max(6),
+      usoCfdiDefault: z.string().trim().max(5),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "fiscal_profile", 10, 60);
+      const rfc = normalizeRfc(args.rfc);
+      if (!RFC_RE.test(rfc)) throw new Error("El RFC no tiene un formato válido: 3 o 4 letras, 6 dígitos de fecha y 3 caracteres de homoclave (ej. ABCD010101XY1 o ABC010101XY1).");
+      if (!REGIMENES_FISCALES.some((r) => r.code === args.regimenFiscal)) throw new Error("Elige un régimen fiscal de la lista del SAT.");
+      if (!/^\d{5}$/.test(args.codigoPostal)) throw new Error("El código postal fiscal debe tener 5 dígitos.");
+      if (args.usoCfdiDefault !== "" && !USOS_CFDI.some((u) => u.code === args.usoCfdiDefault)) throw new Error("Elige un uso de CFDI de la lista del SAT.");
+      const existing = await db.select().from(schema.fiscalProfiles).where(eq(schema.fiscalProfiles.userId, args.userId)).limit(1);
+      const values = {
+        rfc,
+        razonSocial: args.razonSocial,
+        regimenFiscal: args.regimenFiscal,
+        codigoPostal: args.codigoPostal,
+        usoCfdiDefault: args.usoCfdiDefault,
+        updatedAt: new Date(),
+      };
+      if (existing[0]) {
+        await db.update(schema.fiscalProfiles).set(values).where(eq(schema.fiscalProfiles.id, existing[0].id));
+      } else {
+        await db.insert(schema.fiscalProfiles).values({ userId: args.userId, ...values });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  uploadCsd: defineAction({
+    description: "Uploads one CSD certificate file (.cer or .key) for CFDI issuing, stored as an owned blob tied to the user's fiscal profile. The .key password, when provided, is stored write-only and never returned. Files are capped at 64 KB (real CSD files are a few KB).",
+    request: z.object({
+      userId: z.number().int().positive(),
+      kind: z.enum(["cer", "key"]),
+      fileName: z.string().trim().min(1).max(120),
+      dataBase64: z.string().min(1).max(120000),
+      password: z.string().max(120).optional(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "csd_upload", 10, 60);
+      const lower = args.fileName.toLowerCase();
+      if (args.kind === "cer" && !lower.endsWith(".cer")) throw new Error("El certificado debe ser el archivo .cer que te entregó el SAT.");
+      if (args.kind === "key" && !lower.endsWith(".key")) throw new Error("La llave privada debe ser el archivo .key que te entregó el SAT.");
+      const bytes = new Uint8Array(Buffer.from(args.dataBase64, "base64"));
+      if (bytes.length === 0 || bytes.length > 65536) throw new Error("El archivo no es válido o supera los 64 KB.");
+      const key = `csd/${args.userId}/${args.kind}-${Date.now().toString(36)}`;
+      await ctx.blobs.put(key, bytes, { contentType: "application/octet-stream" });
+      const existing = await db.select().from(schema.fiscalProfiles).where(eq(schema.fiscalProfiles.userId, args.userId)).limit(1);
+      const patch =
+        args.kind === "cer"
+          ? { csdCerBlobKey: key, csdCerName: args.fileName, updatedAt: new Date() }
+          : { csdKeyBlobKey: key, csdKeyName: args.fileName, ...(args.password ? { csdKeyPassword: args.password } : {}), updatedAt: new Date() };
+      if (existing[0]) {
+        await db.update(schema.fiscalProfiles).set(patch).where(eq(schema.fiscalProfiles.id, existing[0].id));
+      } else {
+        await db.insert(schema.fiscalProfiles).values({ userId: args.userId, ...patch });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  requestInvoice: defineAction({
+    description: "Client requests the CFDI for a paid + completed contract, with their receptor fiscal data (RFC, razón social, régimen fiscal, código postal, uso CFDI). Snapshots the payment's real breakdown (total, KYVA 5% commission, professional 95% net) and notifies the professional, who issues it with their own emisor data.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      contractId: z.number().int().positive(),
+      rfc: z.string().trim().max(20),
+      razonSocial: z.string().trim().min(3).max(160),
+      regimenFiscal: z.string().trim().max(4),
+      codigoPostal: z.string().trim().max(6),
+      usoCfdi: z.string().trim().max(5),
+    }),
+    response: z.object({ invoiceId: z.number(), emisorConfigured: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "invoice_request", 10, 60);
+      const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1);
+      const c = rows[0];
+      if (!c || c.clientId !== args.userId) throw new Error("Contratación no encontrada.");
+      if (c.status !== "completed") throw new Error("La factura se solicita cuando la contratación está pagada y completada.");
+      const pay = (
+        await db
+          .select()
+          .from(schema.payments)
+          .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.status, "confirmed_test")))
+          .limit(1)
+      )[0];
+      if (!pay) throw new Error("Esta contratación no tiene un pago confirmado que facturar.");
+      const rfc = normalizeRfc(args.rfc);
+      if (!RFC_RE.test(rfc)) throw new Error("El RFC del receptor no tiene un formato válido.");
+      if (!REGIMENES_FISCALES.some((r) => r.code === args.regimenFiscal)) throw new Error("Elige el régimen fiscal del receptor de la lista del SAT.");
+      if (!/^\d{5}$/.test(args.codigoPostal)) throw new Error("El código postal del receptor debe tener 5 dígitos.");
+      if (!USOS_CFDI.some((u) => u.code === args.usoCfdi)) throw new Error("Elige el uso de CFDI de la lista del SAT.");
+      const existing = await db.select().from(schema.invoices).where(eq(schema.invoices.contractId, c.id)).limit(1);
+      if (existing[0] && existing[0].status !== "cancelled") throw new Error("Esta contratación ya tiene una factura solicitada o emitida.");
+      const eff = pay.commissionMxn > 0 || pay.proNetMxn > 0
+        ? { commission: pay.commissionMxn, proNet: pay.proNetMxn }
+        : splitServicePayment(pay.amount);
+      const values = {
+        paymentId: pay.id,
+        clientId: c.clientId,
+        professionalId: c.professionalId,
+        status: "requested" as const,
+        receptorRfc: rfc,
+        receptorRazonSocial: args.razonSocial,
+        receptorRegimen: args.regimenFiscal,
+        receptorCp: args.codigoPostal,
+        usoCfdi: args.usoCfdi,
+        emisorRfc: "",
+        emisorRazonSocial: "",
+        emisorRegimen: "",
+        totalMxn: pay.amount,
+        commissionMxn: eff.commission,
+        proNetMxn: eff.proNet,
+        folio: "",
+        cancelReason: "",
+        requestedAt: new Date(),
+        issuedAt: null,
+        cancelledAt: null,
+        updatedAt: new Date(),
+      };
+      let invoiceId: number;
+      if (existing[0]) {
+        await db.update(schema.invoices).set(values).where(eq(schema.invoices.id, existing[0].id));
+        invoiceId = existing[0].id;
+      } else {
+        const [inv] = await db.insert(schema.invoices).values({ contractId: c.id, ...values }).returning({ id: schema.invoices.id });
+        invoiceId = inv!.id;
+      }
+      const proFiscal = (await db.select().from(schema.fiscalProfiles).where(eq(schema.fiscalProfiles.userId, c.professionalId)).limit(1))[0];
+      const emisorConfigured = fiscalComplete(proFiscal);
+      await notify(db, c.professionalId, "invoice", `El cliente de “${c.title}” solicitó su factura (CFDI) por ${moneyFmt(pay.amount)}. Emítela desde Facturación${emisorConfigured ? "" : ": primero configura tus datos fiscales y tu certificado CSD"}.`);
+      const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+      for (const a of admins) {
+        await notify(db, a.id, "invoice", `Nueva solicitud de factura (CFDI) por ${moneyFmt(pay.amount)} en “${c.title}”. Está en el panel de facturación de KYVA ADMIN.`);
+      }
+      ctx.invalidateQueries();
+      return { invoiceId, emisorConfigured };
+    },
+  }),
+
+  myInvoices: defineAction({
+    description: "Lists the invoices tied to the user (as requesting client and as issuing professional) plus the completed + paid contracts still eligible for an invoice request.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      invoices: z.array(
+        z.object({
+          id: z.number(),
+          contractId: z.number(),
+          contractTitle: z.string(),
+          clientName: z.string(),
+          professionalName: z.string(),
+          status: z.string(),
+          receptorRfc: z.string(),
+          receptorRazonSocial: z.string(),
+          receptorRegimen: z.string(),
+          receptorCp: z.string(),
+          usoCfdi: z.string(),
+          emisorRfc: z.string(),
+          emisorRazonSocial: z.string(),
+          emisorRegimen: z.string(),
+          totalMxn: z.number(),
+          commissionMxn: z.number(),
+          proNetMxn: z.number(),
+          folio: z.string(),
+          cancelReason: z.string(),
+          requestedAt: z.string(),
+          issuedAt: z.string(),
+          cancelledAt: z.string(),
+          role: z.string(),
+        }),
+      ),
+      eligible: z.array(z.object({ contractId: z.number(), title: z.string(), amount: z.number(), professionalName: z.string() })),
+      myFiscalComplete: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.invoices)
+        .where(or(eq(schema.invoices.clientId, args.userId), eq(schema.invoices.professionalId, args.userId)))
+        .orderBy(desc(schema.invoices.id));
+      const invoices = [];
+      for (const inv of rows) {
+        invoices.push({ ...(await invoiceShape(db, inv)), role: inv.clientId === args.userId ? "client" : "professional" });
+      }
+      const completed = await db
+        .select()
+        .from(schema.contracts)
+        .where(and(eq(schema.contracts.clientId, args.userId), eq(schema.contracts.status, "completed")));
+      const invoicedIds = new Set(rows.filter((i) => i.status !== "cancelled").map((i) => i.contractId));
+      const eligible = [];
+      for (const c of completed) {
+        if (invoicedIds.has(c.id)) continue;
+        const pay = (
+          await db
+            .select({ id: schema.payments.id })
+            .from(schema.payments)
+            .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.status, "confirmed_test")))
+            .limit(1)
+        )[0];
+        if (!pay) continue;
+        const pro = (await db.select().from(schema.users).where(eq(schema.users.id, c.professionalId)).limit(1))[0];
+        eligible.push({ contractId: c.id, title: c.title, amount: c.amount, professionalName: pro?.name ?? "" });
+      }
+      const mine = (await db.select().from(schema.fiscalProfiles).where(eq(schema.fiscalProfiles.userId, args.userId)).limit(1))[0];
+      return { invoices, eligible, myFiscalComplete: fiscalComplete(mine) };
+    },
+  }),
+
+  issueInvoice: defineAction({
+    description: "Issues a requested CFDI: the professional (with their fiscal profile complete) or KYVA ADMIN stamps it with the emisor snapshot and a test folio. Real SAT stamping happens through the connected PAC; until then the folio is a clearly labeled KYVA test folio.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      invoiceId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true), folio: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; folio: string }> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      const rows = await db.select().from(schema.invoices).where(eq(schema.invoices.id, args.invoiceId)).limit(1);
+      const inv = rows[0];
+      if (!inv) throw new Error("Factura no encontrada.");
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      const isAdmin = me?.accountType === "admin";
+      if (!isAdmin && inv.professionalId !== args.userId) throw new Error("Solo el profesional que prestó el servicio (o KYVA ADMIN) puede emitir esta factura.");
+      if (inv.status !== "requested") throw new Error("Esta factura ya no está en estado solicitado.");
+      const emisor = (await db.select().from(schema.fiscalProfiles).where(eq(schema.fiscalProfiles.userId, inv.professionalId)).limit(1))[0];
+      if (!fiscalComplete(emisor)) throw new Error("El profesional aún no configura sus datos fiscales completos (RFC, razón social, régimen y código postal): sin ellos no se puede emitir el CFDI.");
+      const folio = ref("KYVA-CFDI");
+      await db
+        .update(schema.invoices)
+        .set({
+          status: "issued",
+          emisorRfc: emisor!.rfc,
+          emisorRazonSocial: emisor!.razonSocial,
+          emisorRegimen: emisor!.regimenFiscal,
+          folio,
+          issuedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.invoices.id, inv.id));
+      await notify(db, inv.clientId, "invoice", `Tu factura (CFDI) de la contratación ya fue emitida por ${moneyFmt(inv.totalMxn)} con el folio de prueba ${folio}. Cuando el PAC del emisor esté conectado, el folio fiscal del SAT acompañará al XML y PDF.`);
+      ctx.invalidateQueries();
+      return { ok: true as const, folio };
+    },
+  }),
+
+  cancelInvoice: defineAction({
+    description: "Cancels an invoice request (client, professional or KYVA ADMIN) or an issued invoice (professional or admin), always with a written reason recorded on the row. In live mode an issued CFDI's cancellation is filed with the SAT through the PAC; in test mode it is a recorded test cancellation.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      invoiceId: z.number().int().positive(),
+      reason: z.string().trim().min(3).max(300),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      const rows = await db.select().from(schema.invoices).where(eq(schema.invoices.id, args.invoiceId)).limit(1);
+      const inv = rows[0];
+      if (!inv) throw new Error("Factura no encontrada.");
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      const isAdmin = me?.accountType === "admin";
+      const isParty = inv.clientId === args.userId || inv.professionalId === args.userId;
+      if (!isAdmin && !isParty) throw new Error("No tienes acceso a esta factura.");
+      if (inv.status === "cancelled") throw new Error("Esta factura ya está cancelada.");
+      if (inv.status === "issued" && inv.clientId === args.userId && !isAdmin) {
+        throw new Error("Una factura ya emitida solo la cancela el emisor o KYVA ADMIN (ante el SAT, con motivo). Puedes pedirle la cancelación al profesional.");
+      }
+      await db
+        .update(schema.invoices)
+        .set({ status: "cancelled", cancelReason: args.reason, cancelledAt: new Date(), updatedAt: new Date() })
+        .where(eq(schema.invoices.id, inv.id));
+      const otherId = inv.clientId === args.userId ? inv.professionalId : inv.clientId;
+      await notify(db, otherId, "invoice", `La factura de la contratación fue cancelada. Motivo: ${args.reason}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // ---------- KYVA ADMIN: Mercado Pago + PAC configuration & billing panels ----------
+
+  adminGetMpConfig: defineAction({
+    description: "Admin reads the Mercado Pago configuration state: whether the owner's credentials are saved (access token + public key, write-only — never returned), and the rail's test/live mode.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({ configured: z.boolean(), accessTokenSet: z.boolean(), publicKey: z.string(), mode: z.string(), liveCharges: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const token = await getSetting(db, "mp_access_token");
+      const pub = await getSetting(db, "mp_public_key");
+      return { configured: token !== "" && pub !== "", accessTokenSet: token !== "", publicKey: pub, mode: MP_PROVIDER.mode, liveCharges: MP_PROVIDER.liveCharges };
+    },
+  }),
+
+  adminSetMpConfig: defineAction({
+    description: "Admin saves (or clears, with empty fields) the owner's Mercado Pago credentials. The access token is stored write-only and never returned by any action. Saving credentials does NOT activate real charging: live mode is a separate, express owner activation.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      accessToken: z.string().trim().max(300),
+      publicKey: z.string().trim().max(300),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      await enforceRateLimit(db, `user:${args.adminId}`, "admin_mp_config", 10, 60);
+      if (args.accessToken === "" && args.publicKey === "") {
+        await setSetting(db, "mp_access_token", "");
+        await setSetting(db, "mp_public_key", "");
+        ctx.invalidateQueries();
+        return { ok: true as const };
+      }
+      if (args.accessToken.length < 20) throw new Error("El Access Token parece incompleto. Cópialo completo desde Mercado Pago → Tus integraciones → Credenciales.");
+      if (!args.publicKey.startsWith("APP_USR-") && !args.publicKey.startsWith("TEST-")) {
+        throw new Error("La Public Key no parece de Mercado Pago: empieza con APP_USR- (producción) o TEST- (pruebas).");
+      }
+      await setSetting(db, "mp_access_token", args.accessToken);
+      await setSetting(db, "mp_public_key", args.publicKey);
+      await notify(db, args.adminId, "security", "Las credenciales de Mercado Pago quedaron guardadas. El cobro sigue en modo de pruebas hasta que actives expresamente el cobro en vivo.");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  adminGetPacConfig: defineAction({
+    description: "Admin reads the CFDI PAC configuration state: provider name, environment and whether an API key is saved (write-only — never returned).",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({ configured: z.boolean(), provider: z.string(), environment: z.string(), apiKeySet: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const provider = await getSetting(db, "pac_provider");
+      const key = await getSetting(db, "pac_api_key");
+      const environment = await getSetting(db, "pac_environment");
+      return { configured: provider !== "" && key !== "", provider, environment: environment || "test", apiKeySet: key !== "" };
+    },
+  }),
+
+  adminSetPacConfig: defineAction({
+    description: "Admin saves (or clears, with empty fields) the PAC (proveedor autorizado de certificación) connection for real CFDI stamping: provider name, API key (write-only) and environment. Until a PAC is connected, invoices are issued with KYVA test folios only.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      provider: z.string().trim().max(120),
+      apiKey: z.string().trim().max(300),
+      environment: z.enum(["test", "production"]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      await enforceRateLimit(db, `user:${args.adminId}`, "admin_pac_config", 10, 60);
+      if (args.provider === "" && args.apiKey === "") {
+        await setSetting(db, "pac_provider", "");
+        await setSetting(db, "pac_api_key", "");
+        await setSetting(db, "pac_environment", "test");
+        ctx.invalidateQueries();
+        return { ok: true as const };
+      }
+      if (args.provider.length < 2) throw new Error("Escribe el nombre del PAC (por ejemplo: Facturama, SW Sapien, Finkok…).");
+      if (args.apiKey.length < 8) throw new Error("La clave API del PAC parece incompleta.");
+      await setSetting(db, "pac_provider", args.provider);
+      await setSetting(db, "pac_api_key", args.apiKey);
+      await setSetting(db, "pac_environment", args.environment);
+      await notify(db, args.adminId, "security", `El PAC «${args.provider}» quedó configurado (${args.environment === "production" ? "producción" : "pruebas"}). El timbrado real se activa cuando cada emisor tenga su CSD cargado.`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  adminBilling: defineAction({
+    description: "KYVA ADMIN billing panel: every CFDI invoice (requested / issued / cancelled) with its 5%/95% breakdown, plus the Mercado Pago OXXO slips that are pending or expired, with totals.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      invoices: z.array(
+        z.object({
+          id: z.number(),
+          contractId: z.number(),
+          contractTitle: z.string(),
+          clientName: z.string(),
+          professionalName: z.string(),
+          status: z.string(),
+          receptorRfc: z.string(),
+          receptorRazonSocial: z.string(),
+          receptorRegimen: z.string(),
+          receptorCp: z.string(),
+          usoCfdi: z.string(),
+          emisorRfc: z.string(),
+          emisorRazonSocial: z.string(),
+          emisorRegimen: z.string(),
+          totalMxn: z.number(),
+          commissionMxn: z.number(),
+          proNetMxn: z.number(),
+          folio: z.string(),
+          cancelReason: z.string(),
+          requestedAt: z.string(),
+          issuedAt: z.string(),
+          cancelledAt: z.string(),
+        }),
+      ),
+      counts: z.object({ requested: z.number(), issued: z.number(), cancelled: z.number() }),
+      oxxoPending: z.array(
+        z.object({
+          id: z.number(),
+          payerName: z.string(),
+          purpose: z.string(),
+          contractTitle: z.string(),
+          plan: z.string(),
+          amountMxn: z.number(),
+          reference: z.string(),
+          oxxoTicket: z.string(),
+          expiresAt: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      oxxoExpired: z.array(
+        z.object({
+          id: z.number(),
+          payerName: z.string(),
+          purpose: z.string(),
+          contractTitle: z.string(),
+          plan: z.string(),
+          amountMxn: z.number(),
+          reference: z.string(),
+          oxxoTicket: z.string(),
+          expiresAt: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      oxxoPendingTotal: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      await expireMpPayments(db);
+      const invRows = await db.select().from(schema.invoices).orderBy(desc(schema.invoices.id));
+      const invoices = [];
+      for (const inv of invRows) invoices.push(await invoiceShape(db, inv));
+      const mpRows = await db
+        .select()
+        .from(schema.mpPayments)
+        .where(eq(schema.mpPayments.mpMethod, "oxxo"))
+        .orderBy(desc(schema.mpPayments.id));
+      const toOxxo = async (p: MpRow) => {
+        const payer = (await db.select().from(schema.users).where(eq(schema.users.id, p.userId)).limit(1))[0];
+        let contractTitle = "";
+        if (p.contractId) {
+          const c = await db.select().from(schema.contracts).where(eq(schema.contracts.id, p.contractId)).limit(1);
+          contractTitle = c[0]?.title ?? "";
+        }
+        return {
+          id: p.id,
+          payerName: payer?.name ?? "",
+          purpose: p.purpose,
+          contractTitle,
+          plan: p.plan,
+          amountMxn: p.amountMxn,
+          reference: p.reference,
+          oxxoTicket: p.oxxoTicket,
+          expiresAt: p.expiresAt ? p.expiresAt.toISOString() : "",
+          createdAt: p.createdAt.toISOString(),
+        };
+      };
+      const pending = mpRows.filter((p) => p.status === "pending");
+      const expired = mpRows.filter((p) => p.status === "expired");
+      return {
+        invoices,
+        counts: {
+          requested: invRows.filter((i) => i.status === "requested").length,
+          issued: invRows.filter((i) => i.status === "issued").length,
+          cancelled: invRows.filter((i) => i.status === "cancelled").length,
+        },
+        oxxoPending: await Promise.all(pending.map(toOxxo)),
+        oxxoExpired: await Promise.all(expired.map(toOxxo)),
+        oxxoPendingTotal: pending.reduce((a, p) => a + p.amountMxn, 0),
+      };
     },
   }),
 
@@ -8738,6 +9832,375 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  startCall: defineAction({
+    description: "Starts a KYVA CONNECT voice or video call inside a conversation the caller may write in (the same access rule as messages). Creates the ringing call, its card in the thread and a notification for the other participant. The media itself then flows directly between the two browsers over WebRTC; the server only relays signaling.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+      kind: z.enum(["audio", "video"]),
+      // E2EE ciphertext of the call card's label, like every other
+      // card body in KYVA CONNECT.
+      body: z.string().trim().min(1).max(2000),
+    }),
+    response: z.object({
+      callId: z.number(),
+      otherId: z.number(),
+      otherName: z.string(),
+      otherAvatarUrl: z.string(),
+      contractId: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = await assertCanSendMessage(db, args.conversationId, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "start_call", 10, 60);
+      // One live call per conversation: expire stale rings first,
+      // then refuse a second simultaneous call.
+      const existing = await db
+        .select()
+        .from(schema.calls)
+        .where(and(eq(schema.calls.conversationId, conv.id), inArray(schema.calls.status, ["ringing", "active"])));
+      for (const c of existing) {
+        const fresh = await expireStaleCall(db, c);
+        if (fresh.status === "ringing" || fresh.status === "active") {
+          throw new Error("Ya hay una llamada en curso en esta conversación.");
+        }
+      }
+      const otherId = conv.clientId === args.userId ? conv.professionalId : conv.clientId;
+      const contractId = await resolveCallContractId(db, conv);
+      const [call] = await db
+        .insert(schema.calls)
+        .values({ conversationId: conv.id, contractId, callerId: args.userId, calleeId: otherId, kind: args.kind, status: "ringing" })
+        .returning();
+      const [msg] = await db
+        .insert(schema.messages)
+        .values({
+          conversationId: conv.id,
+          senderId: args.userId,
+          body: args.body,
+          kind: "call",
+          payload: JSON.stringify({ callId: call!.id, callKind: args.kind, outcome: "ringing", durationSec: 0, conferenceId: 0, contractId: contractId ?? 0 }),
+        })
+        .returning({ id: schema.messages.id });
+      await db.update(schema.calls).set({ messageId: msg!.id }).where(eq(schema.calls.id, call!.id));
+      const other = (await db.select().from(schema.users).where(eq(schema.users.id, otherId)).limit(1))[0];
+      await notify(db, otherId, "call", args.kind === "video" ? "Te están llamando por video en KYVA CONNECT." : "Te están llamando por voz en KYVA CONNECT.");
+      ctx.invalidateQueries();
+      return {
+        callId: call!.id,
+        otherId,
+        otherName: other?.name ?? "",
+        otherAvatarUrl: other ? await blobUrl(ctx, other.avatarBlobKey) : "",
+        contractId: contractId ?? 0,
+      };
+    },
+  }),
+
+  getIncomingCall: defineAction({
+    description: "Returns the user's one live KYVA CONNECT call (ringing or active, in either direction) with the other participant's name and avatar, or null. The chat polls this so an incoming call surfaces wherever the conversation list is open, and a call in progress can be rejoined after a reload.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      call: z
+        .object({
+          callId: z.number(),
+          conversationId: z.number(),
+          contractId: z.number(),
+          kind: z.string(),
+          status: z.string(),
+          iAmCaller: z.boolean(),
+          otherId: z.number(),
+          otherName: z.string(),
+          otherAvatarUrl: z.string(),
+        })
+        .nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.calls)
+        .where(
+          and(
+            or(eq(schema.calls.callerId, args.userId), eq(schema.calls.calleeId, args.userId)),
+            inArray(schema.calls.status, ["ringing", "active"]),
+          ),
+        )
+        .orderBy(desc(schema.calls.id));
+      for (const row of rows) {
+        const call = await expireStaleCall(db, row);
+        if (call.status !== "ringing" && call.status !== "active") continue;
+        // A ringing call only rings for its callee; the caller already
+        // has (or had) the call screen open on their own device.
+        if (call.status === "ringing" && call.callerId === args.userId) continue;
+        const otherId = call.callerId === args.userId ? call.calleeId : call.callerId;
+        const other = (await db.select().from(schema.users).where(eq(schema.users.id, otherId)).limit(1))[0];
+        return {
+          call: {
+            callId: call.id,
+            conversationId: call.conversationId,
+            contractId: call.contractId ?? 0,
+            kind: call.kind,
+            status: call.status,
+            iAmCaller: call.callerId === args.userId,
+            otherId,
+            otherName: other?.name ?? "",
+            otherAvatarUrl: other ? await blobUrl(ctx, other.avatarBlobKey) : "",
+          },
+        };
+      }
+      return { call: null };
+    },
+  }),
+
+  callSync: defineAction({
+    description: "The call screen's heartbeat: returns the call's current status and every signaling envelope (SDP / ICE / bye) newer than the client's cursor. Both participants poll it about once a second while a call is ringing or live.",
+    request: z.object({
+      callId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+      afterSignalId: z.number().int().min(0).default(0),
+    }),
+    response: z.object({
+      status: z.string(),
+      startedAt: z.string(),
+      durationSec: z.number(),
+      signals: z.array(
+        z.object({
+          id: z.number(),
+          senderId: z.number(),
+          mine: z.boolean(),
+          type: z.string(),
+          payload: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const call = await expireStaleCall(db, await loadCallFor(db, args.callId, args.userId));
+      const sigs = await db
+        .select()
+        .from(schema.callSignals)
+        .where(and(eq(schema.callSignals.callId, call.id), sql`${schema.callSignals.id} > ${args.afterSignalId}`))
+        .orderBy(schema.callSignals.id);
+      return {
+        status: call.status,
+        startedAt: call.startedAt ? call.startedAt.toISOString() : "",
+        durationSec: call.durationSec,
+        signals: sigs.map((s) => ({ id: s.id, senderId: s.senderId, mine: s.senderId === args.userId, type: s.type, payload: s.payload })),
+      };
+    },
+  }),
+
+  sendCallSignal: defineAction({
+    description: "Stores one WebRTC signaling envelope (SDP offer/answer, an ICE candidate, a bye, or a finalized transcript segment a participant who opted into transcription shares so the conference summary can cover both speakers) for the other participant of the call to pick up on their next sync. The server forwards it verbatim and never sees call media.",
+    request: z.object({
+      callId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+      type: z.enum(["offer", "answer", "ice", "bye", "transcript"]),
+      payload: z.string().max(60000),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const call = await loadCallFor(db, args.callId, args.userId);
+      if ((call.status === "ended" || call.status === "missed" || call.status === "rejected" || call.status === "cancelled") && args.type !== "bye") {
+        throw new Error("La llamada ya terminó.");
+      }
+      await db.insert(schema.callSignals).values({ callId: call.id, senderId: args.userId, type: args.type, payload: args.payload });
+      return { ok: true as const };
+    },
+  }),
+
+  respondCall: defineAction({
+    description: "The callee answers a ringing KYVA CONNECT call: accept moves it to active and starts its clock; reject ends it before it starts. The thread's call card follows the outcome.",
+    request: z.object({
+      callId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+      accept: z.boolean(),
+    }),
+    response: z.object({ status: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const call = await loadCallFor(db, args.callId, args.userId);
+      if (call.calleeId !== args.userId) throw new Error("Solo quien recibe la llamada puede responderla.");
+      if (call.status !== "ringing") return { status: call.status };
+      const now = new Date();
+      if (args.accept) {
+        await db.update(schema.calls).set({ status: "active", startedAt: now, updatedAt: now }).where(eq(schema.calls.id, call.id));
+        await syncCallCard(db, { ...call, status: "active", startedAt: now, updatedAt: now });
+        return { status: "active" };
+      }
+      await db.update(schema.calls).set({ status: "rejected", endedAt: now, updatedAt: now }).where(eq(schema.calls.id, call.id));
+      await syncCallCard(db, { ...call, status: "rejected", endedAt: now, updatedAt: now });
+      ctx.invalidateQueries();
+      return { status: "rejected" };
+    },
+  }),
+
+  endCall: defineAction({
+    description: "Ends a KYVA CONNECT call from either side: a ringing call the caller hangs up is cancelled, an active call closes with its real duration, and the thread's call card is updated. A bye envelope is left for the other device so both screens close together.",
+    request: z.object({
+      callId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+    }),
+    response: z.object({ status: z.string(), durationSec: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const call = await expireStaleCall(db, await loadCallFor(db, args.callId, args.userId));
+      if (call.status === "ended" || call.status === "missed" || call.status === "rejected" || call.status === "cancelled" || call.status === "failed") {
+        return { status: call.status, durationSec: call.durationSec };
+      }
+      const now = new Date();
+      const status = call.status === "ringing" ? (call.callerId === args.userId ? "cancelled" : "rejected") : "ended";
+      const durationSec = call.startedAt ? Math.max(0, Math.round((now.getTime() - call.startedAt.getTime()) / 1000)) : 0;
+      await db
+        .update(schema.calls)
+        .set({ status, endedAt: now, durationSec, updatedAt: now })
+        .where(eq(schema.calls.id, call.id));
+      await db.insert(schema.callSignals).values({ callId: call.id, senderId: args.userId, type: "bye", payload: "" });
+      await syncCallCard(db, { ...call, status, endedAt: now, durationSec, updatedAt: now });
+      ctx.invalidateQueries();
+      return { status, durationSec };
+    },
+  }),
+
+  finishCallSummary: defineAction({
+    description: "Files a call's conference on its contract: KYVA's AI reads what the caller's device heard (the live transcription) or the participant's own notes and writes the structured summary — what was discussed, agreements, decisions and next steps — as a Conferencias record both parties can read in the contract. One conference per call; a repeat call returns the one already filed. The summary only uses what the source text says.",
+    request: z.object({
+      callId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+      sourceText: z.string().trim().min(20).max(20000),
+      sourceKind: z.enum(["transcript", "notes"]),
+    }),
+    response: z.object({
+      conferenceId: z.number(),
+      contractId: z.number(),
+      summary: z.string(),
+      agreements: z.array(z.string()),
+      decisions: z.array(z.string()),
+      nextSteps: z.array(z.string()),
+      topics: z.array(z.string()),
+      durationSec: z.number(),
+      kind: z.string(),
+      sourceKind: z.string(),
+      createdAt: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const call = await loadCallFor(db, args.callId, args.userId);
+      const existing = (await db.select().from(schema.conferences).where(eq(schema.conferences.callId, call.id)).limit(1))[0];
+      if (existing) return conferenceView(existing);
+      if (call.status === "ringing" || call.status === "active") {
+        throw new Error("La llamada todavía no termina: el resumen se genera al colgar.");
+      }
+      const summarySchema = z.object({
+        summary: z.string(),
+        agreements: z.array(z.string()),
+        decisions: z.array(z.string()),
+        nextSteps: z.array(z.string()),
+        topics: z.array(z.string()),
+      });
+      let out: z.infer<typeof summarySchema>;
+      try {
+        out = await ctx.inference.complete(
+          `Eres el asistente de KYVA AGENCY. Acaba de terminar una ${call.kind === "video" ? "videollamada" : "llamada de voz"} entre un cliente y un profesional dentro de la plataforma. ` +
+            `Con SOLO lo que dice el texto fuente (la transcripción automática de la llamada — con los turnos de cada participante etiquetados cuando ambos activaron la transcripción en su dispositivo — o las notas de quien genera el resumen), escribe el resumen de la conferencia. ` +
+            `summary: un párrafo breve y claro de lo que se habló. agreements: acuerdos concretos alcanzados (lista vacía si no hubo). ` +
+            `decisions: decisiones tomadas. nextSteps: próximos pasos y responsables si se mencionan. topics: temas tratados, en frases cortas. ` +
+            `No inventes nombres, montos, fechas ni compromisos que el texto no diga. Escribe en español. Texto fuente: """${args.sourceText}"""`,
+          { schema: summarySchema },
+        );
+      } catch {
+        // Deterministic fallback: the opening of the source text as
+        // the summary, no invented structure.
+        const clean = args.sourceText.replace(/\s+/g, " ").trim();
+        out = { summary: clean.slice(0, 600), agreements: [], decisions: [], nextSteps: [], topics: [] };
+      }
+      const cleanList = (xs: string[]) => xs.map((x) => x.trim()).filter((x) => x.length > 0).slice(0, 12);
+      const otherId = call.callerId === args.userId ? call.calleeId : call.callerId;
+      const [conf] = await db
+        .insert(schema.conferences)
+        .values({
+          callId: call.id,
+          contractId: call.contractId,
+          conversationId: call.conversationId,
+          createdById: args.userId,
+          otherId,
+          kind: call.kind,
+          durationSec: call.durationSec,
+          sourceText: args.sourceText,
+          sourceKind: args.sourceKind,
+          summary: out.summary.trim().slice(0, 4000),
+          agreements: JSON.stringify(cleanList(out.agreements)),
+          decisions: JSON.stringify(cleanList(out.decisions)),
+          nextSteps: JSON.stringify(cleanList(out.nextSteps)),
+          topics: JSON.stringify(cleanList(out.topics)),
+        })
+        .returning();
+      await syncCallCard(db, call, conf!.id);
+      await notify(
+        db,
+        otherId,
+        "conference",
+        call.contractId
+          ? "El resumen de su llamada ya quedó guardado en el contrato, en la sección Conferencias."
+          : "El resumen de su llamada ya quedó guardado en la conversación de KYVA CONNECT.",
+      );
+      ctx.invalidateQueries();
+      return conferenceView(conf!);
+    },
+  }),
+
+  listConferences: defineAction({
+    description: "Lists a contract's Conferencias: every call held under it with its AI summary, agreements, decisions and next steps. Only the contract's own client and professional can read them.",
+    request: z.object({
+      contractId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+    }),
+    response: z.object({
+      conferences: z.array(
+        z.object({
+          conferenceId: z.number(),
+          contractId: z.number(),
+          summary: z.string(),
+          agreements: z.array(z.string()),
+          decisions: z.array(z.string()),
+          nextSteps: z.array(z.string()),
+          topics: z.array(z.string()),
+          durationSec: z.number(),
+          kind: z.string(),
+          sourceKind: z.string(),
+          createdAt: z.string(),
+          createdByName: z.string(),
+          otherName: z.string(),
+          mine: z.boolean(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const contract = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
+      if (!contract || (contract.clientId !== args.userId && contract.professionalId !== args.userId)) {
+        throw new Error("Contratación no encontrada.");
+      }
+      const rows = await db
+        .select()
+        .from(schema.conferences)
+        .where(eq(schema.conferences.contractId, args.contractId))
+        .orderBy(desc(schema.conferences.id));
+      const out = [];
+      for (const c of rows) {
+        const creator = (await db.select().from(schema.users).where(eq(schema.users.id, c.createdById)).limit(1))[0];
+        const other = (await db.select().from(schema.users).where(eq(schema.users.id, c.otherId)).limit(1))[0];
+        out.push({
+          ...conferenceView(c),
+          createdByName: creator?.name ?? "",
+          otherName: other?.name ?? "",
+          mine: c.createdById === args.userId,
+        });
+      }
+      return { conferences: out };
     },
   }),
 } satisfies ActionsModule;

@@ -827,7 +827,7 @@ export function StoryDetail({ shell, storyId }: { shell: Shell; storyId: number 
   );
 }
 
-function AllStories({ shell, viewerId, filter, onFilter, onOpenPdf, onLike }: {
+function AllStories({ shell, viewerId, filter, onFilter, onOpenPdf: _onOpenPdf, onLike }: {
   shell: Shell;
   viewerId: number;
   filter: MediaFilter;

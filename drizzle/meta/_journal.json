@@ -148,6 +148,20 @@
       "when": 1796718376067,
       "tag": "0021_review_photos_and_contract_service_link",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1796719459527,
+      "tag": "0022_mercado_pago_oxxo_payments_and_cfdi_invoicing",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1796720078500,
+      "tag": "0023_connect_calls_and_conferences",
+      "breakpoints": true
     }
   ]
 }

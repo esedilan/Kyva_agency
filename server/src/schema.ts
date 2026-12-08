@@ -245,10 +245,12 @@ export const messages = sqliteTable("messages", {
     .references(() => users.id),
   body: text("body").notNull(),
   // Message kind: plain E2EE text, an image (blob below, body holds the
-  // encrypted caption), a service offer card or a charge card (both
+  // encrypted caption), a service offer card, a charge card (both
   // carry their public catalog/contract data in `payload` JSON — the
-  // body still travels E2EE-encrypted as the card's label).
-  kind: text("kind", { enum: ["text", "image", "service", "charge"] })
+  // body still travels E2EE-encrypted as the card's label) or a call
+  // card (payload JSON carries the call id, kind, outcome and duration;
+  // the body is the encrypted call label, like the other cards).
+  kind: text("kind", { enum: ["text", "image", "service", "charge", "call"] })
     .notNull()
     .default("text"),
   imageBlobKey: text("image_blob_key").notNull().default(""),
@@ -350,7 +352,11 @@ export const payments = sqliteTable("payments", {
   contractId: integer("contract_id").references(() => contracts.id),
   plan: text("plan").notNull().default(""),
   amount: integer("amount").notNull(), // MXN
-  method: text("method", { enum: ["card", "spei"] })
+  // Payment channel: KYVA PAY card/SPEI (Stripe Connect rail) or the
+  // Mercado Pago rail — `mercadopago` (card or MP account balance,
+  // confirmed at once) and `oxxo` (cash at OXXO with a payment slip,
+  // confirmed when the cash lands).
+  method: text("method", { enum: ["card", "spei", "mercadopago", "oxxo"] })
     .notNull()
     .default("card"),
   // KYVA PAY runs in a clearly labeled test environment until the chosen
@@ -513,7 +519,7 @@ export const walletDeposits = sqliteTable("wallet_deposits", {
   grossMxn: integer("gross_mxn").notNull(), // amount the client deposits
   feeMxn: integer("fee_mxn").notNull().default(0), // 2% of gross, to KYVA
   netMxn: integer("net_mxn").notNull().default(0), // credited to the wallet
-  method: text("method", { enum: ["card", "spei"] })
+  method: text("method", { enum: ["card", "spei", "mercadopago", "oxxo"] })
     .notNull()
     .default("card"),
   status: text("status", { enum: ["confirmed_test"] })
@@ -953,6 +959,132 @@ export const contactChallenges = sqliteTable("contact_challenges", {
   createdAt: ts("created_at"),
 });
 
+// ---------- Mercado Pago payments (card / MP account / OXXO cash) ----------
+// A Mercado Pago charge intent for any of the three things KYVA sells:
+// a contract, a membership or a KYVA WALLET deposit. Card and MP-account
+// payments confirm immediately; an OXXO payment is born `pending` with
+// its payment slip (ticket number + barcode digits) and a clear expiry
+// (72 h) and only applies its effects — contract settlement, membership
+// activation, wallet credit — when the cash payment is confirmed (in
+// production: Mercado Pago's webhook; in the labeled test mode: the
+// payer's "ya pagué" simulation in the app). A pending slip whose
+// expiry passes is marked `expired` lazily on read and can never be
+// confirmed afterwards. Mercado Pago credentials live write-only in
+// app_settings (KYVA ADMIN); KYVA never invents them, and real charging
+// stays off until the owner connects his account and activates it.
+
+export const mpPayments = sqliteTable("mp_payments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  purpose: text("purpose", { enum: ["contract", "subscription", "wallet_deposit"] }).notNull(),
+  contractId: integer("contract_id").references(() => contracts.id),
+  plan: text("plan").notNull().default(""), // "client" | "professional" for subscriptions
+  amountMxn: integer("amount_mxn").notNull(), // MXN charged through Mercado Pago
+  mpMethod: text("mp_method", { enum: ["card", "account", "oxxo"] }).notNull(),
+  status: text("status", { enum: ["pending", "confirmed_test", "expired", "cancelled"] })
+    .notNull()
+    .default("pending"),
+  reference: text("reference").notNull(), // KYVA-MP-… operation reference
+  // OXXO slip: the numeric payment reference printed on the slip and
+  // encoded in its barcode. Empty for card / MP-account payments.
+  oxxoTicket: text("oxxo_ticket").notNull().default(""),
+  // When an OXXO slip stops being payable (creation + 72 h).
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
+  confirmedAt: integer("confirmed_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- Fiscal profiles (datos fiscales) ----------
+// One row per account: the fiscal identity the user RECEIVES invoices
+// with (as client: RFC, razón social, régimen, CP, default uso CFDI)
+// and ISSUES invoices with (as professional/company: the same fields
+// act as emisor data). The CSD certificate files (.cer/.key) the
+// emisor needs to stamp CFDIs are stored as owned blobs; the .key
+// password is write-only (stored, never returned by any action).
+// KYVA never invents fiscal data: every field here was typed by the
+// account owner, and invoicing stays in test mode until the owner
+// connects a PAC (proveedor autorizado de certificación).
+
+export const fiscalProfiles = sqliteTable("fiscal_profiles", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .unique()
+    .references(() => users.id),
+  rfc: text("rfc").notNull().default(""),
+  razonSocial: text("razon_social").notNull().default(""),
+  // SAT c_RegimenFiscal code (e.g. "612", "626", "601").
+  regimenFiscal: text("regimen_fiscal").notNull().default(""),
+  codigoPostal: text("codigo_postal").notNull().default(""),
+  // SAT c_UsoCFDI default for invoices this user receives (e.g. "G03").
+  usoCfdiDefault: text("uso_cfdi_default").notNull().default(""),
+  // CSD (certificado de sello digital) files for issuing: owned blobs.
+  csdCerBlobKey: text("csd_cer_blob_key").notNull().default(""),
+  csdCerName: text("csd_cer_name").notNull().default(""),
+  csdKeyBlobKey: text("csd_key_blob_key").notNull().default(""),
+  csdKeyName: text("csd_key_name").notNull().default(""),
+  // Write-only: never selected into any action response.
+  csdKeyPassword: text("csd_key_password").notNull().default(""),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- CFDI invoices (facturación) ----------
+// One invoice per paid + completed contract. The client requests it
+// with THEIR receptor fiscal data (snapshotted on the row, so later
+// profile edits never rewrite history); the professional/company
+// issues it with THEIR emisor data (also snapshotted at issue time).
+// Every invoice carries the money breakdown the client paid: total,
+// KYVA's 5% commission and the professional's 95% net — the same split
+// recorded on the payment row. In test mode an issued invoice carries
+// a KYVA test folio; the real SAT UUID (folio fiscal) is assigned by
+// the PAC when the owner connects it, and the row says so honestly.
+
+export const invoices = sqliteTable("invoices", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  contractId: integer("contract_id")
+    .notNull()
+    .unique()
+    .references(() => contracts.id),
+  paymentId: integer("payment_id").references(() => payments.id),
+  clientId: integer("client_id")
+    .notNull()
+    .references(() => users.id),
+  professionalId: integer("professional_id")
+    .notNull()
+    .references(() => users.id),
+  status: text("status", { enum: ["requested", "issued", "cancelled"] })
+    .notNull()
+    .default("requested"),
+  // Receptor (the client who asked for the invoice) — snapshot.
+  receptorRfc: text("receptor_rfc").notNull().default(""),
+  receptorRazonSocial: text("receptor_razon_social").notNull().default(""),
+  receptorRegimen: text("receptor_regimen").notNull().default(""),
+  receptorCp: text("receptor_cp").notNull().default(""),
+  usoCfdi: text("uso_cfdi").notNull().default(""),
+  // Emisor (the professional/company) — snapshot taken at issue time;
+  // empty while the invoice is only requested.
+  emisorRfc: text("emisor_rfc").notNull().default(""),
+  emisorRazonSocial: text("emisor_razon_social").notNull().default(""),
+  emisorRegimen: text("emisor_regimen").notNull().default(""),
+  // Money breakdown, copied from the confirmed payment at request time.
+  totalMxn: integer("total_mxn").notNull().default(0),
+  commissionMxn: integer("commission_mxn").notNull().default(0),
+  proNetMxn: integer("pro_net_mxn").notNull().default(0),
+  // Test folio (KYVA-CFDI-…) in test mode; the SAT UUID replaces it
+  // when a PAC stamps the real CFDI.
+  folio: text("folio").notNull().default(""),
+  cancelReason: text("cancel_reason").notNull().default(""),
+  requestedAt: ts("requested_at"),
+  issuedAt: integer("issued_at", { mode: "timestamp_ms" }),
+  cancelledAt: integer("cancelled_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
 export const recurringPlans = sqliteTable("recurring_plans", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   clientId: integer("client_id")
@@ -975,4 +1107,95 @@ export const recurringPlans = sqliteTable("recurring_plans", {
   chargesCount: integer("charges_count").notNull().default(0),
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
+});
+
+// ---- KYVA CONNECT calls (voice / video, WebRTC peer-to-peer) ----
+// A call belongs to one conversation and, when that conversation was
+// born from a contract (or the pair shares one), to that contract too:
+// its post-call summary lands there as a conference. Media travels
+// directly between the two browsers (WebRTC); the server only relays
+// the signaling envelopes below and keeps the call's record.
+export const calls = sqliteTable("calls", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id")
+    .notNull()
+    .references(() => conversations.id),
+  contractId: integer("contract_id").references(() => contracts.id),
+  callerId: integer("caller_id")
+    .notNull()
+    .references(() => users.id),
+  calleeId: integer("callee_id")
+    .notNull()
+    .references(() => users.id),
+  kind: text("kind", { enum: ["audio", "video"] }).notNull().default("video"),
+  status: text("status", {
+    enum: ["ringing", "active", "ended", "missed", "rejected", "cancelled", "failed"],
+  })
+    .notNull()
+    .default("ringing"),
+  // The chat message (kind "call") that renders this call's card in
+  // the thread; its payload JSON is updated as the call progresses.
+  messageId: integer("message_id"),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }),
+  endedAt: integer("ended_at", { mode: "timestamp_ms" }),
+  durationSec: integer("duration_sec").notNull().default(0),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// WebRTC signaling envelopes (SDP offer/answer, ICE candidates, bye).
+// The server stores and forwards them verbatim between the two
+// participants; it never sees media. Clients poll with a cursor.
+export const callSignals = sqliteTable("call_signals", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  callId: integer("call_id")
+    .notNull()
+    .references(() => calls.id),
+  senderId: integer("sender_id")
+    .notNull()
+    .references(() => users.id),
+  type: text("type").notNull(), // offer | answer | ice | bye
+  payload: text("payload").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+// ---- Conferencias: the post-call record on the contract ----
+// When a call ends, KYVA turns what this device heard (live on-device
+// transcription) or the participant's own notes into a structured
+// summary — what was discussed, agreements, decisions, next steps —
+// and files it here, linked to the contract, so the agreement's
+// history keeps every conference. One conference per call.
+export const conferences = sqliteTable("conferences", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  callId: integer("call_id")
+    .notNull()
+    .references(() => calls.id),
+  contractId: integer("contract_id").references(() => contracts.id),
+  conversationId: integer("conversation_id")
+    .notNull()
+    .references(() => conversations.id),
+  createdById: integer("created_by_id")
+    .notNull()
+    .references(() => users.id),
+  otherId: integer("other_id")
+    .notNull()
+    .references(() => users.id),
+  kind: text("kind", { enum: ["audio", "video"] }).notNull().default("video"),
+  durationSec: integer("duration_sec").notNull().default(0),
+  // The words the summary was built from: the live transcription the
+  // creator explicitly opted into during the call (their browser's
+  // speech service converts their microphone audio to text), or their
+  // typed notes when they did not opt in or the browser could not
+  // transcribe. Kept so both parties can audit the summary.
+  sourceText: text("source_text").notNull().default(""),
+  sourceKind: text("source_kind", { enum: ["transcript", "notes"] })
+    .notNull()
+    .default("transcript"),
+  summary: text("summary").notNull().default(""),
+  // JSON string arrays, rendered as lists in the contract.
+  agreements: text("agreements").notNull().default("[]"),
+  decisions: text("decisions").notNull().default("[]"),
+  nextSteps: text("next_steps").notNull().default("[]"),
+  topics: text("topics").notNull().default("[]"),
+  createdAt: ts("created_at"),
 });

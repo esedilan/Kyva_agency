@@ -5,8 +5,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, CreditCard, Crown, FileCheck2,
-GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Pencil, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet, X,
+ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Barcode, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, FileCheck2,
+GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Pencil, Phone, PhoneMissed, PhoneOff, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, TrendingUp, TriangleAlert, Video, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -18,6 +18,7 @@ passwordMeetsPolicy, proposalStatus, urgencyLabel,
 } from "./ui";
 import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody, rewrapChatKeyBackup } from "./e2ee";
 import { ImageCropper } from "./cropper";
+import { CallOverlay, fmtCallDuration, type CallKind, type CallSession } from "./call";
 import { t } from "./i18n";
 import { LanguageToggle, ThemeToggle } from "./appearance";
 
@@ -833,6 +834,245 @@ export function ReferralsPanel({ shell }: { shell: Shell }) {
   );
 }
 
+// ---------------- Factura CFDI de una contratación ----------------
+// After a contract is paid AND completed, the client requests their
+// CFDI with their receptor fiscal data; the professional issues it
+// with their emisor data. The breakdown (total / KYVA 5% / pro 95%)
+// is the same split recorded on the payment.
+
+type InvoiceData = ApiResponse<typeof api, "myInvoices">["invoices"][number];
+
+export function invoiceStatusChip(status: string) {
+  if (status === "issued") return <Chip tone="green">Emitida</Chip>;
+  if (status === "cancelled") return <Chip tone="red">Cancelada</Chip>;
+  return <Chip tone="amber">Solicitada</Chip>;
+}
+
+export function InvoiceBreakdown({ inv }: { inv: Omit<InvoiceData, "role"> }) {
+  return (
+    <dl className="space-y-1.5 text-sm">
+      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Total facturado (lo que pagó el cliente)</dt><dd className="font-bold text-[var(--text)]">{money(inv.totalMxn)}</dd></div>
+      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Comisión KYVA (5%)</dt><dd className="font-bold text-[var(--text)]">{money(inv.commissionMxn)}</dd></div>
+      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Neto del profesional (95%)</dt><dd className="font-bold text-[var(--text)]">{money(inv.proNetMxn)}</dd></div>
+      <div className="flex justify-between gap-3 border-t border-[var(--border)] pt-1.5"><dt className="text-[var(--dim)]">Receptor</dt><dd className="text-right font-bold text-[var(--text)]">{inv.receptorRazonSocial} · {inv.receptorRfc}</dd></div>
+      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Uso de CFDI</dt><dd className="font-bold text-[var(--text)]">{inv.usoCfdi}</dd></div>
+      {inv.emisorRfc && <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Emisor</dt><dd className="text-right font-bold text-[var(--text)]">{inv.emisorRazonSocial} · {inv.emisorRfc}</dd></div>}
+      {inv.folio && <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Folio</dt><dd className="font-bold text-[var(--text)]">{inv.folio} <span className="font-semibold text-[var(--faint)]">(prueba — el folio fiscal del SAT lo asigna el PAC)</span></dd></div>}
+      {inv.status === "cancelled" && inv.cancelReason && <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Motivo de cancelación</dt><dd className="text-right font-bold text-[var(--text)]">{inv.cancelReason}</dd></div>}
+    </dl>
+  );
+}
+
+function InvoicePanel({ shell, contractId, role }: { shell: Shell; contractId: number; role: "client" | "professional" }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const mine = useQuery({ queryKey: ["myInvoices", userId], queryFn: () => api.myInvoices({ userId }) });
+  const fiscal = useQuery({ queryKey: ["fiscalProfile", userId], queryFn: () => api.getFiscalProfile({ userId }) });
+  const inv = mine.data?.invoices.find((i) => i.contractId === contractId && i.status !== "cancelled");
+  const cancelledInv = mine.data?.invoices.find((i) => i.contractId === contractId && i.status === "cancelled");
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState({ rfc: "", razonSocial: "", regimenFiscal: "", codigoPostal: "", usoCfdi: "G03" });
+  const [msg, setMsg] = useState("");
+  const [cancelReason, setCancelReason] = useState("");
+  const [showCancel, setShowCancel] = useState(false);
+
+  const request = useMutation({
+    mutationFn: async () => await api.requestInvoice({ userId, contractId, ...form }),
+    onSuccess: (r) => {
+      setMsg(r.emisorConfigured
+        ? "Factura solicitada: el profesional ya tiene sus datos fiscales y puede emitirla. Te avisaremos cuando esté emitida."
+        : "Factura solicitada. Aviso: el profesional aún no configura sus datos fiscales de emisor, así que la emisión puede tardar; KYVA ADMIN también ve tu solicitud.");
+      setOpen(false);
+      qc.invalidateQueries({ queryKey: ["myInvoices", userId] });
+    },
+    onError: (e) => setMsg(e instanceof Error ? e.message : "No se pudo solicitar la factura."),
+  });
+  const issue = useMutation({
+    mutationFn: async (invoiceId: number) => await api.issueInvoice({ userId, invoiceId }),
+    onSuccess: (r) => { setMsg(`Factura emitida con el folio de prueba ${r.folio}. El cliente ya fue notificado.`); qc.invalidateQueries({ queryKey: ["myInvoices", userId] }); },
+    onError: (e) => setMsg(e instanceof Error ? e.message : "No se pudo emitir la factura."),
+  });
+  const cancel = useMutation({
+    mutationFn: async (invoiceId: number) => await api.cancelInvoice({ userId, invoiceId, reason: cancelReason }),
+    onSuccess: () => { setMsg("Factura cancelada y la otra parte notificada."); setShowCancel(false); setCancelReason(""); qc.invalidateQueries({ queryKey: ["myInvoices", userId] }); },
+    onError: (e) => setMsg(e instanceof Error ? e.message : "No se pudo cancelar la factura."),
+  });
+
+  const prefill = () => {
+    const p = fiscal.data?.profile;
+    if (p) setForm({ rfc: p.rfc, razonSocial: p.razonSocial, regimenFiscal: p.regimenFiscal, codigoPostal: p.codigoPostal, usoCfdi: p.usoCfdiDefault || "G03" });
+    setOpen(true);
+  };
+
+  return (
+    <section aria-labelledby={`inv-h-${contractId}`} className="mt-5 rounded-xl border border-[var(--border)] p-4">
+      <h3 id={`inv-h-${contractId}`} className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+        <Receipt size={16} className="text-[var(--accent)]" aria-hidden="true" /> Factura (CFDI)
+        {inv && invoiceStatusChip(inv.status)}
+      </h3>
+      {msg && <p className="mt-2.5 rounded-lg bg-[var(--accent-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--accent-strong)]" role="status">{msg}</p>}
+      {inv ? (
+        <div className="mt-3">
+          <InvoiceBreakdown inv={inv} />
+          {inv.status === "requested" && role === "professional" && (
+            <div className="mt-3">
+              {mine.data && !mine.data.myFiscalComplete ? (
+                <p className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--amber-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--amber)]">
+                  Para emitirla primero configura tus datos fiscales de emisor (RFC, razón social, régimen y código postal).
+                  <button type="button" onClick={() => shell.go({ name: "billing" })} className="rounded-lg bg-[var(--amber)] px-3 py-1.5 text-xs font-extrabold text-white">Configurar mis datos fiscales</button>
+                </p>
+              ) : (
+                <button type="button" disabled={issue.isPending} onClick={() => issue.mutate(inv.id)} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
+                  {issue.isPending ? "Emitiendo…" : "Emitir factura (CFDI)"}
+                </button>
+              )}
+            </div>
+          )}
+          {inv.status === "requested" && role === "client" && (
+            <p className="mt-2.5 text-xs leading-relaxed text-[var(--faint)]">Tu solicitud ya llegó al profesional y a KYVA ADMIN. La factura se emite con los datos fiscales del emisor; en modo de pruebas lleva folio KYVA y, cuando el PAC esté conectado, el folio fiscal del SAT.</p>
+          )}
+          {inv.status === "issued" && (
+            <p className="mt-2.5 text-xs leading-relaxed text-[var(--faint)]">Factura emitida el {inv.issuedAt ? fmtDateTime(inv.issuedAt) : ""} en el entorno de pruebas. El XML y el PDF timbrados por el PAC estarán disponibles cuando el emisor conecte su facturación real.</p>
+          )}
+          {!(inv.status === "issued" && role === "client") && (
+            <div className="mt-3">
+              {showCancel ? (
+                <form className="grid gap-2" onSubmit={(e) => { e.preventDefault(); if (cancelReason.trim().length >= 3) cancel.mutate(inv.id); }}>
+                  <label htmlFor={`inv-cancel-${contractId}`} className="text-xs font-bold text-[var(--text)]">Motivo de la cancelación</label>
+                  <input id={`inv-cancel-${contractId}`} {...FIELDS.cancelInvoice.reason} value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} className={inputCls} placeholder="Ej. Datos del receptor incorrectos" />
+                  <div className="flex gap-2">
+                    <button type="submit" disabled={cancel.isPending || cancelReason.trim().length < 3} className="rounded-lg bg-[var(--red)] px-3.5 py-2 text-xs font-extrabold text-white disabled:opacity-50">Confirmar cancelación</button>
+                    <button type="button" onClick={() => setShowCancel(false)} className="rounded-lg border border-[var(--border)] px-3.5 py-2 text-xs font-extrabold text-[var(--text)]">Volver</button>
+                  </div>
+                </form>
+              ) : (
+                <button type="button" onClick={() => setShowCancel(true)} className="text-xs font-bold text-[var(--red)]">Cancelar {inv.status === "issued" ? "factura" : "solicitud"}</button>
+              )}
+            </div>
+          )}
+        </div>
+      ) : role === "client" ? (
+        <div className="mt-2.5">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            Esta contratación está pagada y completada: puedes pedir tu factura (CFDI) con tus datos fiscales. El desglose mostrará el total, la comisión KYVA del 5% y el neto del profesional (95%).
+            {cancelledInv ? " La solicitud anterior fue cancelada; puedes pedirla de nuevo." : ""}
+          </p>
+          {!open ? (
+            <button type="button" onClick={prefill} className="mt-3 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Solicitar factura (CFDI)</button>
+          ) : (
+            <form
+              className="mt-3 grid gap-3 sm:grid-cols-2"
+              onSubmit={(e) => { e.preventDefault(); setMsg(""); request.mutate(); }}
+            >
+              <div>
+                <label htmlFor={`inv-rfc-${contractId}`} className={labelCls}>RFC del receptor</label>
+                <input id={`inv-rfc-${contractId}`} {...FIELDS.requestInvoice.rfc} value={form.rfc} onChange={(e) => setForm({ ...form, rfc: e.target.value.toUpperCase() })} className={inputCls} placeholder="Ej. ABCD010101XY1" autoComplete="off" />
+              </div>
+              <div>
+                <label htmlFor={`inv-rs-${contractId}`} className={labelCls}>Razón social</label>
+                <input id={`inv-rs-${contractId}`} {...FIELDS.requestInvoice.razonSocial} value={form.razonSocial} onChange={(e) => setForm({ ...form, razonSocial: e.target.value })} className={inputCls} placeholder="Como aparece en tu constancia del SAT" />
+              </div>
+              <div>
+                <label htmlFor={`inv-reg-${contractId}`} className={labelCls}>Régimen fiscal</label>
+                <select id={`inv-reg-${contractId}`} value={form.regimenFiscal} onChange={(e) => setForm({ ...form, regimenFiscal: e.target.value })} className={inputCls}>
+                  <option value="">Elige tu régimen…</option>
+                  {(fiscal.data?.regimenes ?? []).map((r) => <option key={r.code} value={r.code}>{r.code} · {r.label}</option>)}
+                </select>
+              </div>
+              <div>
+                <label htmlFor={`inv-cp-${contractId}`} className={labelCls}>Código postal fiscal</label>
+                <input id={`inv-cp-${contractId}`} {...FIELDS.requestInvoice.codigoPostal} value={form.codigoPostal} onChange={(e) => setForm({ ...form, codigoPostal: e.target.value })} inputMode="numeric" className={inputCls} placeholder="5 dígitos" />
+              </div>
+              <div>
+                <label htmlFor={`inv-uso-${contractId}`} className={labelCls}>Uso de CFDI</label>
+                <select id={`inv-uso-${contractId}`} value={form.usoCfdi} onChange={(e) => setForm({ ...form, usoCfdi: e.target.value })} className={inputCls}>
+                  {(fiscal.data?.usosCfdi ?? []).map((u) => <option key={u.code} value={u.code}>{u.code} · {u.label}</option>)}
+                </select>
+              </div>
+              <div className="flex items-end gap-2">
+                <button type="submit" disabled={request.isPending} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">{request.isPending ? "Enviando…" : "Enviar solicitud"}</button>
+                <button type="button" onClick={() => setOpen(false)} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Cerrar</button>
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--faint)] sm:col-span-2">Escribe tus datos tal como están en tu constancia de situación fiscal. Si ya los guardaste en Facturación, el formulario se llena solo. KYVA no inventa ni completa datos fiscales.</p>
+            </form>
+          )}
+        </div>
+      ) : (
+        <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">El cliente aún no solicita la factura de esta contratación. Cuando la pida, aparecerá aquí y en Facturación para que la emitas con tus datos de emisor.</p>
+      )}
+    </section>
+  );
+}
+
+// ---- Conferencias: the calls held under this contract ----
+// Every KYVA CONNECT call that ends with a summary files it here:
+// what was discussed, the agreements, decisions and next steps KYVA
+// heard — the contract's own meeting history, readable by both sides.
+function ConferencesPanel({ userId, contractId }: { userId: number; contractId: number }) {
+  const confs = useQuery({
+    queryKey: ["conferences", contractId, userId],
+    queryFn: () => api.listConferences({ contractId, userId }),
+    refetchInterval: 15000,
+  });
+  const rows = confs.data?.conferences ?? [];
+  const listBlock = (label: string, items: string[]) =>
+    items.length > 0 ? (
+      <div className="mt-3">
+        <h4 className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{label}</h4>
+        <ul className="mt-1.5 space-y-1.5">
+          {items.map((item) => (
+            <li key={item} className="flex items-start gap-2 text-sm leading-relaxed text-[var(--text)]">
+              <Check size={14} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" /> {item}
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
+  return (
+    <section className="mt-6" aria-label="Conferencias de esta contratación">
+      <h3 className="flex items-center gap-2 text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">
+        <Video size={15} aria-hidden="true" /> Conferencias
+      </h3>
+      {confs.isPending && <p className="mt-2.5 text-sm text-[var(--dim)]">Cargando conferencias…</p>}
+      {confs.data && rows.length === 0 && (
+        <p className="mt-2.5 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
+          Todavía no hay conferencias en esta contratación. Cuando ambas partes hagan una llamada o videollamada desde KYVA CONNECT, al colgar KYVA genera el resumen de lo hablado y queda guardado aquí: acuerdos, decisiones y próximos pasos.
+        </p>
+      )}
+      <ul className="mt-3 space-y-3">
+        {rows.map((c) => (
+          <li key={c.conferenceId} className="rounded-2xl border border-[var(--border)] p-4">
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-extrabold text-[var(--text)]">
+              {c.kind === "video" ? <Video size={15} className="text-[var(--accent)]" aria-hidden="true" /> : <Phone size={15} className="text-[var(--accent)]" aria-hidden="true" />}
+              {c.kind === "video" ? "Videollamada" : "Llamada de voz"}
+              <span className="font-bold text-[var(--dim)]">· {fmtCallDuration(c.durationSec)}</span>
+              <span className="w-full text-xs font-semibold text-[var(--faint)] sm:w-auto">
+                {fmtDateTime(c.createdAt)} · Resumen de {c.createdByName}
+              </span>
+            </p>
+            <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-[var(--text)]">{c.summary}</p>
+            {c.topics.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {c.topics.map((topic) => (
+                  <span key={topic} className="rounded-full bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-bold text-[var(--accent-strong)]">{topic}</span>
+                ))}
+              </div>
+            )}
+            {listBlock("Acuerdos", c.agreements)}
+            {listBlock("Decisiones", c.decisions)}
+            {listBlock("Próximos pasos", c.nextSteps)}
+            <p className="mt-3 text-[11px] font-semibold leading-relaxed text-[var(--faint)]">
+              {c.sourceKind === "transcript"
+                ? "Resumen generado por KYVA a partir de la transcripción en vivo que una de las partes activó durante la llamada: el servicio de voz de su navegador convirtió su micrófono en texto."
+                : "Resumen generado por KYVA a partir de las notas que una de las partes escribió al terminar la llamada."}
+            </p>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export function Contracts({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
   const qc = useQueryClient();
@@ -945,6 +1185,9 @@ export function Contracts({ shell }: { shell: Shell }) {
                 <p className="mt-2.5 text-xs leading-relaxed text-[var(--faint)]">Entorno de pruebas: ningún cargo real. El mismo desglose quedó registrado en el comprobante de pago de ambas partes.</p>
               </div>
             )}
+            {selected.status === "completed" && (
+              <InvoicePanel shell={shell} contractId={selected.id} role={selected.role === "client" ? "client" : "professional"} />
+            )}
             {selected.escrowStatus === "held" && (
               <div className="mt-4 rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-4 py-3.5" role="status">
                 <p className="flex items-center gap-2 text-sm font-extrabold text-[var(--accent-strong)]">
@@ -1003,6 +1246,7 @@ export function Contracts({ shell }: { shell: Shell }) {
                 <p className="mt-1.5 whitespace-pre-line text-sm leading-relaxed text-[var(--dim)]">{selected.scope}</p>
               </>
             )}
+            <ConferencesPanel userId={userId} contractId={selected.id} />
             <div className="mt-6 flex flex-wrap gap-2">
               {selected.status === "pending_payment" && selected.role === "client" && (
                 <button type="button" onClick={() => shell.go({ name: "checkout", kind: "contract", contractId: selected.id, title: selected.title, amount: selected.amount })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">
@@ -1192,6 +1436,21 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     // incoming message also lands as a KYVA notification (server-side).
     refetchInterval: 3000,
   });
+  // The live KYVA CONNECT call (voice/video) this screen is showing,
+  // as caller or callee; null while no call is on screen.
+  const [callSession, setCallSession] = useState<CallSession | null>(null);
+  // Incoming calls ring here: polled every 2.5 s while no call is on
+  // screen, so a call surfaces over whichever conversation is open.
+  const incoming = useQuery({
+    queryKey: ["incomingCall", userId],
+    queryFn: () => api.getIncomingCall({ userId }),
+    refetchInterval: 2500,
+    enabled: callSession === null,
+  });
+  const incomingCall =
+    incoming.data?.call && incoming.data.call.status === "ringing" && !incoming.data.call.iAmCaller
+      ? incoming.data.call
+      : null;
   const [activeId, setActiveId] = useState<number | null>(conversationId ?? null);
   // Mobile: the inbox and the open thread are two full-screen views.
   const [threadOpen, setThreadOpen] = useState<boolean>(Boolean(conversationId));
@@ -1386,6 +1645,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
               id: -Date.now(), senderId: userId, body, mine: true, read: false,
               createdAt: new Date().toISOString(), kind: "text", imageUrl: "", edited: false,
               serviceId: 0, serviceTitle: "", servicePrice: 0, contractId: 0, chargeAmount: 0, chargeStatus: "",
+              callId: 0, callKind: "", callOutcome: "", callDurationSec: 0, conferenceId: 0,
             },
           ],
         });
@@ -1489,6 +1749,50 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
   });
 
+  // ---- Calls: start one from the thread header, answer one from
+  // the incoming banner. The call card's label body is E2EE-encrypted
+  // on this device like every other card in the thread. ----
+  const startCallMut = useMutation({
+    mutationFn: async (kind: CallKind) => {
+      const cipher = await encryptBody(convKey!, kind === "video" ? t("call.video") : t("call.audio"));
+      return await api.startCall({ conversationId: active!, userId, kind, body: cipher });
+    },
+    onSuccess: (r, kind) => {
+      setCallSession({
+        callId: r.callId,
+        conversationId: active!,
+        contractId: r.contractId,
+        kind,
+        isCaller: true,
+        otherName: thread.data?.otherName ?? "",
+        otherAvatarUrl: thread.data?.otherAvatarUrl ?? "",
+      });
+      invalidateThread();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+  const respondMut = useMutation({
+    mutationFn: async (args: { callId: number; accept: boolean }) =>
+      await api.respondCall({ callId: args.callId, userId, accept: args.accept }),
+    onSuccess: (r, args) => {
+      qc.invalidateQueries({ queryKey: ["incomingCall", userId] });
+      invalidateThread();
+      const inc = incoming.data?.call;
+      if (args.accept && r.status === "active" && inc) {
+        setCallSession({
+          callId: inc.callId,
+          conversationId: inc.conversationId,
+          contractId: inc.contractId,
+          kind: inc.kind === "audio" ? "audio" : "video",
+          isCaller: false,
+          otherName: inc.otherName,
+          otherAvatarUrl: inc.otherAvatarUrl,
+        });
+      }
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+
   const openThread = (id: number) => {
     setActiveId(id);
     setThreadOpen(true);
@@ -1523,7 +1827,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   return (
     <div className="mx-auto max-w-6xl px-0 sm:px-4 sm:py-8">
       <div className={`px-4 pt-5 sm:px-0 sm:pt-0 ${threadOpen ? "hidden lg:block" : ""}`}>
-        <PageTitle title="KYVA CONNECT" sub="Mensajería privada entre clientes y profesionales, con cifrado de extremo a extremo: solo los dos participantes pueden leer los mensajes. Los mensajes nuevos llegan en vivo y también como notificación." />
+        <PageTitle title="KYVA CONNECT" sub="Mensajería privada entre clientes y profesionales, con cifrado de extremo a extremo: solo los dos participantes pueden leer los mensajes. Desde aquí también llaman y hacen videollamadas en vivo, y al colgar KYVA guarda el resumen de lo hablado en el contrato, en su sección Conferencias." />
       </div>
       {convs.data && convs.data.conversations.length === 0 && (
         <div className="mt-6 px-4 sm:px-0"><EmptyState title="Sin conversaciones todavía" body="Abre un perfil y toca «Iniciar conversación», o acepta una propuesta: la conversación se crea automáticamente con la contratación.">
@@ -1555,7 +1859,9 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       <span className="shrink-0 text-[10px] font-semibold text-[var(--faint)]">{new Date(c.lastAt).toLocaleDateString("es-MX", { day: "numeric", month: "short" })}</span>
                     </span>
                     <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>
-                      {c.lastKind === "image" && !c.lastMessage ? (
+                      {c.lastKind === "call" ? (
+                        <span className="inline-flex items-center gap-1"><Phone size={11} aria-hidden="true" /> {t("call.label")}</span>
+                      ) : c.lastKind === "image" && !c.lastMessage ? (
                         <span className="inline-flex items-center gap-1"><Camera size={11} aria-hidden="true" /> {t("chat.photoPreview")}</span>
                       ) : c.lastEncrypted ? (
                         <span className="inline-flex items-center gap-1"><Lock size={11} aria-hidden="true" /> {t("chat.encryptedPreview")}</span>
@@ -1596,8 +1902,26 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   <Lock size={11} aria-hidden="true" /> {t("chat.e2ee")}
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={() => { setNotice(""); startCallMut.mutate("audio"); }}
+                disabled={!thread.data?.canSend || !convKey || startCallMut.isPending}
+                aria-label={t("call.startAudio")}
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-white/12 text-white transition hover:bg-white/22 active:scale-90 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Phone size={17} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => { setNotice(""); startCallMut.mutate("video"); }}
+                disabled={!thread.data?.canSend || !convKey || startCallMut.isPending}
+                aria-label={t("call.startVideo")}
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-white shadow-[0_8px_20px_rgba(36,107,253,0.45)] transition hover:opacity-90 active:scale-90 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Video size={17} aria-hidden="true" />
+              </button>
               {thread.data?.contractId && (
-                <button type="button" onClick={() => shell.go({ name: "contracts" })} className="shrink-0 rounded-full bg-white/15 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-white/25">Ver contratación</button>
+                <button type="button" onClick={() => shell.go({ name: "contracts" })} className="hidden shrink-0 rounded-full bg-white/15 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-white/25 sm:block">Ver contratación</button>
               )}
             </div>
 
@@ -1621,7 +1945,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   <div key={m.id} className={`msg-in msg-row flex items-end gap-1.5 ${m.mine ? "flex-row-reverse" : "flex-row"}`}>
                     <div
                       className={`max-w-[82%] shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
-                        m.kind === "image" || m.kind === "service" || m.kind === "charge"
+                        m.kind === "image" || m.kind === "service" || m.kind === "charge" || m.kind === "call"
                           ? "overflow-hidden rounded-[20px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
                           : m.mine
                             ? "rounded-[20px] rounded-br-md bg-[var(--accent)] px-3.5 py-2.5 text-white"
@@ -1725,6 +2049,46 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                             )}
                           </div>
                         </div>
+                      ) : m.kind === "call" ? (
+                        <div className="w-[min(72vw,320px)]">
+                          <div className="flex items-center gap-2 bg-[var(--navy)] px-3.5 py-2 text-[11px] font-extrabold uppercase tracking-wide text-white">
+                            {m.callKind === "video" ? <Video size={13} aria-hidden="true" /> : <Phone size={13} aria-hidden="true" />}
+                            {m.callKind === "video" ? t("call.video") : t("call.audio")}
+                          </div>
+                          <div className="px-3.5 py-3">
+                            <p className="flex items-center gap-1.5 text-sm font-bold leading-snug text-[var(--text)]">
+                              {m.callOutcome === "missed" ? (
+                                <PhoneMissed size={14} className="shrink-0 text-[var(--red)]" aria-hidden="true" />
+                              ) : (
+                                <PhoneOff size={14} className="shrink-0 text-[var(--dim)]" aria-hidden="true" />
+                              )}
+                              {m.callOutcome === "ringing"
+                                ? t("call.ringingLabel")
+                                : m.callOutcome === "active"
+                                  ? t("call.activeLabel")
+                                  : m.callOutcome === "missed"
+                                    ? t("call.missed")
+                                    : m.callOutcome === "rejected"
+                                      ? t("call.rejectedLabel")
+                                      : m.callOutcome === "cancelled"
+                                        ? t("call.cancelledLabel")
+                                        : t("call.ended")}
+                              {m.callOutcome === "ended" && m.callDurationSec > 0 && (
+                                <span className="font-extrabold text-[var(--accent)]">· {fmtCallDuration(m.callDurationSec)}</span>
+                              )}
+                            </p>
+                            <p className="mt-0.5 text-[10px] font-semibold text-[var(--faint)]">{timeOf(m.createdAt)}</p>
+                            {m.conferenceId > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => shell.go({ name: "contracts" })}
+                                className="mt-2.5 w-full rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98]"
+                              >
+                                {t("call.cardViewSummary")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       ) : m.undecryptable ? (
                         <p className="flex items-center gap-1.5 text-sm italic leading-relaxed opacity-80">
                           <Lock size={13} className="shrink-0" aria-hidden="true" /> {t("chat.undecryptable")}
@@ -1740,7 +2104,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         </>
                       )}
                     </div>
-                    {m.mine && editingId !== m.id && m.kind !== "image" && m.id > 0 && (
+                    {m.mine && editingId !== m.id && m.kind !== "image" && m.kind !== "call" && m.id > 0 && (
                       <button
                         type="button"
                         onClick={() => { setEditingId(m.id); setEditDraft(m.plain); setNotice(""); }}
@@ -2025,6 +2389,63 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
           </div>
         </div>
       )}
+
+      {/* INCOMING CALL — rings over the inbox/thread until answered,
+          rejected or missed (75 s server-side). Sits above the mobile
+          bottom navigation and respects the safe area. */}
+      {incomingCall && !callSession && (
+        <div className="fixed inset-x-0 bottom-24 z-[80] flex justify-center px-4 pb-safe sm:bottom-8" role="alertdialog" aria-label={incomingCall.kind === "video" ? t("call.incomingVideo") : t("call.incomingAudio")}>
+          <div className="call-ring menu-in w-full max-w-sm rounded-[26px] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[0_24px_60px_rgba(9,13,19,0.35)]">
+            <div className="flex items-center gap-3">
+              <Avatar name={incomingCall.otherName} size={48} src={incomingCall.otherAvatarUrl} />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[15px] font-extrabold text-[var(--text)]">{incomingCall.otherName}</p>
+                <p className="flex items-center gap-1.5 text-xs font-bold text-[var(--accent)]">
+                  {incomingCall.kind === "video" ? <Video size={13} aria-hidden="true" /> : <Phone size={13} aria-hidden="true" />}
+                  {incomingCall.kind === "video" ? t("call.incomingVideo") : t("call.incomingAudio")}
+                </p>
+              </div>
+            </div>
+            <div className="mt-3.5 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={respondMut.isPending}
+                onClick={() => respondMut.mutate({ callId: incomingCall.callId, accept: false })}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-extrabold text-[var(--red)] transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
+              >
+                <PhoneOff size={16} aria-hidden="true" /> {t("call.reject")}
+              </button>
+              <button
+                type="button"
+                disabled={respondMut.isPending}
+                onClick={() => respondMut.mutate({ callId: incomingCall.callId, accept: true })}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--green)] px-4 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
+              >
+                {incomingCall.kind === "video" ? <Video size={16} aria-hidden="true" /> : <Phone size={16} aria-hidden="true" />} {t("call.accept")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* THE CALL ITSELF — full-screen WebRTC stage with the
+          post-call conference summary at the end. */}
+      {callSession && (
+        <CallOverlay
+          userId={userId}
+          session={callSession}
+          onClose={() => {
+            setCallSession(null);
+            invalidateThread();
+            qc.invalidateQueries({ queryKey: ["incomingCall", userId] });
+            qc.invalidateQueries({ queryKey: ["contracts", userId] });
+          }}
+          onOpenContract={() => {
+            setCallSession(null);
+            shell.go({ name: "contracts" });
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -2033,14 +2454,88 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
 
 export function MyPayments({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
+  const qc = useQueryClient();
   const payments = useQuery({ queryKey: ["myPayments", userId], queryFn: () => api.myPayments({ userId }) });
+  const mpMine = useQuery({ queryKey: ["myMpPayments", userId], queryFn: () => api.myMpPayments({ userId }) });
+  const [mpNotice, setMpNotice] = useState("");
+  const [slipId, setSlipId] = useState<number | null>(null);
+  const confirmMp = useMutation({
+    mutationFn: async (mpPaymentId: number) => await api.confirmMpPayment({ userId, mpPaymentId }),
+    onSuccess: () => {
+      setMpNotice("Pago confirmado (simulación de pruebas): sus efectos ya se aplicaron — revisa tu contratación, membresía o wallet.");
+      setSlipId(null);
+      qc.invalidateQueries({ queryKey: ["myMpPayments", userId] });
+      qc.invalidateQueries({ queryKey: ["myPayments", userId] });
+      qc.invalidateQueries({ queryKey: ["contracts", userId] });
+      qc.invalidateQueries({ queryKey: ["wallet", userId] });
+      qc.invalidateQueries({ queryKey: ["session", userId] });
+    },
+    onError: (e) => setMpNotice(e instanceof Error ? e.message : "No se pudo confirmar el pago."),
+  });
   const rows = payments.data?.payments ?? [];
+  const mpRows = mpMine.data?.payments ?? [];
+  const mpPending = mpRows.filter((p) => p.status === "pending");
+  const mpHistory = mpRows.filter((p) => p.status !== "pending");
+  const mpConcept = (p: (typeof mpRows)[number]) =>
+    p.purpose === "contract" ? p.contractTitle || "Contratación" : p.purpose === "subscription" ? `Membresía KYVA ${p.plan === "professional" ? "PROFESSIONAL" : "CLIENT"}` : "Depósito a KYVA WALLET";
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
-      <PageTitle title="Mis pagos" sub="Historial de KYVA PAY: contrataciones y membresías, con comprobante y referencia única." />
+      <PageTitle title="Mis pagos" sub="Historial de KYVA PAY y Mercado Pago: contrataciones, membresías y depósitos, con comprobante y referencia única." />
       <p className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold text-[var(--amber)]">
         Entorno de pruebas de KYVA PAY: los pagos listados son registros de prueba; ningún cargo real se ha realizado.
       </p>
+      {mpNotice && <p className="mt-3 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{mpNotice}</p>}
+      {mpPending.length > 0 && (
+        <section aria-labelledby="mp-pending-h" className="mt-6">
+          <h2 id="mp-pending-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+            <Clock size={19} className="text-[var(--amber)]" aria-hidden="true" /> Pagos en OXXO pendientes ({mpPending.length})
+          </h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">Estas fichas ya se generaron pero el pago en tienda aún no se confirma: nada se ha cobrado ni aplicado todavía.</p>
+          <ul className="mt-3 space-y-3">
+            {mpPending.map((p) => (
+              <li key={p.id} className="rounded-[var(--radius)] border border-[var(--amber)] bg-[var(--surface)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-extrabold text-[var(--text)]">{mpConcept(p)} · {money(p.amountMxn)}</p>
+                  <Chip tone="amber">Pendiente · vence {p.expiresAt ? fmtDateTime(p.expiresAt) : "—"}</Chip>
+                </div>
+                {slipId === p.id ? (
+                  <div className="mt-3 grid gap-3">
+                    <OxxoSlip ticket={p.oxxoTicket} amount={p.amountMxn} expiresAt={p.expiresAt} reference={p.reference} concept={mpConcept(p)} />
+                    <div className="flex flex-wrap gap-2">
+                      <button type="button" disabled={confirmMp.isPending} onClick={() => confirmMp.mutate(p.id)} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">Ya pagué en OXXO · Confirmar (pruebas)</button>
+                      <button type="button" onClick={() => setSlipId(null)} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Ocultar ficha</button>
+                    </div>
+                  </div>
+                ) : (
+                  <button type="button" onClick={() => setSlipId(p.id)} className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-2)] px-3 py-2 text-xs font-extrabold text-[var(--text)]">
+                    <Barcode size={14} aria-hidden="true" /> Ver ficha y código de barras
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {mpHistory.length > 0 && (
+        <section aria-labelledby="mp-history-h" className="mt-6">
+          <h2 id="mp-history-h" className="text-lg font-extrabold text-[var(--text)]">Mercado Pago</h2>
+          <ul className="mt-3 space-y-3">
+            {mpHistory.map((p) => (
+              <li key={p.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+                <span className="grid h-11 w-11 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]"><Store size={20} aria-hidden="true" /></span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-extrabold text-[var(--text)]">{mpConcept(p)}</span>
+                  <span className="block text-xs text-[var(--faint)]">{fmtDateTime(p.createdAt)} · {p.mpMethod === "oxxo" ? "OXXO" : p.mpMethod === "account" ? "Cuenta Mercado Pago" : "Tarjeta vía Mercado Pago"} · Ref. {p.reference}</span>
+                </span>
+                <span className="text-right">
+                  <span className="block font-extrabold text-[var(--text)]">{money(p.amountMxn)}</span>
+                  {p.status === "confirmed_test" ? <Chip tone="green">Confirmado (prueba)</Chip> : p.status === "expired" ? <Chip tone="red">Ficha vencida</Chip> : <Chip tone="red">Cancelado</Chip>}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {payments.data && rows.length === 0 && (
         <div className="mt-6"><EmptyState title="Sin pagos registrados" body="Cuando pagues una contratación o actives una membresía, su comprobante aparecerá aquí." /></div>
       )}
@@ -2055,7 +2550,7 @@ export function MyPayments({ shell }: { shell: Shell }) {
                 {p.kind === "service" ? p.contractTitle || "Pago de servicio" : p.plan === "client" ? "Membresía KYVA CLIENT" : "Membresía KYVA PROFESSIONAL"}
               </span>
               <span className="block text-xs text-[var(--faint)]">
-                {p.counterpartyName && `Para ${p.counterpartyName} · `}{fmtDateTime(p.createdAt)} · {p.method === "card" ? "Tarjeta" : "SPEI"} · Ref. {p.reference}
+                {p.counterpartyName && `Para ${p.counterpartyName} · `}{fmtDateTime(p.createdAt)} · {payMethodLabel(p.method)} · Ref. {p.reference}
               </span>
               {p.kind === "service" && (
                 <span className="block text-xs text-[var(--faint)]">
@@ -2085,18 +2580,48 @@ export function WalletView({ shell }: { shell: Shell }) {
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo registrar la solicitud."),
   });
   const [depAmount, setDepAmount] = useState("");
-  const [depMethod, setDepMethod] = useState<"card" | "spei">("card");
+  const [depMethod, setDepMethod] = useState<"card" | "spei" | "mercadopago" | "oxxo">("card");
   const [depNotice, setDepNotice] = useState("");
+  const [depSlip, setDepSlip] = useState<{ mpPaymentId: number; reference: string; oxxoTicket: string; expiresAt: string; amountMxn: number } | null>(null);
+  const mpMine = useQuery({ queryKey: ["myMpPayments", userId], queryFn: () => api.myMpPayments({ userId }) });
   const deposit = useMutation({
-    mutationFn: async () => await api.depositWallet({ userId, amount: Number(depAmount || 0), method: depMethod }),
+    mutationFn: async () => {
+      const amount = Number(depAmount || 0);
+      if (depMethod === "mercadopago" || depMethod === "oxxo") {
+        return await api.createMpPayment({ userId, purpose: "wallet_deposit", amount, mpMethod: depMethod === "oxxo" ? "oxxo" : "card" });
+      }
+      return await api.depositWallet({ userId, amount, method: depMethod });
+    },
     onSuccess: (r) => {
-      setDepAmount("");
-      setDepNotice(`Depósito registrado (prueba): se acreditaron ${money(r.netMxn)} a tu wallet. Comprobante ${r.reference}.`);
+      if ("oxxoTicket" in r && r.status === "pending") {
+        setDepSlip({ mpPaymentId: r.mpPaymentId, reference: r.reference, oxxoTicket: r.oxxoTicket, expiresAt: r.expiresAt, amountMxn: r.amountMxn });
+        setDepNotice("");
+      } else if ("netMxn" in r) {
+        setDepAmount("");
+        setDepNotice(`Depósito registrado (prueba): se acreditaron ${money(r.netMxn)} a tu wallet. Comprobante ${r.reference}.`);
+      } else {
+        setDepAmount("");
+        setDepNotice(`Depósito con Mercado Pago registrado (prueba): tu saldo se acreditó neto del cargo del 2%. Comprobante ${r.reference}.`);
+      }
       qc.invalidateQueries({ queryKey: ["wallet", userId] });
       qc.invalidateQueries({ queryKey: ["session", userId] });
+      qc.invalidateQueries({ queryKey: ["myMpPayments", userId] });
     },
     onError: (e) => setDepNotice(e instanceof Error ? e.message : "No se pudo registrar el depósito."),
   });
+  const confirmDepSlip = useMutation({
+    mutationFn: async (mpPaymentId: number) => await api.confirmMpPayment({ userId, mpPaymentId }),
+    onSuccess: () => {
+      setDepSlip(null);
+      setDepAmount("");
+      setDepNotice("Pago en OXXO confirmado (simulación de pruebas): el depósito ya se acreditó a tu wallet, neto del cargo del 2%.");
+      qc.invalidateQueries({ queryKey: ["wallet", userId] });
+      qc.invalidateQueries({ queryKey: ["session", userId] });
+      qc.invalidateQueries({ queryKey: ["myMpPayments", userId] });
+    },
+    onError: (e) => setDepNotice(e instanceof Error ? e.message : "No se pudo confirmar el pago."),
+  });
+  const pendingWalletSlips = (mpMine.data?.payments ?? []).filter((p) => p.purpose === "wallet_deposit" && p.status === "pending");
   const depGross = Number(depAmount || 0);
   const depFee = Math.round(depGross * 0.02);
   const depNet = depGross - depFee;
@@ -2182,10 +2707,13 @@ export function WalletView({ shell }: { shell: Shell }) {
           </div>
           <div>
             <label htmlFor="dep-method" className={labelCls}>Método</label>
-            <select id="dep-method" value={depMethod} onChange={(e) => setDepMethod(e.target.value as "card" | "spei")} className={inputCls}>
+            <select id="dep-method" value={depMethod} onChange={(e) => setDepMethod(e.target.value as "card" | "spei" | "mercadopago" | "oxxo")} className={inputCls}>
               <option value="card">Tarjeta</option>
               <option value="spei">SPEI</option>
+              <option value="mercadopago">Mercado Pago</option>
+              <option value="oxxo">OXXO (efectivo)</option>
             </select>
+            {depMethod === "oxxo" && <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Se genera una ficha OXXO: el depósito se acredita cuando el pago en tienda se confirme, antes de su vencimiento (72 horas).</p>}
           </div>
           {depGross > 0 && (
             <dl className="space-y-1.5 rounded-2xl bg-[var(--surface-2)] p-4 text-sm sm:col-span-2">
@@ -2195,17 +2723,38 @@ export function WalletView({ shell }: { shell: Shell }) {
             </dl>
           )}
           <div className="sm:col-span-2">
-            <button type="submit" disabled={deposit.isPending || depGross < 50} className="rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-40">{deposit.isPending ? "Registrando…" : "Depositar a mi wallet"}</button>
+            <button type="submit" disabled={deposit.isPending || depGross < 50} className="rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-40">{deposit.isPending ? "Registrando…" : depMethod === "oxxo" ? "Generar ficha OXXO" : "Depositar a mi wallet"}</button>
             {depNotice && <p className="mt-2.5 text-sm font-semibold text-[var(--accent-strong)]" role="status">{depNotice}</p>}
           </div>
         </form>
+        {depSlip && (
+          <div className="border-t border-[var(--border)] px-5 py-4">
+            <OxxoSlip ticket={depSlip.oxxoTicket} amount={depSlip.amountMxn} expiresAt={depSlip.expiresAt} reference={depSlip.reference} concept="Depósito a KYVA WALLET" />
+            <button type="button" disabled={confirmDepSlip.isPending} onClick={() => confirmDepSlip.mutate(depSlip.mpPaymentId)} className="mt-3 rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
+              {confirmDepSlip.isPending ? "Confirmando…" : "Ya pagué en OXXO · Confirmar (simulación de pruebas)"}
+            </button>
+          </div>
+        )}
+        {pendingWalletSlips.length > 0 && (
+          <div className="border-t border-[var(--border)] px-5 py-4">
+            <h3 className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]"><Clock size={15} className="text-[var(--amber)]" aria-hidden="true" /> Fichas OXXO de depósito pendientes ({pendingWalletSlips.length})</h3>
+            <ul className="mt-3 space-y-2">
+              {pendingWalletSlips.map((p) => (
+                <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--amber-soft)] px-3.5 py-2.5 text-sm">
+                  <span className="font-semibold text-[var(--amber)]">{money(p.amountMxn)} · Ref. {p.oxxoTicket} · vence {p.expiresAt ? fmtDateTime(p.expiresAt) : "—"}</span>
+                  <button type="button" disabled={confirmDepSlip.isPending} onClick={() => confirmDepSlip.mutate(p.id)} className="rounded-lg bg-[var(--green)] px-3 py-1.5 text-xs font-extrabold text-white disabled:opacity-50">Confirmar pago (pruebas)</button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {(wallet.data?.deposits.length ?? 0) > 0 && (
           <div className="border-t border-[var(--border)] px-5 py-4">
             <h3 className="text-sm font-extrabold text-[var(--text)]">Mis depósitos {wallet.data && wallet.data.totalDepositFees > 0 ? `· cargos 2% acumulados: ${money(wallet.data.totalDepositFees)}` : ""}</h3>
             <ul className="mt-3 space-y-2">
               {wallet.data?.deposits.map((d) => (
                 <li key={d.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5 text-sm">
-                  <span className="text-[var(--dim)]">{fmtDateTime(d.createdAt)} · {d.method === "card" ? "Tarjeta" : "SPEI"} · Ref. {d.reference}</span>
+                  <span className="text-[var(--dim)]">{fmtDateTime(d.createdAt)} · {payMethodLabel(d.method)} · Ref. {d.reference}</span>
                   <span className="font-bold text-[var(--text)]">+{money(d.netMxn)} <span className="font-semibold text-[var(--faint)]">(depósito {money(d.grossMxn)} − 2% {money(d.feeMxn)})</span></span>
                 </li>
               ))}
@@ -2222,7 +2771,7 @@ export function WalletView({ shell }: { shell: Shell }) {
             <span className="grid h-11 w-11 place-items-center rounded-xl bg-[var(--green-soft)] text-[#14704f]"><TrendingUp size={20} aria-hidden="true" /></span>
             <span className="min-w-0 flex-1">
               <span className="block truncate font-extrabold text-[var(--text)]">{p.contractTitle || "Servicio"}</span>
-              <span className="block text-xs text-[var(--faint)]">Cliente: {p.clientName} · {fmtDateTime(p.createdAt)} · {p.method === "card" ? "Tarjeta" : "SPEI"} · Ref. {p.reference}</span>
+              <span className="block text-xs text-[var(--faint)]">Cliente: {p.clientName} · {fmtDateTime(p.createdAt)} · {payMethodLabel(p.method)} · Ref. {p.reference}</span>
               <span className="block text-xs text-[var(--faint)]">Bruto {money(p.amount)} · Comisión KYVA 5%: −{money(p.commissionMxn)}{p.payoutReference ? ` · Liquidación ${p.payoutReference}` : ""}</span>
             </span>
             <span className="text-right">
@@ -2240,6 +2789,236 @@ export function WalletView({ shell }: { shell: Shell }) {
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+// ---------------- Facturación CFDI ----------------
+// One home for everything fiscal: the user's own fiscal profile
+// (receptor data to RECEIVE invoices + emisor data and CSD files to
+// ISSUE them), and every invoice tied to their contracts with the
+// 5%/95% breakdown. Honest test-mode framing throughout: real CFDI
+// stamping starts when the owner connects a PAC and the emisor's CSD
+// is loaded — KYVA never invents fiscal data or folios.
+
+export function Billing({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const fiscal = useQuery({ queryKey: ["fiscalProfile", userId], queryFn: () => api.getFiscalProfile({ userId }) });
+  const mine = useQuery({ queryKey: ["myInvoices", userId], queryFn: () => api.myInvoices({ userId }) });
+  const [form, setForm] = useState({ rfc: "", razonSocial: "", regimenFiscal: "", codigoPostal: "", usoCfdiDefault: "G03" });
+  const [loaded, setLoaded] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [csdMsg, setCsdMsg] = useState("");
+  const [keyPassword, setKeyPassword] = useState("");
+  const [cancelFor, setCancelFor] = useState<number | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
+
+  useEffect(() => {
+    const p = fiscal.data?.profile;
+    if (p && !loaded) {
+      setForm({ rfc: p.rfc, razonSocial: p.razonSocial, regimenFiscal: p.regimenFiscal, codigoPostal: p.codigoPostal, usoCfdiDefault: p.usoCfdiDefault || "G03" });
+      setLoaded(true);
+    }
+  }, [fiscal.data, loaded]);
+
+  const save = useMutation({
+    mutationFn: async () => await api.saveFiscalProfile({ userId, ...form }),
+    onSuccess: () => { setMsg("Datos fiscales guardados. Se usarán para llenar tus solicitudes y, si prestas servicios, como datos de emisor al facturar."); qc.invalidateQueries({ queryKey: ["fiscalProfile", userId] }); qc.invalidateQueries({ queryKey: ["myInvoices", userId] }); },
+    onError: (e) => setMsg(e instanceof Error ? e.message : "No se pudieron guardar los datos fiscales."),
+  });
+  const uploadCsd = useMutation({
+    mutationFn: async (args: { kind: "cer" | "key"; file: File }) => {
+      const f = await fileToBase64(args.file);
+      return await api.uploadCsd({ userId, kind: args.kind, fileName: args.file.name, dataBase64: f.dataBase64, password: args.kind === "key" && keyPassword ? keyPassword : undefined });
+    },
+    onSuccess: (_r, vars) => {
+      setCsdMsg(vars.kind === "cer" ? "Certificado .cer guardado." : "Llave privada .key guardada (su contraseña nunca se muestra).");
+      setKeyPassword("");
+      qc.invalidateQueries({ queryKey: ["fiscalProfile", userId] });
+    },
+    onError: (e) => setCsdMsg(e instanceof Error ? e.message : "No se pudo subir el archivo."),
+  });
+  const issue = useMutation({
+    mutationFn: async (invoiceId: number) => await api.issueInvoice({ userId, invoiceId }),
+    onSuccess: (r) => { setMsg(`Factura emitida con el folio de prueba ${r.folio}.`); qc.invalidateQueries({ queryKey: ["myInvoices", userId] }); },
+    onError: (e) => setMsg(e instanceof Error ? e.message : "No se pudo emitir la factura."),
+  });
+  const cancel = useMutation({
+    mutationFn: async (invoiceId: number) => await api.cancelInvoice({ userId, invoiceId, reason: cancelReason }),
+    onSuccess: () => { setMsg("Factura cancelada y la otra parte notificada."); setCancelFor(null); setCancelReason(""); qc.invalidateQueries({ queryKey: ["myInvoices", userId] }); },
+    onError: (e) => setMsg(e instanceof Error ? e.message : "No se pudo cancelar la factura."),
+  });
+
+  const profile = fiscal.data?.profile;
+  const asClient = (mine.data?.invoices ?? []).filter((i) => i.role === "client");
+  const asPro = (mine.data?.invoices ?? []).filter((i) => i.role === "professional");
+  const regimenLabel = (code: string) => fiscal.data?.regimenes.find((r) => r.code === code)?.label ?? "";
+
+  const invoiceCard = (inv: InvoiceData) => (
+    <article key={inv.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="font-extrabold text-[var(--text)]">{inv.contractTitle}</p>
+          <p className="mt-0.5 text-xs text-[var(--faint)]">
+            {inv.role === "client" ? `Profesional: ${inv.professionalName}` : `Cliente: ${inv.clientName}`} · Solicitada el {fmtDate(inv.requestedAt)}
+            {inv.issuedAt ? ` · Emitida el ${fmtDate(inv.issuedAt)}` : ""}
+          </p>
+        </div>
+        {invoiceStatusChip(inv.status)}
+      </div>
+      <div className="mt-3 rounded-xl bg-[var(--surface-2)] p-3.5">
+        <InvoiceBreakdown inv={inv} />
+      </div>
+      {inv.status === "requested" && inv.role === "professional" && (
+        <div className="mt-3">
+          {profile?.complete ? (
+            <button type="button" disabled={issue.isPending} onClick={() => issue.mutate(inv.id)} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
+              {issue.isPending ? "Emitiendo…" : "Emitir factura (CFDI)"}
+            </button>
+          ) : (
+            <p className="rounded-lg bg-[var(--amber-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--amber)]">Completa tus datos fiscales de emisor en el formulario de arriba para poder emitir esta factura.</p>
+          )}
+        </div>
+      )}
+      {inv.status !== "cancelled" && !(inv.status === "issued" && inv.role === "client") && (
+        <div className="mt-3">
+          {cancelFor === inv.id ? (
+            <form className="grid gap-2" onSubmit={(e) => { e.preventDefault(); if (cancelReason.trim().length >= 3) cancel.mutate(inv.id); }}>
+              <label htmlFor={`bill-cancel-${inv.id}`} className="text-xs font-bold text-[var(--text)]">Motivo de la cancelación</label>
+              <input id={`bill-cancel-${inv.id}`} {...FIELDS.cancelInvoice.reason} value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} className={inputCls} placeholder="Motivo (queda registrado en la factura)" />
+              <div className="flex gap-2">
+                <button type="submit" disabled={cancel.isPending || cancelReason.trim().length < 3} className="rounded-lg bg-[var(--red)] px-3.5 py-2 text-xs font-extrabold text-white disabled:opacity-50">Confirmar cancelación</button>
+                <button type="button" onClick={() => setCancelFor(null)} className="rounded-lg border border-[var(--border)] px-3.5 py-2 text-xs font-extrabold text-[var(--text)]">Volver</button>
+              </div>
+            </form>
+          ) : (
+            <button type="button" onClick={() => setCancelFor(inv.id)} className="text-xs font-bold text-[var(--red)]">Cancelar {inv.status === "issued" ? "factura" : "solicitud"}</button>
+          )}
+        </div>
+      )}
+    </article>
+  );
+
+  return (
+    <div className="mx-auto max-w-4xl px-4 py-8">
+      <PageTitle title="Facturación (CFDI)" sub="Tus datos fiscales, tus certificados y las facturas de tus contrataciones, con el desglose completo." />
+      <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">
+        <ShieldCheck size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+        La facturación está en <strong>modo de pruebas</strong>: las facturas se solicitan, emiten y cancelan con folio KYVA de prueba. El timbrado real ante el SAT se activa solo cuando el propietario conecte un PAC (proveedor autorizado de certificación) en KYVA ADMIN y cada emisor tenga cargado su certificado CSD. KYVA nunca inventa datos fiscales: todo lo que ves aquí lo escribiste tú.
+      </p>
+      {fiscal.data && (
+        <p className={`mt-3 rounded-xl px-4 py-3 text-xs font-semibold leading-relaxed ${fiscal.data.pacConfigured ? "bg-[var(--green-soft)] text-[#14704f]" : "bg-[var(--surface-2)] text-[var(--dim)]"}`} role="status">
+          {fiscal.data.pacConfigured
+            ? "Un PAC ya está configurado por KYVA ADMIN: con tu CSD cargado, tus facturas podrán timbrarse de verdad en cuanto el propietario active la facturación en vivo."
+            : "Todavía no hay un PAC conectado por KYVA ADMIN: por eso las facturas llevan folio de prueba y no folio fiscal del SAT."}
+        </p>
+      )}
+      {msg && <p className="mt-3 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{msg}</p>}
+
+      <section aria-labelledby="bill-fiscal-h" className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h2 id="bill-fiscal-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]"><Receipt size={19} className="text-[var(--accent)]" aria-hidden="true" /> Mis datos fiscales</h2>
+        <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+          Son los datos de tu constancia de situación fiscal. Como <strong className="text-[var(--text)]">cliente</strong> llenan tus solicitudes de factura; como <strong className="text-[var(--text)]">profesional o empresa</strong> son tus datos de emisor: sin ellos completos no puedes emitir CFDI.
+        </p>
+        <form
+          className="mt-4 grid gap-3 sm:grid-cols-2"
+          onSubmit={(e) => { e.preventDefault(); setMsg(""); save.mutate(); }}
+        >
+          <div>
+            <label htmlFor="bill-rfc" className={labelCls}>RFC</label>
+            <input id="bill-rfc" {...FIELDS.saveFiscalProfile.rfc} value={form.rfc} onChange={(e) => setForm({ ...form, rfc: e.target.value.toUpperCase() })} className={inputCls} placeholder="Ej. ABCD010101XY1" autoComplete="off" />
+          </div>
+          <div>
+            <label htmlFor="bill-rs" className={labelCls}>Razón social</label>
+            <input id="bill-rs" {...FIELDS.saveFiscalProfile.razonSocial} value={form.razonSocial} onChange={(e) => setForm({ ...form, razonSocial: e.target.value })} className={inputCls} placeholder="Exactamente como está en el SAT (sin régimen de capital)" />
+          </div>
+          <div>
+            <label htmlFor="bill-reg" className={labelCls}>Régimen fiscal</label>
+            <select id="bill-reg" value={form.regimenFiscal} onChange={(e) => setForm({ ...form, regimenFiscal: e.target.value })} className={inputCls}>
+              <option value="">Elige tu régimen…</option>
+              {(fiscal.data?.regimenes ?? []).map((r) => <option key={r.code} value={r.code}>{r.code} · {r.label}</option>)}
+            </select>
+            {form.regimenFiscal && <p className="mt-1 text-xs text-[var(--faint)]">{form.regimenFiscal} · {regimenLabel(form.regimenFiscal)}</p>}
+          </div>
+          <div>
+            <label htmlFor="bill-cp" className={labelCls}>Código postal fiscal</label>
+            <input id="bill-cp" {...FIELDS.saveFiscalProfile.codigoPostal} value={form.codigoPostal} onChange={(e) => setForm({ ...form, codigoPostal: e.target.value })} inputMode="numeric" className={inputCls} placeholder="5 dígitos" />
+          </div>
+          <div>
+            <label htmlFor="bill-uso" className={labelCls}>Uso de CFDI por defecto (al recibir)</label>
+            <select id="bill-uso" value={form.usoCfdiDefault} onChange={(e) => setForm({ ...form, usoCfdiDefault: e.target.value })} className={inputCls}>
+              {(fiscal.data?.usosCfdi ?? []).map((u) => <option key={u.code} value={u.code}>{u.code} · {u.label}</option>)}
+            </select>
+          </div>
+          <div className="flex items-end">
+            <button type="submit" disabled={save.isPending} className="rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-50">{save.isPending ? "Guardando…" : "Guardar datos fiscales"}</button>
+          </div>
+        </form>
+
+        <div className="mt-6 border-t border-[var(--border)] pt-5">
+          <h3 className="text-sm font-extrabold text-[var(--text)]">Certificado de sello digital (CSD) — solo para emitir</h3>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            Si prestas servicios y vas a facturar, el SAT te entregó un archivo <strong className="text-[var(--text)]">.cer</strong> y una llave <strong className="text-[var(--text)]">.key</strong> con su contraseña. Súbelos aquí: quedan guardados de forma privada en tu cuenta y la contraseña nunca se muestra. Sin PAC conectado todavía no timbran nada — son el requisito que el PAC usará cuando el propietario active la facturación real.
+          </p>
+          <ul className="mt-3 space-y-2 text-sm font-semibold text-[var(--text)]">
+            <li className="flex items-center gap-2">
+              {profile?.csdCerName ? <Check size={15} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> : <TriangleAlert size={15} className="shrink-0 text-[var(--amber)]" aria-hidden="true" />}
+              {profile?.csdCerName ? `Certificado .cer: ${profile.csdCerName}` : "Certificado .cer: sin subir"}
+            </li>
+            <li className="flex items-center gap-2">
+              {profile?.csdKeyName ? <Check size={15} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> : <TriangleAlert size={15} className="shrink-0 text-[var(--amber)]" aria-hidden="true" />}
+              {profile?.csdKeyName ? `Llave .key: ${profile.csdKeyName}${profile.csdPasswordSet ? " · contraseña guardada" : " · falta la contraseña"}` : "Llave .key: sin subir"}
+            </li>
+          </ul>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border)] px-4 py-3 text-sm font-bold text-[var(--accent)] transition hover:border-[var(--accent)]">
+              <KeyRound size={16} aria-hidden="true" /> Subir certificado .cer
+              <input type="file" accept=".cer" className="sr-only" aria-label="Subir certificado CSD .cer" onChange={(e) => { const f = e.target.files?.[0]; if (f) uploadCsd.mutate({ kind: "cer", file: f }); e.target.value = ""; }} />
+            </label>
+            <div className="grid gap-2">
+              <label htmlFor="bill-csd-pw" className="text-xs font-bold text-[var(--text)]">Contraseña de la llave privada (se guarda al subir el .key)</label>
+              <input id="bill-csd-pw" type="password" {...FIELDS.uploadCsd.password} value={keyPassword} onChange={(e) => setKeyPassword(e.target.value)} className={inputCls} placeholder="Contraseña de tu .key" autoComplete="off" />
+              <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border)] px-4 py-3 text-sm font-bold text-[var(--accent)] transition hover:border-[var(--accent)]">
+                <KeyRound size={16} aria-hidden="true" /> Subir llave privada .key
+                <input type="file" accept=".key" className="sr-only" aria-label="Subir llave privada CSD .key" onChange={(e) => { const f = e.target.files?.[0]; if (f) uploadCsd.mutate({ kind: "key", file: f }); e.target.value = ""; }} />
+              </label>
+            </div>
+          </div>
+          {csdMsg && <p className="mt-2.5 text-sm font-semibold text-[var(--accent-strong)]" role="status">{csdMsg}</p>}
+        </div>
+      </section>
+
+      {(mine.data?.eligible.length ?? 0) > 0 && (
+        <section aria-labelledby="bill-elig-h" className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+          <h2 id="bill-elig-h" className="text-lg font-extrabold text-[var(--text)]">Contrataciones listas para facturar ({mine.data!.eligible.length})</h2>
+          <ul className="mt-3 space-y-2">
+            {mine.data!.eligible.map((c) => (
+              <li key={c.contractId} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5 text-sm">
+                <span className="font-semibold text-[var(--text)]">{c.title} <span className="font-medium text-[var(--dim)]">· {c.professionalName} · {money(c.amount)}</span></span>
+                <button type="button" onClick={() => shell.go({ name: "contracts" })} className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-extrabold text-white">Solicitar en la contratación</button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section aria-labelledby="bill-pro-h" className="mt-8">
+        <h2 id="bill-pro-h" className="text-lg font-extrabold text-[var(--text)]">Facturas que me solicitaron ({asPro.length})</h2>
+        {mine.data && asPro.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Ningún cliente te ha pedido factura todavía. Cuando completen una contratación contigo y la soliciten, aparecerá aquí para emitirla.</p>}
+        <div className="mt-3 grid gap-3">{asPro.map(invoiceCard)}</div>
+      </section>
+
+      <section aria-labelledby="bill-cli-h" className="mt-8">
+        <h2 id="bill-cli-h" className="text-lg font-extrabold text-[var(--text)]">Facturas que solicité ({asClient.length})</h2>
+        {mine.data && asClient.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Aún no pides ninguna factura. Al completar una contratación, el botón «Solicitar factura (CFDI)» aparece en su detalle.</p>}
+        <div className="mt-3 grid gap-3">{asClient.map(invoiceCard)}</div>
+      </section>
+
+      <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-5 py-4">
+        <p className="text-sm font-semibold text-[var(--dim)]"><span className="font-extrabold text-[var(--text)]">¿Llevas tu contabilidad en KYVA?</span> Ingresos, comisiones y depósitos por mes, listos para tu contador.</p>
+        <button type="button" onClick={() => shell.go({ name: "accounting" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Abrir mi contabilidad</button>
+      </div>
     </div>
   );
 }
@@ -2283,6 +3062,10 @@ export function Accounting({ shell }: { shell: Shell }) {
   return (
     <div className="mx-auto max-w-5xl px-4 py-8">
       <PageTitle title="Mi contabilidad" sub="Tus ingresos, comisiones, depósitos y retiros por mes, calculados de los registros reales de KYVA. Listo para tu contador." />
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-5 py-4">
+        <p className="text-sm font-semibold text-[var(--dim)]"><span className="font-extrabold text-[var(--text)]">Facturación CFDI:</span> tus datos fiscales, tu CSD y las facturas de tus contrataciones con el desglose 5% / 95%.</p>
+        <button type="button" onClick={() => shell.go({ name: "billing" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Abrir facturación</button>
+      </div>
       {acc.isPending && <p className="mt-6 text-sm text-[var(--dim)]">Cargando tu contabilidad…</p>}
       {acc.data && selected && (
         <>
@@ -2529,6 +3312,70 @@ export function Membership({ shell }: { shell: Shell }) {
 
 // ---------------- KYVA PAY checkout ----------------
 
+// ---------------- Mercado Pago · ficha de pago OXXO ----------------
+// The cash-payment slip: amount, the numeric payment reference and a
+// barcode rendered from those same digits, with the expiry stated in
+// plain words. The payment stays PENDING until the cash is confirmed —
+// nothing is settled, activated or credited before that moment.
+
+export function payMethodLabel(method: string): string {
+  switch (method) {
+    case "card": return "Tarjeta";
+    case "spei": return "SPEI";
+    case "mercadopago": return "Mercado Pago";
+    case "oxxo": return "OXXO · Mercado Pago";
+    default: return method;
+  }
+}
+
+export function barcodeBars(ticket: string): number[] {
+  // Deterministic bar widths derived from the ticket digits (a visual
+  // rendering of the reference, in the spirit of the store barcode).
+  const widths: number[] = [];
+  for (const ch of ticket.replace(/\D/g, "")) {
+    const d = ch.charCodeAt(0) - 48;
+    widths.push(1 + (d % 3), 1 + ((d * 7) % 2), 1 + ((d * 3) % 4));
+  }
+  return widths;
+}
+
+export function OxxoSlip({ ticket, amount, expiresAt, reference, concept }: {
+  ticket: string;
+  amount: number;
+  expiresAt: string;
+  reference: string;
+  concept: string;
+}) {
+  const grouped = ticket.replace(/(\d{4})(?=\d)/g, "$1 ");
+  return (
+    <div className="overflow-hidden rounded-2xl border border-[var(--border)] bg-white text-[#111318]">
+      <div className="flex items-center justify-between gap-3 bg-[#ffe600] px-4 py-3">
+        <p className="flex items-center gap-2 text-sm font-extrabold text-[#111318]"><Store size={17} aria-hidden="true" /> Pago en OXXO · Mercado Pago</p>
+        <p className="text-lg font-extrabold">{money(amount)}</p>
+      </div>
+      <div className="px-4 py-4">
+        <p className="text-xs font-semibold text-[#5b6470]">{concept}</p>
+        <p className="mt-1 text-[11px] font-bold uppercase tracking-wide text-[#8a919c]">Referencia de pago</p>
+        <p className="mt-0.5 font-mono text-xl font-extrabold tracking-[0.08em]">{grouped}</p>
+        <div className="mt-3 flex h-14 items-stretch gap-[2px]" role="img" aria-label={`Código de barras de la referencia ${grouped}`}>
+          {barcodeBars(ticket).map((w, i) => (
+            <span key={i} className={i % 2 === 0 ? "bg-[#111318]" : "bg-transparent"} style={{ width: `${w * 2}px` }} />
+          ))}
+        </div>
+        <p className="mt-1 text-center font-mono text-[11px] tracking-[0.3em]">{ticket}</p>
+        <dl className="mt-3 space-y-1 border-t border-dashed border-[#d7dbe0] pt-3 text-xs font-semibold text-[#3c434d]">
+          <div className="flex justify-between gap-2"><dt>Vence</dt><dd className="font-extrabold text-[#b3261e]">{expiresAt ? fmtDateTime(expiresAt) : "—"}</dd></div>
+          <div className="flex justify-between gap-2"><dt>Operación KYVA</dt><dd>{reference}</dd></div>
+          <div className="flex justify-between gap-2"><dt>Estado</dt><dd className="font-extrabold text-[#b97a1e]">Pendiente de pago en tienda</dd></div>
+        </dl>
+        <p className="mt-3 text-[11px] leading-relaxed text-[#5b6470]">
+          Acude a cualquier OXXO, dicta o muestra esta referencia y paga en efectivo. Tu pago queda <strong>pendiente</strong> hasta que el depósito se confirme; si la ficha vence, no se aplica ningún cargo y puedes generar otra. Ficha generada en el entorno de pruebas de KYVA: en producción la emite Mercado Pago con sus credenciales conectadas.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   shell: Shell;
   kind: "contract" | "plan";
@@ -2548,6 +3395,11 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   const [card, setCard] = useState({ number: "", name: "", expiry: "", cvc: "" });
   const [done, setDone] = useState<{ reference: string; mode?: string; discountApplied?: number } | null>(null);
   const [error, setError] = useState("");
+  // Mercado Pago rail: card, MP account or OXXO cash slip.
+  const [channel, setChannel] = useState<"kyva" | "mp">("kyva");
+  const [mpMethod, setMpMethod] = useState<"card" | "account" | "oxxo">("card");
+  const [mpTicket, setMpTicket] = useState<{ mpPaymentId: number; reference: string; oxxoTicket: string; expiresAt: string; amountMxn: number } | null>(null);
+  const mpStatus = useQuery({ queryKey: ["mpStatus"], queryFn: () => api.mpStatus({}) });
 
   const payContract = useMutation({
     mutationFn: async () => await api.payContract({ contractId: contractId!, userId, method }),
@@ -2559,6 +3411,52 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
     onSuccess: (r) => setDone({ reference: r.reference }),
     onError: (e) => setError(e instanceof Error ? e.message : "La activación no pudo procesarse."),
   });
+  const mpPay = useMutation({
+    mutationFn: async () =>
+      await api.createMpPayment({
+        userId,
+        purpose: kind === "contract" ? "contract" : "subscription",
+        contractId: kind === "contract" ? contractId : undefined,
+        plan: kind === "plan" ? plan : undefined,
+        mpMethod,
+      }),
+    onSuccess: (r) => {
+      if (r.status === "confirmed_test") {
+        setDone({ reference: r.reference });
+      } else {
+        setMpTicket({ mpPaymentId: r.mpPaymentId, reference: r.reference, oxxoTicket: r.oxxoTicket, expiresAt: r.expiresAt, amountMxn: r.amountMxn });
+      }
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Mercado Pago no pudo procesar el pago."),
+  });
+  const mpConfirm = useMutation({
+    mutationFn: async (mpPaymentId: number) => await api.confirmMpPayment({ userId, mpPaymentId }),
+    onSuccess: () => { if (mpTicket) setDone({ reference: mpTicket.reference }); },
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo confirmar el pago."),
+  });
+
+  if (mpTicket && !done) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-8">
+        <PageTitle title="Paga en OXXO" sub="Tu ficha quedó generada. El pago queda pendiente hasta que se confirme el depósito en tienda." />
+        <div className="mt-5">
+          <OxxoSlip ticket={mpTicket.oxxoTicket} amount={mpTicket.amountMxn} expiresAt={mpTicket.expiresAt} reference={mpTicket.reference} concept={displayTitle} />
+        </div>
+        <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">
+          <Clock size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+          Mientras la ficha no se pague, {kind === "contract" ? "la contratación sigue pendiente de pago y el profesional no recibe nada" : "la membresía no se activa"}. Si vence el {mpTicket.expiresAt ? fmtDateTime(mpTicket.expiresAt) : ""}, la ficha expira sin ningún cargo.
+        </p>
+        {error && <p className="mt-3 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+        <div className="mt-4 grid gap-2.5">
+          <button type="button" disabled={mpConfirm.isPending} onClick={() => { setError(""); mpConfirm.mutate(mpTicket.mpPaymentId); }} className="rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
+            {mpConfirm.isPending ? "Confirmando…" : "Ya pagué en OXXO · Confirmar (simulación de pruebas)"}
+          </button>
+          <p className="text-center text-xs leading-relaxed text-[var(--faint)]">En producción, Mercado Pago confirma el pago en efectivo automáticamente por webhook en cuanto la tienda lo registra; este botón solo existe en el entorno de pruebas para simular esa confirmación. Tu ficha también queda guardada en Mis pagos.</p>
+          <button type="button" onClick={() => shell.go({ name: "payments" })} className="rounded-xl border border-[var(--border)] py-3 text-sm font-bold text-[var(--text)]">Ver mi ficha en Mis pagos</button>
+        </div>
+      </div>
+    );
+  }
 
   if (done) {
     return (
@@ -2589,7 +3487,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
     );
   }
 
-  const busy = payContract.isPending || subscribe.isPending;
+  const busy = payContract.isPending || subscribe.isPending || mpPay.isPending;
   return (
     <div className="mx-auto max-w-xl px-4 py-8">
       <PageTitle title="KYVA PAY" sub="Pago seguro dentro de KYVA, sin salir de la plataforma." />
@@ -2597,6 +3495,24 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
         <ShieldCheck size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
         KYVA PAY procesa este pago con Stripe Connect. La activación del cobro en vivo es el paso final del despliegue y depende de las llaves de producción de la cuenta del propietario: hasta ese momento la operación se registra con su comprobante y ningún cargo es real. KYVA nunca guarda números de tarjeta ni de cuenta bancaria.
       </p>
+      <div className="mt-4 grid grid-cols-2 gap-2" role="group" aria-label="Proveedor de pago">
+        <button type="button" onClick={() => setChannel("kyva")} aria-pressed={channel === "kyva"} className={`rounded-xl border px-3 py-3 text-left ${channel === "kyva" ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
+          <span className="block text-sm font-extrabold text-[var(--text)]">KYVA PAY</span>
+          <span className="mt-0.5 block text-xs font-semibold text-[var(--dim)]">Tarjeta o SPEI · Stripe Connect</span>
+        </button>
+        <button type="button" onClick={() => setChannel("mp")} aria-pressed={channel === "mp"} className={`rounded-xl border px-3 py-3 text-left ${channel === "mp" ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
+          <span className="block text-sm font-extrabold text-[var(--text)]">Mercado Pago</span>
+          <span className="mt-0.5 block text-xs font-semibold text-[var(--dim)]">Tarjeta, cuenta MP o efectivo en OXXO</span>
+        </button>
+      </div>
+      {channel === "mp" && (
+        <p className="mt-3 flex items-start gap-2 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--dim)]">
+          <ShieldCheck size={16} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+          {mpStatus.data?.credentialsConnected
+            ? "Las credenciales de Mercado Pago del propietario están conectadas. El cobro sigue en modo de pruebas hasta que el propietario active expresamente el cobro en vivo."
+            : "Mercado Pago está en modo de pruebas: las credenciales del propietario aún no se conectan en KYVA ADMIN, así que ningún cargo es real todavía. El cobro en vivo se activa solo cuando el propietario conecte su cuenta de Mercado Pago."}
+        </p>
+      )}
       <div className="mt-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
         <div className="flex items-start justify-between gap-3 border-b border-[var(--border)] pb-4">
           <div>
@@ -2632,6 +3548,45 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
           </p>
         )}
 
+        {channel === "mp" ? (
+          <form
+            className="grid gap-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setError("");
+              mpPay.mutate();
+            }}
+          >
+            <div className="grid grid-cols-3 gap-2" role="group" aria-label="Método de pago con Mercado Pago">
+              <button type="button" onClick={() => setMpMethod("card")} aria-pressed={mpMethod === "card"} className={`inline-flex flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-3 text-xs font-bold ${mpMethod === "card" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
+                <CreditCard size={17} aria-hidden="true" /> Tarjeta
+              </button>
+              <button type="button" onClick={() => setMpMethod("account")} aria-pressed={mpMethod === "account"} className={`inline-flex flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-3 text-xs font-bold ${mpMethod === "account" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
+                <Wallet size={17} aria-hidden="true" /> Cuenta MP
+              </button>
+              <button type="button" onClick={() => setMpMethod("oxxo")} aria-pressed={mpMethod === "oxxo"} className={`inline-flex flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-3 text-xs font-bold ${mpMethod === "oxxo" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
+                <Store size={17} aria-hidden="true" /> OXXO
+              </button>
+            </div>
+            {mpMethod === "oxxo" ? (
+              <p className="rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
+                Generaremos tu <strong className="text-[var(--text)]">ficha de pago OXXO</strong> con referencia y código de barras por {money(total)}. Paga en efectivo en cualquier tienda antes del vencimiento ({mpStatus.data?.oxxoExpiryHours ?? 72} horas): tu pago queda <strong className="text-[var(--text)]">pendiente</strong> hasta que el depósito se confirme.
+              </p>
+            ) : (
+              <p className="rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
+                {mpMethod === "card"
+                  ? "En producción, Mercado Pago captura tu tarjeta en su página segura (KYVA nunca ve el número). En el entorno de pruebas el cargo se confirma al instante con su comprobante."
+                  : "Pagas con el saldo de tu cuenta de Mercado Pago. En el entorno de pruebas el cargo se confirma al instante con su comprobante; en producción Mercado Pago te pedirá autorizarlo en tu cuenta."}
+              </p>
+            )}
+            {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+            <button type="submit" disabled={busy || (kind === "contract" && !contract)} className="mt-1 rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
+              {busy ? "Procesando…" : mpMethod === "oxxo" ? `Generar ficha OXXO por ${money(total)}` : `Pagar ${money(total)} con Mercado Pago`}
+            </button>
+            <p className="text-center text-xs text-[var(--faint)]">El reparto no cambia: el profesional recibe su 95% y KYVA su 5% en contrataciones; las membresías van íntegras a KYVA.</p>
+          </form>
+        ) : (
+        <>
         <div className="grid grid-cols-2 gap-2" role="group" aria-label="Método de pago">
           <button type="button" onClick={() => setMethod("card")} aria-pressed={method === "card"} className={`inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-sm font-bold ${method === "card" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
             <CreditCard size={17} aria-hidden="true" /> Tarjeta
@@ -2685,6 +3640,8 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
           </button>
           <p className="text-center text-xs text-[var(--faint)]">Identificador único por operación y validación en servidor contra pagos duplicados.</p>
         </form>
+        </>
+        )}
       </div>
     </div>
   );
@@ -4126,6 +5083,227 @@ function AdminPasswordResetsPanel({ adminId }: { adminId: number }) {
   );
 }
 
+// ---------------- KYVA ADMIN: Mercado Pago + PAC configuration ----------------
+
+function AdminMpPacPanel({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const mp = useQuery({ queryKey: ["adminMp", adminId], queryFn: () => api.adminGetMpConfig({ adminId }) });
+  const pac = useQuery({ queryKey: ["adminPac", adminId], queryFn: () => api.adminGetPacConfig({ adminId }) });
+  const [mpToken, setMpToken] = useState("");
+  const [mpPub, setMpPub] = useState("");
+  const [pacProvider, setPacProvider] = useState("");
+  const [pacKey, setPacKey] = useState("");
+  const [pacEnv, setPacEnv] = useState<"test" | "production">("test");
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+
+  const saveMp = useMutation({
+    mutationFn: async (args: { accessToken: string; publicKey: string }) => await api.adminSetMpConfig({ adminId, ...args }),
+    onSuccess: () => { setMsg("Credenciales de Mercado Pago guardadas. El cobro sigue en modo de pruebas hasta la activación expresa del propietario."); setErr(""); setMpToken(""); qc.invalidateQueries({ queryKey: ["adminMp", adminId] }); qc.invalidateQueries({ queryKey: ["mpStatus"] }); },
+    onError: (e) => { setErr(e instanceof Error ? e.message : "No se pudo guardar."); setMsg(""); },
+  });
+  const savePac = useMutation({
+    mutationFn: async (args: { provider: string; apiKey: string; environment: "test" | "production" }) => await api.adminSetPacConfig({ adminId, ...args }),
+    onSuccess: () => { setMsg("PAC configurado. El timbrado real requiere además que cada emisor tenga sus datos fiscales y su CSD cargados."); setErr(""); setPacKey(""); qc.invalidateQueries({ queryKey: ["adminPac", adminId] }); },
+    onError: (e) => { setErr(e instanceof Error ? e.message : "No se pudo guardar."); setMsg(""); },
+  });
+
+  return (
+    <section aria-labelledby="adm-mp-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 id="adm-mp-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+        <Store size={20} className="text-[var(--accent)]" aria-hidden="true" /> Mercado Pago · OXXO · Facturación CFDI (PAC)
+      </h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+        Aquí el propietario conecta las dos piezas que KYVA no puede inventar: sus credenciales de Mercado Pago (para cobrar con tarjeta, cuenta MP y efectivo en OXXO) y su PAC (para timbrar CFDIs reales ante el SAT). Guardar credenciales <strong className="text-[var(--text)]">no activa</strong> el cobro ni la facturación en vivo: ambos siguen en modo de pruebas hasta la activación expresa del propietario. El Access Token y la clave del PAC son de solo escritura: nunca se muestran.
+      </p>
+      {msg && <p className="mt-3 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-xs font-bold text-[var(--green)]" role="status">{msg}</p>}
+      {err && <p className="mt-3 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-xs font-bold text-[var(--red)]" role="alert">{err}</p>}
+
+      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <div className="rounded-xl border border-[var(--border)] p-4">
+          <h3 className="text-sm font-extrabold text-[var(--text)]">Mercado Pago</h3>
+          <p className={`mt-2 rounded-lg px-3 py-2.5 text-xs font-bold ${mp.data?.configured ? "bg-[var(--green-soft)] text-[var(--green)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`} role="status">
+            {mp.isPending ? "Cargando…" : mp.data?.configured
+              ? "Credenciales conectadas · cobro en modo de pruebas (sin cargos reales)"
+              : "Sin credenciales: el rail de Mercado Pago opera solo como registro de pruebas"}
+          </p>
+          {mp.data?.configured && <p className="mt-2 break-all text-xs font-semibold text-[var(--dim)]">Public Key: <span className="text-[var(--text)]">{mp.data.publicKey}</span></p>}
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">Dónde obtenerlas: Mercado Pago → Tu negocio → Configuración → Credenciales (o «Tus integraciones»). Usa primero las credenciales de prueba; las de producción solo cuando el propietario active el cobro en vivo.</p>
+          <form
+            className="mt-3 grid gap-3"
+            onSubmit={(e) => { e.preventDefault(); setMsg(""); setErr(""); saveMp.mutate({ accessToken: mpToken.trim(), publicKey: mpPub.trim() }); }}
+          >
+            <div>
+              <label className={labelCls} htmlFor="mp-public-key">Public Key</label>
+              <input id="mp-public-key" className={inputCls} {...FIELDS.adminSetMpConfig.publicKey} value={mpPub} onChange={(e) => setMpPub(e.target.value)} placeholder="APP_USR-… o TEST-…" autoComplete="off" />
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="mp-access-token">Access Token (secreto)</label>
+              <PasswordField id="mp-access-token" className={inputCls} fieldProps={FIELDS.adminSetMpConfig.accessToken} value={mpToken} onChange={setMpToken} placeholder="APP_USR-…" autoComplete="off" />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="submit" disabled={saveMp.isPending || !mpToken.trim() || !mpPub.trim()} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50">Guardar credenciales MP</button>
+              {mp.data?.configured && (
+                <button type="button" disabled={saveMp.isPending} onClick={() => { setMsg(""); setErr(""); saveMp.mutate({ accessToken: "", publicKey: "" }); }} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)] disabled:opacity-50">Desconectar</button>
+              )}
+            </div>
+          </form>
+        </div>
+
+        <div className="rounded-xl border border-[var(--border)] p-4">
+          <h3 className="text-sm font-extrabold text-[var(--text)]">PAC · Timbrado CFDI</h3>
+          <p className={`mt-2 rounded-lg px-3 py-2.5 text-xs font-bold ${pac.data?.configured ? "bg-[var(--green-soft)] text-[var(--green)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`} role="status">
+            {pac.isPending ? "Cargando…" : pac.data?.configured
+              ? `PAC conectado: ${pac.data.provider} (${pac.data.environment === "production" ? "producción" : "pruebas"})`
+              : "Sin PAC: las facturas se emiten con folio KYVA de prueba, sin timbrado del SAT"}
+          </p>
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">El PAC es el proveedor autorizado por el SAT que timbra los CFDI (Facturama, SW Sapien, Finkok…). KYVA guarda su nombre y su clave API; cada emisor además necesita sus datos fiscales y su CSD cargados en Facturación.</p>
+          <form
+            className="mt-3 grid gap-3"
+            onSubmit={(e) => { e.preventDefault(); setMsg(""); setErr(""); savePac.mutate({ provider: pacProvider.trim(), apiKey: pacKey.trim(), environment: pacEnv }); }}
+          >
+            <div>
+              <label className={labelCls} htmlFor="pac-provider">Proveedor PAC</label>
+              <input id="pac-provider" className={inputCls} {...FIELDS.adminSetPacConfig.provider} value={pacProvider} onChange={(e) => setPacProvider(e.target.value)} placeholder={pac.data?.provider || "Ej. Facturama"} autoComplete="off" />
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="pac-key">Clave API del PAC (secreta)</label>
+              <PasswordField id="pac-key" className={inputCls} fieldProps={FIELDS.adminSetPacConfig.apiKey} value={pacKey} onChange={setPacKey} placeholder="Clave de tu cuenta del PAC" autoComplete="off" />
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="pac-env">Ambiente</label>
+              <select id="pac-env" value={pacEnv} onChange={(e) => setPacEnv(e.target.value as "test" | "production")} className={inputCls}>
+                <option value="test">Pruebas (sandbox del PAC)</option>
+                <option value="production">Producción (timbrado real)</option>
+              </select>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="submit" disabled={savePac.isPending || !pacProvider.trim() || !pacKey.trim()} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50">Guardar PAC</button>
+              {pac.data?.configured && (
+                <button type="button" disabled={savePac.isPending} onClick={() => { setMsg(""); setErr(""); savePac.mutate({ provider: "", apiKey: "", environment: "test" }); }} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)] disabled:opacity-50">Desconectar</button>
+              )}
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// ---------------- KYVA ADMIN: facturas + OXXO pendientes/vencidos ----------------
+
+function AdminBillingPanel({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const data = useQuery({ queryKey: ["adminBilling", adminId], queryFn: () => api.adminBilling({ adminId }) });
+  const [filter, setFilter] = useState<"all" | "requested" | "issued" | "cancelled">("all");
+  const [msg, setMsg] = useState("");
+  const [cancelFor, setCancelFor] = useState<number | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const issue = useMutation({
+    mutationFn: async (invoiceId: number) => await api.issueInvoice({ userId: adminId, invoiceId }),
+    onSuccess: (r) => { setMsg(`Factura emitida con el folio de prueba ${r.folio}.`); qc.invalidateQueries({ queryKey: ["adminBilling", adminId] }); },
+    onError: (e) => setMsg(e instanceof Error ? e.message : "No se pudo emitir la factura."),
+  });
+  const cancel = useMutation({
+    mutationFn: async (invoiceId: number) => await api.cancelInvoice({ userId: adminId, invoiceId, reason: cancelReason }),
+    onSuccess: () => { setMsg("Factura cancelada."); setCancelFor(null); setCancelReason(""); qc.invalidateQueries({ queryKey: ["adminBilling", adminId] }); },
+    onError: (e) => setMsg(e instanceof Error ? e.message : "No se pudo cancelar la factura."),
+  });
+  const invoices = (data.data?.invoices ?? []).filter((i) => filter === "all" || i.status === filter);
+  const purposeLabel = (p: string, plan: string) => p === "contract" ? "Contratación" : p === "subscription" ? `Membresía KYVA ${plan === "professional" ? "PROFESSIONAL" : "CLIENT"}` : "Depósito a wallet";
+  return (
+    <section aria-labelledby="adm-billing-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 id="adm-billing-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+        <Receipt size={20} className="text-[var(--accent)]" aria-hidden="true" /> Facturación CFDI y pagos OXXO
+      </h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+        Supervisión completa: facturas solicitadas, emitidas y canceladas con su desglose (total, comisión KYVA 5%, neto del profesional 95%), y las fichas OXXO pendientes y vencidas de Mercado Pago. Todo en modo de pruebas hasta que el propietario conecte su PAC y su cuenta de Mercado Pago.
+      </p>
+      {msg && <p className="mt-3 rounded-lg bg-[var(--accent-soft)] px-3 py-2.5 text-xs font-bold text-[var(--accent-strong)]" role="status">{msg}</p>}
+      {data.data && (
+        <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
+          {([
+            [String(data.data.counts.requested), "Facturas solicitadas"],
+            [String(data.data.counts.issued), "Facturas emitidas"],
+            [String(data.data.counts.cancelled), "Facturas canceladas"],
+            [String(data.data.oxxoPending.length), "OXXO pendientes"],
+            [money(data.data.oxxoPendingTotal), "Monto OXXO por confirmar"],
+          ] as Array<[string, string]>).map(([value, label]) => (
+            <div key={label} className="rounded-xl bg-[var(--surface-2)] p-3.5">
+              <p className="text-lg font-extrabold text-[var(--text)]">{value}</p>
+              <p className="mt-0.5 text-[11px] font-semibold leading-snug text-[var(--faint)]">{label}</p>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="mt-4 flex flex-wrap gap-2" role="group" aria-label="Filtrar facturas por estado">
+        {([["all", "Todas"], ["requested", "Solicitadas"], ["issued", "Emitidas"], ["cancelled", "Canceladas"]] as const).map(([key, label]) => (
+          <button key={key} type="button" onClick={() => setFilter(key)} aria-pressed={filter === key} className={`rounded-full px-3.5 py-2 text-xs font-extrabold ${filter === key ? "bg-[var(--accent)] text-white" : "border border-[var(--border)] text-[var(--text)]"}`}>{label}</button>
+        ))}
+      </div>
+      <div className="mt-3 space-y-2.5">
+        {data.data && invoices.length === 0 && <p className="text-sm font-medium text-[var(--dim)]">No hay facturas en este estado.</p>}
+        {invoices.map((inv) => (
+          <article key={inv.id} className="rounded-xl border border-[var(--border)] p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+                  {inv.contractTitle}
+                  {invoiceStatusChip(inv.status)}
+                </p>
+                <p className="mt-1 text-xs font-medium text-[var(--dim)]">
+                  Cliente: {inv.clientName} · Profesional: {inv.professionalName} · Solicitada {fmtDate(inv.requestedAt)}
+                  {inv.issuedAt ? ` · Emitida ${fmtDate(inv.issuedAt)}` : ""}{inv.folio ? ` · Folio ${inv.folio} (prueba)` : ""}
+                </p>
+                <div className="mt-2.5 max-w-xl rounded-lg bg-[var(--surface-2)] p-3">
+                  <InvoiceBreakdown inv={inv} />
+                </div>
+              </div>
+              {inv.status !== "cancelled" && (
+                <div className="flex shrink-0 flex-col gap-2">
+                  {inv.status === "requested" && (
+                    <button type="button" disabled={issue.isPending} onClick={() => issue.mutate(inv.id)} className="rounded-full bg-[var(--green)] px-3.5 py-2 text-xs font-extrabold text-white transition hover:opacity-90 disabled:opacity-60">Emitir</button>
+                  )}
+                  {cancelFor === inv.id ? (
+                    <form className="grid gap-2" onSubmit={(e) => { e.preventDefault(); if (cancelReason.trim().length >= 3) cancel.mutate(inv.id); }}>
+                      <label htmlFor={`adm-cancel-${inv.id}`} className="sr-only">Motivo de cancelación</label>
+                      <input id={`adm-cancel-${inv.id}`} {...FIELDS.cancelInvoice.reason} value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} className={inputCls} placeholder="Motivo" />
+                      <button type="submit" disabled={cancel.isPending || cancelReason.trim().length < 3} className="rounded-full bg-[var(--red)] px-3.5 py-2 text-xs font-extrabold text-white disabled:opacity-60">Confirmar cancelación</button>
+                    </form>
+                  ) : (
+                    <button type="button" onClick={() => setCancelFor(inv.id)} className="rounded-full bg-[var(--red-soft)] px-3.5 py-2 text-xs font-extrabold text-[var(--red)]">Cancelar</button>
+                  )}
+                </div>
+              )}
+            </div>
+          </article>
+        ))}
+      </div>
+
+      <h3 className="mt-6 flex items-center gap-2 text-base font-extrabold text-[var(--text)]"><Clock size={17} className="text-[var(--amber)]" aria-hidden="true" /> Fichas OXXO pendientes ({data.data?.oxxoPending.length ?? 0})</h3>
+      <div className="mt-2.5 space-y-2">
+        {data.data && data.data.oxxoPending.length === 0 && <p className="text-sm font-medium text-[var(--dim)]">No hay fichas OXXO esperando pago en tienda.</p>}
+        {data.data?.oxxoPending.map((p) => (
+          <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--amber-soft)] px-3.5 py-2.5 text-sm">
+            <span className="font-semibold text-[var(--amber)]">{p.payerName} · {purposeLabel(p.purpose, p.plan)}{p.contractTitle ? ` · ${p.contractTitle}` : ""} · Ref. {p.oxxoTicket}</span>
+            <span className="font-extrabold text-[var(--amber)]">{money(p.amountMxn)} · vence {p.expiresAt ? fmtDateTime(p.expiresAt) : "—"}</span>
+          </div>
+        ))}
+      </div>
+      <h3 className="mt-5 flex items-center gap-2 text-base font-extrabold text-[var(--text)]"><TriangleAlert size={17} className="text-[var(--red)]" aria-hidden="true" /> Fichas OXXO vencidas ({data.data?.oxxoExpired.length ?? 0})</h3>
+      <div className="mt-2.5 space-y-2">
+        {data.data && data.data.oxxoExpired.length === 0 && <p className="text-sm font-medium text-[var(--dim)]">Ninguna ficha ha vencido sin pagarse.</p>}
+        {data.data?.oxxoExpired.map((p) => (
+          <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5 text-sm">
+            <span className="font-semibold text-[var(--dim)]">{p.payerName} · {purposeLabel(p.purpose, p.plan)}{p.contractTitle ? ` · ${p.contractTitle}` : ""} · Ref. {p.oxxoTicket} · generada {fmtDate(p.createdAt)}</span>
+            <span className="font-extrabold text-[var(--red)]">{money(p.amountMxn)} · venció {p.expiresAt ? fmtDateTime(p.expiresAt) : "—"}</span>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export function Admin({ shell }: { shell: Shell }) {
   const adminId = shell.user!.id;
   const qc = useQueryClient();
@@ -4259,6 +5437,10 @@ export function Admin({ shell }: { shell: Shell }) {
       <AdminPasswordResetsPanel adminId={adminId} />
 
       <AdminContactPanel adminId={adminId} />
+
+      <AdminMpPacPanel adminId={adminId} />
+
+      <AdminBillingPanel adminId={adminId} />
 
       {/* KYVA SUPPORT — sponsorships, collaborations and donations
           supervision: only entries the admin activates appear on the

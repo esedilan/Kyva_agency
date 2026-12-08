@@ -94,7 +94,15 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0021_review_photos_and_contract_service_link.sql",
     "sha256": "e9edbe6da38b733063ba22324cf402b0939c40af167c1f7b9aaa59ae72f99e17"
+  },
+  {
+    "name": "0022_mercado_pago_oxxo_payments_and_cfdi_invoicing.sql",
+    "sha256": "9188bb58d6b878cd321047bf0f93ef2447f8dd4214a058df45ce460df76a24d0"
+  },
+  {
+    "name": "0023_connect_calls_and_conferences.sql",
+    "sha256": "ba978f3d87133bd9b990224f61a9b62c3bf2827a6eaa811e45da939805aef01c"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 21;
+export const EXPECTED_MIGRATION_COUNT: number = 23;

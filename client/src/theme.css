@@ -998,6 +998,25 @@ body {
   .msg-actions { opacity: 0.85; }
 }
 
+/* ---- KYVA CONNECT calls ---- */
+/* The call stage fades/scales in as one surface; the incoming-call
+   card rings with an expanding accent halo until it is answered. */
+@keyframes kyva-call-in {
+  from { opacity: 0; transform: scale(1.04); }
+  to { opacity: 1; transform: scale(1); }
+}
+.call-in {
+  animation: kyva-call-in 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes kyva-call-ring {
+  0% { box-shadow: 0 18px 44px rgba(16, 24, 32, 0.22), 0 0 0 0 rgba(36, 107, 253, 0.45); }
+  70% { box-shadow: 0 18px 44px rgba(16, 24, 32, 0.22), 0 0 0 18px rgba(36, 107, 253, 0); }
+  100% { box-shadow: 0 18px 44px rgba(16, 24, 32, 0.22), 0 0 0 0 rgba(36, 107, 253, 0); }
+}
+.call-ring {
+  animation: kyva-call-ring 1.8s ease-out infinite;
+}
+
 /* The match form breathes with an accent halo while it works. */
 @keyframes kyva-scan-glow {
   0%, 100% { box-shadow: 0 0 0 0 rgba(36, 107, 253, 0.0), 0 18px 44px rgba(36, 107, 253, 0.10); }
@@ -1044,6 +1063,7 @@ body {
   .orbit-glow, .orbit-ring, .ticker-in { animation: none; }
   .menu-in, .backdrop-in, .msg-in, .thread-in, .scan-ring, .scan-ring-2, .scan-ring-3, .scan-step, .scan-glow, .beam-pulse, .beam-pulse-v, .plans-sheen { animation: none; }
   .tour-card, .tour-step { animation: none; }
+  .call-in, .call-ring { animation: none; }
   .afk-blur, .afk-clear { transition: none; }
   .reveal { opacity: 1; transform: none; transition: none; }
   .shine::after { display: none; }

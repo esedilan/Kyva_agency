@@ -9,7 +9,7 @@ import { flushSync } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeftRight, ArrowRight, Bell, Briefcase, CalendarClock, ChevronDown, CreditCard, Heart, HelpCircle, Home,
-LayoutDashboard, LogOut, MessageCircle, Play, PlusCircle, Search, Settings,
+LayoutDashboard, LogOut, MessageCircle, Play, PlusCircle, Receipt, Search, Settings,
 ShieldCheck, Sparkles, Trash2, TriangleAlert, User, Wallet, FileText, X,
 } from "lucide-react";
 import { api } from "./api";
@@ -22,7 +22,7 @@ AdminLogin, ContactPage, Explore, ForgotPassword, GuaranteePage, Help, Landing, 
 RequestDetail, RequestsBoard, SuperAdminLogin, SupportPage, TermsPage,
 } from "./views-public";
 import {
-Account, Accounting, Admin, Bookings, Chat, Checkout, Contracts, Dashboard, Favorites,
+Account, Accounting, Admin, Billing, Bookings, Chat, Checkout, Contracts, Dashboard, Favorites,
 Membership, MyPayments, Notifications, ProfileEdit, PublishRequest, SuperAdmin,
 Verification, WalletView,
 } from "./views-app";
@@ -696,6 +696,7 @@ export function App() {
       bookings: t("menu.bookings"),
       wallet: t("menu.wallet"),
       accounting: t("menu.accounting"),
+      billing: t("menu.billing"),
       guarantee: t("nav.guarantee"),
       terms: t("nav.terms"),
       favorites: t("menu.favorites"),
@@ -957,6 +958,7 @@ export function App() {
                               { label: t("menu.payments"), Icon: FileText, r: { name: "payments" } as Route },
                               { label: t("menu.wallet"), Icon: Wallet, r: { name: "wallet" } as Route },
                               { label: t("menu.accounting"), Icon: FileText, r: { name: "accounting" } as Route },
+                              { label: t("menu.billing"), Icon: Receipt, r: { name: "billing" } as Route },
                               { label: t("menu.profile"), Icon: User, r: { name: "profileEdit" } as Route },
                               { label: t("menu.membership"), Icon: ShieldCheck, r: { name: "membership" } as Route },
                               { label: t("menu.verified"), Icon: ShieldCheck, r: { name: "verification" } as Route },
@@ -1045,6 +1047,7 @@ export function App() {
         {route.name === "payments" && (user ? <MyPayments shell={shell} /> : <Login shell={shell} />)}
         {route.name === "wallet" && (user ? <WalletView shell={shell} /> : <Login shell={shell} />)}
         {route.name === "accounting" && (user ? <Accounting shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "billing" && (user ? <Billing shell={shell} /> : <Login shell={shell} />)}
         {route.name === "favorites" && (user ? <Favorites shell={shell} /> : <Login shell={shell} />)}
         {route.name === "notifications" && (user ? <Notifications shell={shell} /> : <Login shell={shell} />)}
         {route.name === "membership" && (user ? <Membership shell={shell} /> : <Login shell={shell} />)}

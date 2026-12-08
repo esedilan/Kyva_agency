@@ -31,6 +31,7 @@ export type Route =
   | { name: "payments" }
   | { name: "wallet" }
   | { name: "accounting" }
+  | { name: "billing" }
   | { name: "favorites" }
   | { name: "notifications" }
   | { name: "membership" }
