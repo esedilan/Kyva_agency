@@ -670,9 +670,11 @@ export const abuseEvents = sqliteTable("abuse_events", {
 });
 
 // ---------- Platform settings (owner-managed key/value) ----------
-// Deployment configuration the owner controls from KYVA ADMIN — today
-// the Google OAuth client (id + secret) that turns Google sign-in on.
-// The secret is write-only through the API: no action ever returns it.
+// Deployment configuration the owner controls from KYVA ADMIN — the
+// Google OAuth client (id + secret) that turns Google sign-in on, and
+// the Resend API key (+ sender address) that turns automatic
+// recovery-code email on. Secrets are write-only through the API: no
+// action ever returns them.
 
 export const appSettings = sqliteTable("app_settings", {
   key: text("key").primaryKey(),
@@ -681,15 +683,19 @@ export const appSettings = sqliteTable("app_settings", {
 });
 
 // ---------- Password recovery ("¿Se te olvidó la contraseña?") ----------
-// One row per reset request. The flow is support-assisted because KYVA
-// has no automated outbound email channel: the user registers a request
-// (status `pending`), KYVA ADMIN verifies the person's identity through
-// the account's contact channel and issues a personal 6-digit code —
-// only its SHA-256 hash is stored here, with a 30-minute expiry — and
-// the user redeems it once with a new password that must pass the same
-// policy as registration. `attempts` counts failed redemptions; at 5
-// the request is cancelled. Admin accounts never appear here: the
-// administrator's only door is the /admin activation flow.
+// One row per reset request. The flow is email-first: the user
+// registers a request and, when transactional email is configured
+// (Resend — API key from the deployment environment or saved by the
+// owner in KYVA ADMIN), the server generates a personal 6-digit code
+// and emails it to the account's registered address in the same step
+// (status `code_issued`); the user verifies the code first and only
+// then sets a new password that must pass the same policy as
+// registration. Only the code's SHA-256 hash is stored here, with a
+// 30-minute expiry. `attempts` counts failed verifications/redemptions;
+// at 5 the request is cancelled. When email is not configured or a
+// send fails, the row stays `pending` in the KYVA ADMIN queue, whose
+// manual code issue remains the backup. Admin accounts never appear
+// here: the administrator's only door is the /admin activation flow.
 
 export const passwordResets = sqliteTable("password_resets", {
   id: integer("id").primaryKey({ autoIncrement: true }),

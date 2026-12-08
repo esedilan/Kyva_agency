@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, CreditCard, Crown, FileCheck2,
-GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, MessageCircle, Pencil, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
+GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Pencil, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -3673,12 +3673,130 @@ function AdminGooglePanel({ adminId }: { adminId: number }) {
   );
 }
 
+function AdminEmailPanel({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const cfg = useQuery({ queryKey: ["adminEmail", adminId], queryFn: () => api.adminGetEmailConfig({ adminId }) });
+  const [apiKey, setApiKey] = useState("");
+  const [fromEmail, setFromEmail] = useState("");
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  const save = useMutation({
+    mutationFn: async (args: { apiKey: string; fromEmail: string }) => await api.adminSetEmailConfig({ adminId, apiKey: args.apiKey, fromEmail: args.fromEmail }),
+    onSuccess: () => {
+      setMsg(t("resend.saved"));
+      setErr("");
+      setApiKey("");
+      qc.invalidateQueries({ queryKey: ["adminEmail", adminId] });
+      qc.invalidateQueries({ queryKey: ["passwordRecoveryStatus"] });
+    },
+    onError: (e) => {
+      setErr(e instanceof Error ? e.message : t("resend.saveError"));
+      setMsg("");
+    },
+  });
+  const configured = cfg.data?.configured ?? false;
+  const fromEnv = cfg.data?.source === "env";
+  return (
+    <section aria-labelledby="adm-resend-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 id="adm-resend-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+        <Mail size={20} className="text-[var(--accent)]" aria-hidden="true" /> {t("resend.adminTitle")}
+      </h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("resend.adminBody")}</p>
+      <p className={`mt-3 rounded-lg px-3 py-2.5 text-xs font-bold ${configured ? "bg-[var(--green-soft)] text-[var(--green)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`} role="status">
+        {cfg.isPending ? t("resend.loading") : configured ? (fromEnv ? t("resend.configuredEnv") : t("resend.configuredPanel")) : t("resend.notConfigured")}
+      </p>
+      {cfg.data && (
+        <div className="mt-3 rounded-xl border border-[var(--border)] px-4 py-3">
+          <p className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("resend.checklistTitle")}</p>
+          <ul className="mt-2 space-y-1.5 text-sm font-semibold text-[var(--text)]">
+            <li className="flex items-center gap-2">
+              {cfg.data.keySet
+                ? <Check size={15} className="shrink-0 text-[var(--green)]" aria-hidden="true" />
+                : <TriangleAlert size={15} className="shrink-0 text-[var(--amber)]" aria-hidden="true" />}
+              {cfg.data.keySet ? t("resend.keySaved") : t("resend.keyMissing")}
+            </li>
+            <li className="flex items-center gap-2">
+              {cfg.data.fromEmail
+                ? <Check size={15} className="shrink-0 text-[var(--green)]" aria-hidden="true" />
+                : <CircleDashed size={15} className="shrink-0 text-[var(--dim)]" aria-hidden="true" />}
+              {cfg.data.fromEmail ? `${t("resend.fromSaved")}: ${cfg.data.fromEmail}` : t("resend.fromDefault")}
+            </li>
+          </ul>
+        </div>
+      )}
+      <div className="mt-3 rounded-xl bg-[var(--surface-2)] px-4 py-3">
+        <p className="text-xs font-extrabold text-[var(--text)]">{t("resend.whereTitle")}</p>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{t("resend.whereBody")}</p>
+      </div>
+      <form
+        className="mt-4 grid gap-3 sm:grid-cols-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setMsg("");
+          setErr("");
+          save.mutate({ apiKey: apiKey.trim(), fromEmail: fromEmail.trim() });
+        }}
+      >
+        <div>
+          <label className={labelCls} htmlFor="resend-api-key">{t("resend.apiKey")}</label>
+          <PasswordField
+            id="resend-api-key"
+            className={inputCls}
+            fieldProps={FIELDS.adminSetEmailConfig.apiKey}
+            value={apiKey}
+            onChange={setApiKey}
+            placeholder="re_…"
+            autoComplete="off"
+          />
+        </div>
+        <div>
+          <label className={labelCls} htmlFor="resend-from-email">{t("resend.fromEmail")}</label>
+          <input
+            id="resend-from-email"
+            className={inputCls}
+            {...FIELDS.adminSetEmailConfig.fromEmail}
+            type="email"
+            value={fromEmail}
+            onChange={(e) => setFromEmail(e.target.value)}
+            placeholder="hola@tudominio.com"
+            autoComplete="off"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5 sm:col-span-2">
+          <button
+            type="submit"
+            disabled={save.isPending || !apiKey.trim()}
+            className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+          >
+            {t("resend.save")}
+          </button>
+          {configured && !fromEnv && (
+            <button
+              type="button"
+              disabled={save.isPending}
+              onClick={() => { setMsg(""); setErr(""); save.mutate({ apiKey: "", fromEmail: "" }); }}
+              className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)] disabled:opacity-50"
+            >
+              {t("resend.clear")}
+            </button>
+          )}
+        </div>
+      </form>
+      {msg && <p className="mt-2.5 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-xs font-bold text-[var(--green)]" role="status">{msg}</p>}
+      {err && <p className="mt-2.5 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-xs font-bold text-[var(--red)]" role="alert">{err}</p>}
+    </section>
+  );
+}
+
 // ---------------- KYVA ADMIN · password recovery queue ----------------
-// Requests registered from "¿Se te olvidó la contraseña?". The admin
-// verifies the person's identity through the account's contact channel
-// and only then generates the code: the server stores just its hash,
-// and the plaintext comes back exactly once, in this panel, to be
-// handed to the person. Codes expire 30 minutes after generation.
+// Backup queue for "¿Se te olvidó la contraseña?". With automatic
+// email (Resend panel above) the code is emailed by the server and the
+// request lands here already code-issued; the admin generates a code
+// by hand only when email is unavailable, after verifying the person's
+// identity through the account's contact channel: the server stores
+// just its hash, and the plaintext comes back exactly once, in this
+// panel, to be handed to the person. Codes expire 30 minutes after
+// generation.
 
 function AdminPasswordResetsPanel({ adminId }: { adminId: number }) {
   const qc = useQueryClient();
@@ -3865,6 +3983,8 @@ export function Admin({ shell }: { shell: Shell }) {
       <AdminDiagnosticsPanel adminId={adminId} />
 
       <AdminGooglePanel adminId={adminId} />
+
+      <AdminEmailPanel adminId={adminId} />
 
       <AdminPasswordResetsPanel adminId={adminId} />
 

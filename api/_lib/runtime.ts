@@ -625,7 +625,20 @@ function makeCtx(client: Client, db: Db): Ctx {
     tool: {},
     emit: () => {},
     invalidateQueries: () => {},
-    executePrivileged: unavailable("Privileged contracts"),
+    // The one privileged contract KYVA declares: reading the Resend
+    // configuration from the deployment's environment variables. On
+    // Vercel the function process IS the host, so it is answered
+    // directly here — the same values the Muse runtime's privileged
+    // runner returns from server/src/privileged.ts.
+    executePrivileged: async (contract: { name?: string }) => {
+      if (contract?.name === "readResendEnv") {
+        return {
+          apiKey: process.env.RESEND_API_KEY ?? "",
+          from: process.env.RESEND_FROM ?? "",
+        };
+      }
+      throw new Error(`Privileged contract is not available in the Vercel runtime: ${contract?.name ?? "unknown"}`);
+    },
   };
   return ctx as unknown as Ctx;
 }

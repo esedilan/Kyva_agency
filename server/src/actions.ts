@@ -5,6 +5,7 @@
 // the owner expressly activates real charges.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { HostContracts } from "@space/privileged";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import * as schema from "./schema.js";
 
@@ -675,6 +676,165 @@ function randomToken(bytesLen: number): string {
     for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
   }
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------- Transactional email (Resend) ----------
+// Password-recovery codes travel BY EMAIL, automatically — that is the
+// whole point of the flow: the code proves control of the account's
+// registered address before any password form is shown. Sending runs
+// through Resend (free plan). The API key is read, in order, from:
+//   1. the RESEND_API_KEY environment variable of the deployment, or
+//   2. the key the owner pastes in KYVA ADMIN (stored write-only in
+//      app_settings, exactly like the Google OAuth client).
+// KYVA never invents, ships or logs a key: with neither source set,
+// email is honestly NOT configured — recovery requests stay in the
+// KYVA ADMIN queue as the manual backup and the recovery screen says
+// so instead of faking a send. The sender defaults to Resend's own
+// onboarding address until the owner saves his verified-domain sender
+// in KYVA ADMIN (or sets RESEND_FROM in the environment).
+
+const RESEND_API_URL = "https://api.resend.com/emails";
+const RESEND_DEFAULT_FROM = "KYVA AGENCY <onboarding@resend.dev>";
+
+type ResendConfig = {
+  apiKey: string;
+  from: string;
+  fromEmail: string;
+  configured: boolean;
+  source: "env" | "panel" | "none";
+};
+
+/**
+ * Reads the deployment's Resend environment (RESEND_API_KEY /
+ * RESEND_FROM) through the privileged host contract — action code
+ * never touches the host environment directly. Any failure (contract
+ * unavailable on a given host) degrades to "no env key", so the
+ * KYVA ADMIN panel key still applies on its own.
+ */
+async function readResendEnv(ctx: Ctx): Promise<{ apiKey: string; from: string }> {
+  try {
+    const env = await ctx.executePrivileged(HostContracts.readResendEnv, {});
+    return { apiKey: env.apiKey.trim(), from: env.from.trim() };
+  } catch {
+    return { apiKey: "", from: "" };
+  }
+}
+
+async function resendConfig(ctx: Ctx, db: Db): Promise<ResendConfig> {
+  const env = await readResendEnv(ctx);
+  const panelKey = (await getSetting(db, "resend_api_key")).trim();
+  const apiKey = env.apiKey || panelKey;
+  const fromEmail = (await getSetting(db, "resend_from_email")).trim();
+  const from = env.from || (fromEmail ? `KYVA AGENCY <${fromEmail}>` : RESEND_DEFAULT_FROM);
+  return {
+    apiKey,
+    from,
+    fromEmail,
+    configured: apiKey !== "",
+    source: env.apiKey ? "env" : panelKey ? "panel" : "none",
+  };
+}
+
+/**
+ * Sends the 6-digit recovery code to the account's registered email.
+ * Returns true only when Resend accepted the message; any failure
+ * (not configured, network, provider rejection) returns false so the
+ * caller can fall back to the KYVA ADMIN manual queue instead of
+ * pretending the code travelled.
+ */
+async function sendRecoveryCodeEmail(ctx: Ctx, db: Db, to: string, name: string, code: string): Promise<boolean> {
+  const cfg = await resendConfig(ctx, db);
+  if (!cfg.configured) return false;
+  const firstName = name.trim().split(/\s+/)[0] || "Hola";
+  const subject = "Tu código de recuperación de KYVA AGENCY";
+  const text = [
+    `Hola, ${firstName}:`,
+    "",
+    "Pediste restablecer la contraseña de tu cuenta KYVA AGENCY.",
+    "Tu código de recuperación es:",
+    "",
+    `    ${code}`,
+    "",
+    "Escríbelo en la pantalla de recuperación de KYVA para verificar tu identidad.",
+    "Solo después de verificarlo podrás crear tu contraseña nueva.",
+    "",
+    "El código vence en 30 minutos, es de un solo uso y se invalida tras 5 intentos fallidos.",
+    "Si no pediste este código, ignora este correo: tu contraseña actual sigue activa y nadie puede cambiarla sin este código.",
+    "KYVA nunca te pedirá tu contraseña por correo, teléfono o mensaje.",
+    "",
+    "— KYVA AGENCY",
+    "El lugar donde la oferta encuentra su demanda",
+  ].join("\n");
+  const html = [
+    `<div style="margin:0;padding:32px 16px;background:#f4f6fb;font-family:Arial,Helvetica,sans-serif;">`,
+    `<div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;padding:32px 28px;border:1px solid #e3e8f2;">`,
+    `<p style="margin:0;font-size:20px;font-weight:800;color:#0b1b33;">KYVA <span style="color:#246bfd;">AGENCY</span></p>`,
+    `<p style="margin:18px 0 0;font-size:15px;color:#0b1b33;">Hola, ${firstName}:</p>`,
+    `<p style="margin:10px 0 0;font-size:14px;line-height:1.6;color:#44506a;">Pediste restablecer la contraseña de tu cuenta KYVA AGENCY. Tu código de recuperación es:</p>`,
+    `<p style="margin:22px 0;text-align:center;font-size:34px;font-weight:800;letter-spacing:10px;color:#0b1b33;">${code}</p>`,
+    `<p style="margin:0;font-size:14px;line-height:1.6;color:#44506a;">Escríbelo en la pantalla de recuperación de KYVA para verificar tu identidad. Solo después de verificarlo podrás crear tu contraseña nueva.</p>`,
+    `<p style="margin:14px 0 0;font-size:13px;line-height:1.6;color:#68738c;">El código vence en 30 minutos, es de un solo uso y se invalida tras 5 intentos fallidos. Si no pediste este código, ignora este correo: tu contraseña actual sigue activa y nadie puede cambiarla sin este código. KYVA nunca te pedirá tu contraseña por correo, teléfono o mensaje.</p>`,
+    `<p style="margin:22px 0 0;font-size:13px;color:#68738c;">— KYVA AGENCY<br/>El lugar donde la oferta encuentra su demanda</p>`,
+    `</div></div>`,
+  ].join("");
+  try {
+    const res = await fetch(RESEND_API_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ from: cfg.from, to: [to], subject, text, html }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+type UserRow = typeof schema.users.$inferSelect;
+type PasswordResetRow = typeof schema.passwordResets.$inferSelect;
+
+/**
+ * Shared code check for recovery steps 2 (verifyResetCode) and 3
+ * (resetPassword): finds the account's open code-issued reset, enforces
+ * the 30-minute expiry and the 5-attempt limit, and compares the
+ * presented code against the stored SHA-256 hash in constant time. A
+ * wrong code NEVER consumes the code — it only counts as an attempt
+ * (the 5th failed attempt cancels it). Throws the same user-facing
+ * errors both steps have always shown; on success returns the rows so
+ * the caller decides what happens next (unlock the form, or consume).
+ */
+async function checkResetCode(db: Db, email: string, code: string): Promise<{ u: UserRow; r: PasswordResetRow }> {
+  const invalidMsg = "Ese código no es válido o ya venció. Pide uno nuevo desde la pantalla de recuperación.";
+  const rows = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
+  const u = rows[0];
+  if (!u || u.accountType === "admin") throw new Error(invalidMsg);
+  const open = await db
+    .select()
+    .from(schema.passwordResets)
+    .where(and(eq(schema.passwordResets.userId, u.id), eq(schema.passwordResets.status, "code_issued")))
+    .orderBy(desc(schema.passwordResets.id))
+    .limit(1);
+  const r = open[0];
+  if (!r || !r.codeHash || !r.codeExpiresAt) throw new Error(invalidMsg);
+  if (r.codeExpiresAt.getTime() < Date.now()) {
+    await db.update(schema.passwordResets).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.passwordResets.id, r.id));
+    throw new Error(invalidMsg);
+  }
+  if (r.attempts >= 5) {
+    await db.update(schema.passwordResets).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.passwordResets.id, r.id));
+    throw new Error("Demasiados intentos fallidos: el código quedó invalidado. Pide uno nuevo desde la pantalla de recuperación.");
+  }
+  const presented = await sha256Hex(code);
+  if (!safeEqual(presented, r.codeHash)) {
+    await db
+      .update(schema.passwordResets)
+      .set({ attempts: r.attempts + 1, updatedAt: new Date(), ...(r.attempts + 1 >= 5 ? { status: "cancelled" as const } : {}) })
+      .where(eq(schema.passwordResets.id, r.id));
+    throw new Error("El código no coincide. Revisa los 6 dígitos de tu correo e inténtalo de nuevo.");
+  }
+  return { u, r };
 }
 
 // ---------- user image uploads (avatar / banner / cédula) ----------
@@ -2337,16 +2497,36 @@ export const Actions = {
   }),
 
   // ---------- Password recovery ("¿Se te olvidó la contraseña?") ----------
-  // Support-assisted by design: KYVA has no automated outbound email
-  // channel, so the code never pretends to travel by email. The user
-  // registers a request here; KYVA ADMIN verifies their identity through
-  // the account's contact channel and issues a personal 6-digit code
-  // (adminIssueResetCode); the user redeems it in resetPassword. Only
-  // the code's SHA-256 hash is ever stored, it expires 30 minutes after
-  // issue, it is single-use, and 5 failed redemptions cancel it.
+  // Email-first by design: the 6-digit code MUST arrive at the
+  // account's registered email (Resend — see the transactional-email
+  // helpers above), because possessing the code is what proves the
+  // person controls the account's address and data. The flow is three
+  // separate server steps: requestPasswordReset generates the code and
+  // emails it; verifyResetCode checks it WITHOUT consuming it and only
+  // a correct code unlocks the new-password form; resetPassword
+  // re-checks the code, applies the full registration password policy
+  // and only then consumes the code. Only the code's SHA-256 hash is
+  // ever stored, it expires 30 minutes after issue, it is single-use,
+  // and 5 failed attempts cancel it. When email is not configured (no
+  // Resend key in the environment or in KYVA ADMIN) — or a send fails —
+  // the request stays in the KYVA ADMIN queue as the manual backup
+  // (adminIssueResetCode) and the recovery screen says so honestly.
+
+  passwordRecoveryStatus: defineAction({
+    description: "Reports whether automatic recovery-code email is configured (a Resend API key in the deployment environment or saved by the owner in KYVA ADMIN), so the recovery screen can promise an emailed code only when one will really be sent.",
+    privileged: [HostContracts.readResendEnv],
+    request: z.object({}),
+    response: z.object({ emailConfigured: z.boolean() }),
+    async handler(ctx): Promise<{ emailConfigured: boolean }> {
+      const db = ctx.db<typeof schema>();
+      const cfg = await resendConfig(ctx, db);
+      return { emailConfigured: cfg.configured };
+    },
+  }),
 
   requestPasswordReset: defineAction({
-    description: "Registers a password-recovery request for an account email. Always answers ok (no account enumeration): a row is created and KYVA ADMIN notified only when a non-admin, active account owns that email; earlier open requests for the same account are cancelled.",
+    description: "Step 1 of password recovery: registers the request and, when the account exists, generates the 6-digit code (only its SHA-256 hash is stored, 30-minute expiry) and emails it to the account's registered address via Resend. Always answers ok (no account enumeration). If email is not configured or the send fails, the request stays pending in the KYVA ADMIN queue as the manual backup.",
+    privileged: [HostContracts.readResendEnv],
     request: z.object({
       email: z.string().trim().email().max(120),
     }),
@@ -2367,10 +2547,37 @@ export const Actions = {
           .update(schema.passwordResets)
           .set({ status: "cancelled", updatedAt: new Date() })
           .where(and(eq(schema.passwordResets.userId, u.id), inArray(schema.passwordResets.status, ["pending", "code_issued"])));
-        await db.insert(schema.passwordResets).values({ userId: u.id });
+        const inserted = await db
+          .insert(schema.passwordResets)
+          .values({ userId: u.id })
+          .returning({ id: schema.passwordResets.id });
+        const resetId = inserted[0]?.id;
+        // Automatic email path: generate the code now and send it to
+        // the registered address. The code only becomes usable if the
+        // email actually left; on any failure the row falls back to
+        // `pending` so KYVA ADMIN can still issue a code by hand.
+        let emailed = false;
+        const cfg = await resendConfig(ctx, db);
+        if (cfg.configured && resetId) {
+          const code = randomSixDigitCode();
+          const expiresAt = new Date(Date.now() + 30 * 60_000);
+          await db
+            .update(schema.passwordResets)
+            .set({ codeHash: await sha256Hex(code), codeExpiresAt: expiresAt, attempts: 0, status: "code_issued", updatedAt: new Date() })
+            .where(eq(schema.passwordResets.id, resetId));
+          emailed = await sendRecoveryCodeEmail(ctx, db, u.email, u.name, code);
+          if (!emailed) {
+            await db
+              .update(schema.passwordResets)
+              .set({ codeHash: "", codeExpiresAt: null, attempts: 0, status: "pending", updatedAt: new Date() })
+              .where(eq(schema.passwordResets.id, resetId));
+          }
+        }
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "security", `Solicitud de recuperación de contraseña: ${u.name} (${u.email}) pidió restablecer su contraseña. Verifica su identidad antes de generar su código en KYVA ADMIN.`);
+          await notify(db, a.id, "security", emailed
+            ? `Recuperación de contraseña: ${u.name} (${u.email}) pidió restablecer su contraseña y su código de 6 dígitos ya se envió automáticamente a su correo. La solicitud queda en la cola de KYVA ADMIN como respaldo.`
+            : `Solicitud de recuperación de contraseña: ${u.name} (${u.email}) pidió restablecer su contraseña. El envío automático por correo no está disponible, así que quedó en la cola de KYVA ADMIN: verifica su identidad antes de generar su código.`);
         }
       }
       ctx.invalidateQueries();
@@ -2424,7 +2631,7 @@ export const Actions = {
   }),
 
   adminIssueResetCode: defineAction({
-    description: "Admin issues (or re-issues) the 6-digit recovery code for an open reset request after verifying the person's identity: only the code's SHA-256 hash is stored, it expires in 30 minutes, and the plaintext code is returned exactly once, in this response, for the admin to hand to the person.",
+    description: "Manual backup for password recovery: admin issues (or re-issues) the 6-digit code for an open reset request after verifying the person's identity — used when automatic email is not configured or a send failed. Only the code's SHA-256 hash is stored, it expires in 30 minutes, and the plaintext code is returned exactly once, in this response, for the admin to hand to the person.",
     request: z.object({
       adminId: z.number().int().positive(),
       resetId: z.number().int().positive(),
@@ -2451,8 +2658,24 @@ export const Actions = {
     },
   }),
 
+  verifyResetCode: defineAction({
+    description: "Step 2 of password recovery: verifies the emailed 6-digit code against the account's open reset request WITHOUT consuming it — a wrong code only counts toward the 5-attempt limit, the 30-minute expiry applies, and only a correct code unlocks the new-password form (step 3 re-checks and consumes it in resetPassword).",
+    request: z.object({
+      email: z.string().trim().email().max(120),
+      code: z.string().trim().regex(/^\d{6}$/, "El código debe tener 6 dígitos."),
+    }),
+    response: z.object({ ok: z.literal(true), verified: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true; verified: true }> {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.toLowerCase();
+      await enforceRateLimit(db, `email:${email}`, "password_reset_verify", 10, 60);
+      await checkResetCode(db, email, args.code);
+      return { ok: true as const, verified: true as const };
+    },
+  }),
+
   resetPassword: defineAction({
-    description: "Redeems a recovery code: verifies the code's hash against the account's open reset request (30-minute expiry, single use, cancelled after 5 failed attempts), enforces the full registration password policy, requires a password different from the current one, stores a fresh v3 PBKDF2 hash and clears the password-wrapped chat key backup so the next sign-in mints a fresh KYVA CONNECT key pair.",
+    description: "Step 3 of password recovery: re-verifies the emailed code (30-minute expiry, single use, cancelled after 5 failed attempts), enforces the full registration password policy, requires a password different from the current one, stores a fresh v3 PBKDF2 hash, consumes the code and clears the password-wrapped chat key backup so the previous session's keys die and the next sign-in mints a fresh KYVA CONNECT key pair.",
     request: z.object({
       email: z.string().trim().email().max(120),
       code: z.string().trim().regex(/^\d{6}$/, "El código debe tener 6 dígitos."),
@@ -2463,36 +2686,10 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const email = args.email.toLowerCase();
       await enforceRateLimit(db, `email:${email}`, "password_reset_redeem", 10, 60);
-      const invalidMsg = "Ese código no es válido o ya venció. Pide a soporte KYVA que genere uno nuevo.";
-      const rows = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
-      const u = rows[0];
-      if (!u || u.accountType === "admin") throw new Error(invalidMsg);
-      const open = await db
-        .select()
-        .from(schema.passwordResets)
-        .where(and(eq(schema.passwordResets.userId, u.id), eq(schema.passwordResets.status, "code_issued")))
-        .orderBy(desc(schema.passwordResets.id))
-        .limit(1);
-      const r = open[0];
-      if (!r || !r.codeHash || !r.codeExpiresAt) throw new Error(invalidMsg);
-      if (r.codeExpiresAt.getTime() < Date.now()) {
-        await db.update(schema.passwordResets).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.passwordResets.id, r.id));
-        throw new Error(invalidMsg);
-      }
-      if (r.attempts >= 5) {
-        await db.update(schema.passwordResets).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.passwordResets.id, r.id));
-        throw new Error("Demasiados intentos fallidos: el código quedó invalidado. Pide a soporte KYVA que genere uno nuevo.");
-      }
-      const presented = await sha256Hex(args.code);
-      if (!safeEqual(presented, r.codeHash)) {
-        await db
-          .update(schema.passwordResets)
-          .set({ attempts: r.attempts + 1, updatedAt: new Date(), ...(r.attempts + 1 >= 5 ? { status: "cancelled" as const } : {}) })
-          .where(eq(schema.passwordResets.id, r.id));
-        throw new Error("El código no coincide. Revisa los 6 dígitos e inténtalo de nuevo.");
-      }
+      const { u, r } = await checkResetCode(db, email, args.code);
       // Same policy as registration, plus the new password must differ
-      // from the current one (checked against the stored hash).
+      // from the current one (checked against the stored hash). A weak
+      // password is rejected WITHOUT consuming the verified code.
       assertPasswordStrength(args.newPassword, u.email);
       if (await verifyPassword(args.newPassword, u.passwordHash)) {
         throw new Error("La contraseña nueva debe ser distinta de la anterior.");
@@ -2862,6 +3059,58 @@ export const Actions = {
       await setSetting(db, "google_client_id", args.clientId);
       await setSetting(db, "google_client_secret", args.clientSecret);
       await notify(db, args.adminId, "security", "El inicio de sesión con Google quedó configurado y activo en KYVA.");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  adminGetEmailConfig: defineAction({
+    description: "Admin reads the transactional-email (Resend) configuration state: whether recovery-code email is on, where the API key comes from (deployment environment variable or this panel) and which sender address is saved. The API key itself is never returned.",
+    privileged: [HostContracts.readResendEnv],
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      configured: z.boolean(),
+      source: z.string(),
+      fromEmail: z.string(),
+      keySet: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const cfg = await resendConfig(ctx, db);
+      return { configured: cfg.configured, source: cfg.source, fromEmail: cfg.fromEmail, keySet: cfg.apiKey !== "" };
+    },
+  }),
+
+  adminSetEmailConfig: defineAction({
+    description: "Admin saves (or clears, with empty fields) the owner's Resend API key and optional sender address, turning automatic recovery-code email on or off. The key is stored write-only and never returned by any action; a RESEND_API_KEY environment variable, when set, takes precedence over the panel key.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      apiKey: z.string().trim().max(200),
+      fromEmail: z.string().trim().max(160),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      await enforceRateLimit(db, `user:${args.adminId}`, "admin_email_config", 10, 60);
+      if (args.apiKey === "" && args.fromEmail === "") {
+        await setSetting(db, "resend_api_key", "");
+        await setSetting(db, "resend_from_email", "");
+        ctx.invalidateQueries();
+        return { ok: true as const };
+      }
+      if (!args.apiKey.startsWith("re_") || args.apiKey.length < 12) {
+        throw new Error("Esa clave no parece de Resend: las claves API de Resend empiezan con «re_». Cópiala completa desde resend.com → API Keys.");
+      }
+      if (args.fromEmail !== "" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.fromEmail)) {
+        throw new Error("El correo remitente no es válido. Escribe la dirección completa, por ejemplo hola@tudominio.com.");
+      }
+      await setSetting(db, "resend_api_key", args.apiKey);
+      await setSetting(db, "resend_from_email", args.fromEmail);
+      await notify(db, args.adminId, "security", "El correo automático de KYVA (Resend) quedó configurado: los códigos de recuperación ya se envían solos al correo de cada cuenta.");
       ctx.invalidateQueries();
       return { ok: true as const };
     },

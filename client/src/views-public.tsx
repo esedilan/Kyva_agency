@@ -3177,35 +3177,45 @@ export function Login({ shell }: { shell: Shell }) {
 
 /**
  * "¿Se te olvidó la contraseña?" — secure account recovery in three
- * steps, all on this screen:
- *  1. The person registers a reset request with their account email.
- *     The server answers identically whether or not the account exists
- *     (no enumeration), and KYVA ADMIN sees the request.
- *  2. Identity verification happens out of band: KYVA has no automated
- *     outbound email channel, so support verifies the person's identity
- *     through the account's contact channel and KYVA ADMIN generates a
- *     personal 6-digit code — shown to the admin once, stored only as a
- *     SHA-256 hash, valid 30 minutes, single use, dead after 5 failed
- *     attempts. Nothing is simulated: no fake "email sent" claim.
- *  3. The person enters the code plus a new password that must pass the
- *     exact registration policy (composition checklist + server check)
- *     and differ from the previous one. A successful reset clears the
- *     password-wrapped chat key backup, so the next sign-in mints a
- *     fresh KYVA CONNECT key pair for the new password.
+ * gated steps, all on this screen:
+ *  1. The person asks for a code with their account email. The server
+ *     answers identically whether or not the account exists (no
+ *     enumeration); when it exists, the server generates a 6-digit
+ *     code — stored only as a SHA-256 hash, valid 30 minutes, single
+ *     use, dead after 5 failed attempts — and emails it to the
+ *     account's registered address via Resend.
+ *  2. The person enters the code and the server verifies it WITHOUT
+ *     consuming it. Only a correct code unlocks step 3: the password
+ *     form does not exist on this screen before that.
+ *  3. The new password must pass the exact registration policy
+ *     (composition checklist + server check) and differ from the
+ *     previous one; saving consumes the code and clears the
+ *     password-wrapped chat key backup, closing the previous session's
+ *     keys. If email is not configured in KYVA ADMIN, this screen says
+ *     so honestly and the request waits in the KYVA ADMIN queue as the
+ *     manual backup — no fake "email sent" claim.
  */
 export function ForgotPassword({ shell }: { shell: Shell }) {
+  const status = useQuery({ queryKey: ["passwordRecoveryStatus"], queryFn: () => api.passwordRecoveryStatus({}) });
+  const emailConfigured = status.data?.emailConfigured ?? null;
+  const [step, setStep] = useState<1 | 2 | 3>(1);
   const [email, setEmail] = useState("");
-  const [requested, setRequested] = useState(false);
   const [reqError, setReqError] = useState("");
   const [code, setCode] = useState("");
+  const [verifyError, setVerifyError] = useState("");
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
   const [resetError, setResetError] = useState("");
   const [done, setDone] = useState(false);
   const request = useMutation({
     mutationFn: async (addr: string) => await api.requestPasswordReset({ email: addr }),
-    onSuccess: () => setRequested(true),
+    onSuccess: () => { setStep(2); setVerifyError(""); },
     onError: (e) => setReqError(e instanceof Error ? e.message : t("forgot.fillEmail")),
+  });
+  const verify = useMutation({
+    mutationFn: async () => await api.verifyResetCode({ email: email.trim(), code: code.trim() }),
+    onSuccess: () => { setStep(3); setResetError(""); },
+    onError: (e) => setVerifyError(e instanceof Error ? e.message : t("forgot.fillCode")),
   });
   const reset = useMutation({
     mutationFn: async () => await api.resetPassword({ email: email.trim(), code: code.trim(), newPassword: newPw }),
@@ -3232,6 +3242,11 @@ export function ForgotPassword({ shell }: { shell: Shell }) {
               <ShieldCheck size={16} className="text-[var(--accent)]" aria-hidden="true" /> {t("forgot.step1Title")}
             </h2>
             <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.step1Body")}</p>
+            {emailConfigured === false && (
+              <p className="mt-3 rounded-lg bg-[var(--amber-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--amber)]" role="status">
+                {t("forgot.emailNotConfigured")}
+              </p>
+            )}
             <form
               className="mt-3 grid gap-3"
               onSubmit={(e) => {
@@ -3247,60 +3262,82 @@ export function ForgotPassword({ shell }: { shell: Shell }) {
               </div>
               {reqError && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{reqError}</p>}
               <button type="submit" disabled={request.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-60">
-                {request.isPending ? t("forgot.requesting") : t("forgot.requestBtn")}
+                {request.isPending ? t("forgot.requesting") : step === 1 ? t("forgot.requestBtn") : t("forgot.resendBtn")}
               </button>
-              {requested && (
+              {step >= 2 && (
                 <div role="status">
                   <p className="rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-sm font-bold text-[var(--green)]">{t("forgot.requestedTitle")}</p>
-                  <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.requestedBody")}</p>
+                  <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{emailConfigured ? t("forgot.requestedBody") : t("forgot.requestedBodyManual")}</p>
                 </div>
               )}
             </form>
           </section>
 
-          <section aria-labelledby="forgot-s2">
-            <h2 id="forgot-s2" className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
-              <FileCheck2 size={16} className="text-[var(--accent)]" aria-hidden="true" /> {t("forgot.step2Title")}
-            </h2>
-            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.step2Body")}</p>
-          </section>
+          {step >= 2 && (
+            <section aria-labelledby="forgot-s2">
+              <h2 id="forgot-s2" className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+                <FileCheck2 size={16} className="text-[var(--accent)]" aria-hidden="true" /> {t("forgot.step2Title")}
+              </h2>
+              <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.step2Body")}</p>
+              {step === 3 ? (
+                <p className="mt-3 flex items-center gap-2 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-sm font-bold text-[var(--green)]" role="status">
+                  <Check size={16} aria-hidden="true" /> {t("forgot.verifiedTitle")}
+                </p>
+              ) : (
+                <form
+                  className="mt-3 grid gap-3"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setVerifyError("");
+                    if (!/^\d{6}$/.test(code.trim())) { setVerifyError(t("forgot.fillCode")); return; }
+                    verify.mutate();
+                  }}
+                >
+                  <div>
+                    <label htmlFor="forgot-code" className="text-sm font-bold text-[var(--text)]">{t("forgot.codeLabel")}</label>
+                    <input id="forgot-code" {...FIELDS.verifyResetCode.code} inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} className={`${inputCls} tracking-[0.3em]`} />
+                  </div>
+                  {verifyError && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{verifyError}</p>}
+                  <button type="submit" disabled={verify.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-60">
+                    {verify.isPending ? t("forgot.verifying") : t("forgot.verifyBtn")}
+                  </button>
+                </form>
+              )}
+            </section>
+          )}
 
-          <section aria-labelledby="forgot-s3">
-            <h2 id="forgot-s3" className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
-              <Lock size={16} className="text-[var(--accent)]" aria-hidden="true" /> {t("forgot.step3Title")}
-            </h2>
-            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.step3Body")}</p>
-            <form
-              className="mt-3 grid gap-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-                setResetError("");
-                if (!email.trim()) { setResetError(t("forgot.fillEmail")); return; }
-                if (!/^\d{6}$/.test(code.trim())) { setResetError(t("forgot.fillCode")); return; }
-                if (!passwordMeetsPolicy(newPw, 8)) { setResetError(t("pw.notMet")); return; }
-                if (newPw !== confirmPw) { setResetError(t("account.pwMismatch")); return; }
-                reset.mutate();
-              }}
-            >
-              <div>
-                <label htmlFor="forgot-code" className="text-sm font-bold text-[var(--text)]">{t("forgot.codeLabel")}</label>
-                <input id="forgot-code" {...FIELDS.resetPassword.code} inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} className={`${inputCls} tracking-[0.3em]`} />
-              </div>
-              <div>
-                <label htmlFor="forgot-newpw" className="text-sm font-bold text-[var(--text)]">{t("account.newPw")}</label>
-                <PasswordField id="forgot-newpw" fieldProps={FIELDS.resetPassword.newPassword} autoComplete="new-password" value={newPw} onChange={setNewPw} className={inputCls} />
-              </div>
-              <PasswordChecklist password={newPw} minLength={8} />
-              <div>
-                <label htmlFor="forgot-confirmpw" className="text-sm font-bold text-[var(--text)]">{t("account.confirmPw")}</label>
-                <PasswordField id="forgot-confirmpw" autoComplete="new-password" value={confirmPw} onChange={setConfirmPw} className={inputCls} />
-              </div>
-              {resetError && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{resetError}</p>}
-              <button type="submit" disabled={reset.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-60">
-                {reset.isPending ? t("forgot.resetting") : t("forgot.resetBtn")}
-              </button>
-            </form>
-          </section>
+          {step === 3 && (
+            <section aria-labelledby="forgot-s3">
+              <h2 id="forgot-s3" className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+                <Lock size={16} className="text-[var(--accent)]" aria-hidden="true" /> {t("forgot.step3Title")}
+              </h2>
+              <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.step3Body")}</p>
+              <form
+                className="mt-3 grid gap-3"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setResetError("");
+                  if (!passwordMeetsPolicy(newPw, 8)) { setResetError(t("pw.notMet")); return; }
+                  if (newPw !== confirmPw) { setResetError(t("account.pwMismatch")); return; }
+                  reset.mutate();
+                }}
+              >
+                <div>
+                  <label htmlFor="forgot-newpw" className="text-sm font-bold text-[var(--text)]">{t("account.newPw")}</label>
+                  <PasswordField id="forgot-newpw" fieldProps={FIELDS.resetPassword.newPassword} autoComplete="new-password" value={newPw} onChange={setNewPw} className={inputCls} />
+                </div>
+                <PasswordChecklist password={newPw} minLength={8} />
+                <div>
+                  <label htmlFor="forgot-confirmpw" className="text-sm font-bold text-[var(--text)]">{t("account.confirmPw")}</label>
+                  <PasswordField id="forgot-confirmpw" autoComplete="new-password" value={confirmPw} onChange={setConfirmPw} className={inputCls} />
+                </div>
+                {resetError && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{resetError}</p>}
+                <button type="submit" disabled={reset.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-60">
+                  {reset.isPending ? t("forgot.resetting") : t("forgot.resetBtn")}
+                </button>
+              </form>
+            </section>
+          )}
 
           <p className="text-center">
             <button type="button" onClick={() => shell.go({ name: "login" })} className="text-sm font-bold text-[var(--accent)] transition hover:underline">
