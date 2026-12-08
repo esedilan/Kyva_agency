@@ -84,7 +84,22 @@ async function initDatabase(): Promise<{ client: Client; db: Db }> {
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
     for (const statement of statements) {
-      await client.execute(statement);
+      try {
+        await client.execute(statement);
+      } catch (err) {
+        // Heal, never brick: if a previous boot died halfway through
+        // this migration (serverless timeout, transient network error),
+        // its first statements are already applied but the migration
+        // was never recorded — re-running it verbatim would throw on
+        // the very first CREATE TABLE / ADD COLUMN and fail EVERY
+        // request on every future instance. DDL that is already in
+        // place ("table/index already exists", "duplicate column") is
+        // therefore treated as applied and the migration continues;
+        // any other error still aborts the boot loudly.
+        const message = err instanceof Error ? err.message : String(err);
+        if (/already exists|duplicate column/i.test(message)) continue;
+        throw err;
+      }
     }
     await client.execute({
       sql: "INSERT INTO kyva_migrations (name, applied_at) VALUES (?, ?)",

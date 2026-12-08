@@ -5148,6 +5148,10 @@ export const Actions = {
         category: "", specialty: "", location: "", budget: 0,
         modality: "", urgency: "", yearsExperience: 0,
       };
+      // Loaded before parsing: the deterministic fallback reads the
+      // real catalog (locations and specialties that actually exist)
+      // instead of guessing.
+      const rows = await db.select().from(schema.profiles);
       try {
         const out = await ctx.inference.complete(
           `Analiza esta necesidad de servicio escrita en lenguaje natural y extrae los campos. ` +
@@ -5171,13 +5175,66 @@ export const Actions = {
           yearsExperience: Math.max(0, Math.round(out.yearsExperience ?? 0)),
         };
       } catch {
-        // Fallback: category keyword detection over the real taxonomy.
+        // Deterministic fallback (this is the PRODUCTION path wherever
+        // no inference key is configured, so it has to be genuinely
+        // good, not a stub): profession keywords per category, budget
+        // and modality/urgency read straight from the text, and
+        // location/specialty matched against the values that really
+        // exist in the catalog — never invented.
         const norm = normalizeText(args.text);
-        const hit = CATEGORIES.find(([name]) => norm.includes(normalizeText(name).split(" ")[0]!));
-        parsed = { ...parsed, category: hit ? hit[0] : "" };
+        const CATEGORY_KEYWORDS: Record<string, string[]> = {
+          "Legal": ["abogad", "juridic", "legal", "demanda", "divorcio", "contrato", "mercantil", "notari", "lawyer", "attorney"],
+          "Salud y psicología": ["psicolog", "terapia", "ansiedad", "depresion", "medic", "doctor", "salud", "therap", "psycholog"],
+          "Diseño": ["diseno", "logotipo", "branding", "identidad visual", "designer", "graphic design"],
+          "Tecnología": ["desarrollador", "programador", "sitio web", "pagina web", "tienda en linea", "software", "aplicacion", "developer", "website"],
+          "Hogar y construcción": ["remodelacion", "construccion", "arquitect", "albanil", "construction", "remodel"],
+          "Oficios técnicos": ["electricista", "plomero", "mecanico", "instalacion electrica", "reparacion", "electrician", "plumber"],
+          "Finanzas y contabilidad": ["contador", "contabilidad", "impuestos", "nomina", "fiscal", "accountant", "taxes"],
+          "Marketing": ["marketing", "redes sociales", "publicidad", "social media", "community manager"],
+          "Fotografía y video": ["fotograf", "fotografia", "video", "photograph"],
+          "Educación": ["profesor", "tutor", "clases", "curso", "maestro", "teacher", "tutoring"],
+          "Eventos": ["evento", "organizador de eventos", "event planner"],
+          "Limpieza": ["limpieza", "cleaning"],
+          "Transporte": ["mudanza", "flete", "transporte", "moving"],
+          "Consultoría": ["consultor", "consultoria", "estrategia de negocio", "consulting"],
+          "Belleza y bienestar": ["estilista", "spa", "maquillaje", "belleza", "beauty", "salon"],
+        };
+        let category = "";
+        for (const [name, keywords] of Object.entries(CATEGORY_KEYWORDS)) {
+          if (keywords.some((k) => norm.includes(normalizeText(k)))) { category = name; break; }
+        }
+        if (!category) {
+          const hit = CATEGORIES.find(([name]) => norm.includes(normalizeText(name).split(" ")[0]!));
+          if (hit) category = hit[0];
+        }
+        const money = norm.match(/\$\s*(\d[\d.,]*)/) ?? norm.match(/presupuesto[^0-9]{0,16}(\d[\d.,]*)/);
+        const budget = money ? Number.parseInt(money[1]!.replace(/[.,]/g, ""), 10) || 0 : 0;
+        let location = "";
+        if (norm.includes("cdmx") && rows.some((p) => p.location.includes("Ciudad de México"))) {
+          location = "Ciudad de México";
+        } else {
+          const segments = new Set<string>();
+          for (const p of rows) for (const seg of p.location.split(",")) segments.add(seg.trim());
+          for (const seg of segments) {
+            if (seg.length >= 4 && norm.includes(normalizeText(seg))) { location = seg; break; }
+          }
+        }
+        let specialty = "";
+        const phrases = new Set<string>();
+        for (const p of rows) for (const s of p.specialties.split(",")) phrases.add(s.trim());
+        const sortedPhrases = [...phrases].sort((a, b) => b.length - a.length);
+        for (const phrase of sortedPhrases) {
+          if (phrase.length >= 4 && norm.includes(normalizeText(phrase))) { specialty = phrase; break; }
+        }
+        const modality = /en linea|remoto|videollamada|online|a distancia/.test(norm)
+          ? "remoto"
+          : norm.includes("presencial")
+            ? "presencial"
+            : "";
+        const urgency = /urgente|urgencia|cuanto antes|asap/.test(norm) ? "alta" : "";
+        parsed = { ...parsed, category, specialty, location, budget, modality, urgency };
       }
 
-      const rows = await db.select().from(schema.profiles);
       const en = args.lang === "en";
       const scored: Array<{ p: ProfileRow; score: number; reasons: string[] }> = [];
       for (const p of rows) {
