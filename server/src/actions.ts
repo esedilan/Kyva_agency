@@ -2678,6 +2678,7 @@ const serviceShape = z.object({
   title: z.string(),
   description: z.string(),
   price: z.number(),
+  billingType: z.string(),
   deliveryTime: z.string(),
   active: z.boolean(),
   tiers: z.array(tierShape),
@@ -2732,10 +2733,69 @@ function toService(s: ServiceRow) {
     title: s.title,
     description: s.description,
     price: s.price,
+    billingType: s.billingType,
     deliveryTime: s.deliveryTime,
     active: s.active,
     tiers: parseTiers(s.tiers),
     extras: parseExtras(s.extras),
+  };
+}
+
+// ---------- Contratos por hora: semanas y montos ----------
+// La semana de un registro va de lunes a domingo (UTC, determinista
+// en cualquier dispositivo). El importe de unas horas se calcula
+// siempre en el servidor: tarifa × segundos / 3600, redondeado.
+
+function weekStartOf(date: Date): string {
+  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const offset = (d.getUTCDay() + 6) % 7; // lunes = 0
+  d.setUTCDate(d.getUTCDate() - offset);
+  return d.toISOString().slice(0, 10);
+}
+
+function weekEndOf(weekStart: string): string {
+  const d = new Date(`${weekStart}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 6);
+  return d.toISOString().slice(0, 10);
+}
+
+function hourlyAmountMxn(rateMxn: number, seconds: number): number {
+  return Math.round((rateMxn * seconds) / 3600);
+}
+
+type TimeEntryRow = typeof schema.timeEntries.$inferSelect;
+type WeeklyLogRow = typeof schema.weeklyLogs.$inferSelect;
+
+function toTimeEntry(e: TimeEntryRow) {
+  return {
+    id: e.id,
+    contractId: e.contractId,
+    startedAt: e.startedAt.toISOString(),
+    endedAt: e.endedAt ? e.endedAt.toISOString() : "",
+    durationSec: e.durationSec,
+    note: e.note,
+    source: e.source,
+    weeklyLogId: e.weeklyLogId ?? 0,
+    weekStart: weekStartOf(e.startedAt),
+    running: e.endedAt === null,
+  };
+}
+
+function toWeeklyLog(l: WeeklyLogRow) {
+  return {
+    id: l.id,
+    contractId: l.contractId,
+    weekStart: l.weekStart,
+    weekEnd: l.weekEnd,
+    totalSeconds: l.totalSeconds,
+    totalAmountMxn: l.totalAmountMxn,
+    hourlyRateMxn: l.hourlyRateMxn,
+    status: l.status,
+    clientNote: l.clientNote,
+    paymentId: l.paymentId ?? 0,
+    submittedAt: l.submittedAt.toISOString(),
+    reviewedAt: l.reviewedAt ? l.reviewedAt.toISOString() : "",
+    paidAt: l.paidAt ? l.paidAt.toISOString() : "",
   };
 }
 
@@ -2905,6 +2965,7 @@ const SCHEMA_TABLES: string[] = [
   "password_resets", "skill_tests", "referrals", "saved_searches",
   "recurring_plans", "contact_messages", "contact_challenges",
   "mp_payments", "fiscal_profiles", "invoices",
+  "time_entries", "weekly_logs",
 ];
 
 const SCHEMA_COLUMNS: Array<[string, string]> = [
@@ -2916,11 +2977,12 @@ const SCHEMA_COLUMNS: Array<[string, string]> = [
   ["profiles", "availability_status"], ["profiles", "response_time"],
   ["profiles", "stripe_account_id"], ["profiles", "banner_blob_key"],
   ["profiles", "is_vip"], ["profiles", "is_pro"],
-  ["services", "tiers"], ["services", "extras"],
+  ["services", "tiers"], ["services", "extras"], ["services", "billing_type"],
   ["contracts", "refund_from_status"], ["contracts", "payment_mode"],
   ["contracts", "escrow_status"], ["contracts", "delivered_at"],
   ["contracts", "include_nda"], ["contracts", "ip_transfer"],
   ["contracts", "recurring_plan_id"],
+  ["contracts", "billing_type"], ["contracts", "hourly_rate_mxn"],
   ["payments", "commission_mxn"], ["payments", "pro_net_mxn"],
   ["payments", "referral_discount_mxn"],
   ["messages", "kind"], ["messages", "image_blob_key"],
@@ -4458,12 +4520,13 @@ export const Actions = {
   }),
 
   createService: defineAction({
-    description: "Publishes a new service on the professional's profile, optionally with tiered packages (up to 3 levels) and paid extras (up to 6). Clients whose saved supply searches match the professional are alerted.",
+    description: "Publishes a new service on the professional's profile, optionally with tiered packages (up to 3 levels) and paid extras (up to 6). Billing can be fixed price or hourly (price is then the hourly rate, worked with timer + weekly log). Clients whose saved supply searches match the professional are alerted.",
     request: z.object({
       userId: z.number().int().positive(),
       title: z.string().trim().min(5).max(140),
       description: z.string().trim().max(800),
       price: z.number().int().min(0).max(10000000),
+      billingType: z.enum(["fixed", "hourly"]).default("fixed"),
       deliveryTime: z.string().trim().max(80),
       tiers: z.array(tierShape).max(3).default([]),
       extras: z.array(extraShape).max(6).default([]),
@@ -4477,7 +4540,7 @@ export const Actions = {
       const [s] = await db
         .insert(schema.services)
         .values({
-          profileId: prof[0].id, title: args.title, description: args.description, price: args.price, deliveryTime: args.deliveryTime,
+          profileId: prof[0].id, title: args.title, description: args.description, price: args.price, billingType: args.billingType, deliveryTime: args.deliveryTime,
           tiers: JSON.stringify(args.tiers), extras: JSON.stringify(args.extras),
         })
         .returning({ id: schema.services.id });
@@ -4488,13 +4551,14 @@ export const Actions = {
   }),
 
   updateService: defineAction({
-    description: "Edits one of the professional's own services: base data plus its tiered packages and extras.",
+    description: "Edits one of the professional's own services: base data (including fixed vs hourly billing) plus its tiered packages and extras.",
     request: z.object({
       userId: z.number().int().positive(),
       serviceId: z.number().int().positive(),
       title: z.string().trim().min(5).max(140),
       description: z.string().trim().max(800),
       price: z.number().int().min(0).max(10000000),
+      billingType: z.enum(["fixed", "hourly"]).default("fixed"),
       deliveryTime: z.string().trim().max(80),
       tiers: z.array(tierShape).max(3).default([]),
       extras: z.array(extraShape).max(6).default([]),
@@ -4509,7 +4573,7 @@ export const Actions = {
       await db
         .update(schema.services)
         .set({
-          title: args.title, description: args.description, price: args.price, deliveryTime: args.deliveryTime,
+          title: args.title, description: args.description, price: args.price, billingType: args.billingType, deliveryTime: args.deliveryTime,
           tiers: JSON.stringify(args.tiers), extras: JSON.stringify(args.extras),
         })
         .where(eq(schema.services.id, args.serviceId));
@@ -4873,16 +4937,26 @@ export const Actions = {
       }
       if (args.includeNda) scopeParts.push("Cláusula KYVA incluida sin costo: acuerdo de confidencialidad (NDA) — ambas partes se obligan a no divulgar la información compartida durante esta contratación.");
       if (args.ipTransfer) scopeParts.push("Cláusula KYVA incluida sin costo: la propiedad intelectual del trabajo entregado se cede al cliente al confirmarse el pago.");
+      // Servicio POR HORA: el contrato nace activo (sin pago anticipado):
+      // el profesional registra su tiempo con el temporizador, envía el
+      // registro semanal y el cliente lo aprueba y lo paga semana a
+      // semana con el mismo reparto 95/5. Paquetes y extras no aplican.
+      const isHourly = svc[0].billingType === "hourly";
+      if (isHourly) {
+        scopeParts.push(`Contrato por hora: tarifa pactada de ${moneyFmt(svc[0].price)} por hora trabajada. El tiempo se registra con el temporizador de KYVA (o captura manual) y se cobra por registro semanal aprobado por el cliente.`);
+      }
       const [contract] = await db
         .insert(schema.contracts)
         .values({
           clientId: args.clientId,
           professionalId: prof[0].userId,
           serviceId: svc[0].id,
-          title,
+          title: isHourly ? svc[0].title : title,
           scope: scopeParts.filter(Boolean).join("\n"),
-          amount,
-          status: "pending_payment",
+          amount: isHourly ? 0 : amount,
+          billingType: isHourly ? "hourly" : "fixed",
+          hourlyRateMxn: isHourly ? svc[0].price : 0,
+          status: isHourly ? "in_progress" : "pending_payment",
           includeNda: args.includeNda,
           ipTransfer: args.ipTransfer,
         })
@@ -4891,7 +4965,9 @@ export const Actions = {
         .insert(schema.conversations)
         .values({ clientId: args.clientId, professionalId: prof[0].userId, contractId: contract!.id })
         .returning({ id: schema.conversations.id });
-      await notify(db, prof[0].userId, "contract", `Nueva contratación directa: “${title}” por ${moneyFmt(amount)}.`);
+      await notify(db, prof[0].userId, "contract", isHourly
+        ? `Nueva contratación POR HORA: “${svc[0].title}” a ${moneyFmt(svc[0].price)} por hora. Ya puedes registrar tu tiempo con el temporizador en Mis contrataciones.`
+        : `Nueva contratación directa: “${title}” por ${moneyFmt(amount)}.`);
       ctx.invalidateQueries();
       return { contractId: contract!.id, conversationId: conv!.id };
     },
@@ -5472,6 +5548,10 @@ export const Actions = {
           deliverables: z.string(),
           deliveryDate: z.string(),
           amount: z.number(),
+          billingType: z.string(),
+          hourlyRateMxn: z.number(),
+          trackedSeconds: z.number(),
+          earnedMxn: z.number(),
           status: z.string(),
           clientId: z.number(),
           clientName: z.string(),
@@ -5512,6 +5592,13 @@ export const Actions = {
           .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.kind, "service")))
           .orderBy(desc(schema.payments.id))
           .limit(1);
+        // Tiempo ya registrado (sesiones cerradas) de un contrato por
+        // hora y su importe ganado a la tarifa pactada.
+        let trackedSeconds = 0;
+        if (c.billingType === "hourly") {
+          const entries = await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.contractId, c.id));
+          trackedSeconds = entries.filter((e) => e.endedAt !== null).reduce((a, e) => a + e.durationSec, 0);
+        }
         out.push({
           id: c.id,
           title: c.title,
@@ -5519,6 +5606,10 @@ export const Actions = {
           deliverables: c.deliverables,
           deliveryDate: c.deliveryDate,
           amount: c.amount,
+          billingType: c.billingType,
+          hourlyRateMxn: c.hourlyRateMxn,
+          trackedSeconds,
+          earnedMxn: c.billingType === "hourly" ? hourlyAmountMxn(c.hourlyRateMxn, trackedSeconds) : 0,
           status: c.status,
           clientId: c.clientId,
           clientName: client[0]?.name ?? "",
@@ -5556,6 +5647,7 @@ export const Actions = {
       const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1);
       const c = rows[0];
       if (!c || c.clientId !== args.userId) throw new Error("Contratación no encontrada.");
+      if (c.billingType === "hourly") throw new Error("Este contrato es POR HORA: se paga semana a semana, solo por el registro semanal que apruebes (acción Pagar registro semanal).");
       if (c.status !== "pending_payment") throw new Error("Esta contratación ya no está pendiente de pago.");
       const existing = await db
         .select()
@@ -5614,6 +5706,15 @@ export const Actions = {
       };
       const t = transitions[args.action]!;
       if (!t.from.includes(c.status)) throw new Error(`No se puede realizar esta acción con el estado actual (${c.status}).`);
+      // Un contrato por hora solo se cierra limpio: sin temporizador
+      // corriendo y sin un registro semanal esperando revisión.
+      if (args.action === "complete" && c.billingType === "hourly") {
+        const entries = await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.contractId, c.id));
+        if (entries.some((e) => e.endedAt === null)) throw new Error("El profesional tiene el temporizador corriendo: debe detenerlo antes de cerrar el contrato.");
+        const logs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
+        if (logs.some((l) => l.status === "submitted")) throw new Error("Hay un registro semanal esperando tu revisión: apruébalo o pide cambios antes de cerrar el contrato.");
+        if (logs.some((l) => l.status === "approved")) throw new Error("Hay un registro semanal aprobado sin pagar: págala antes de cerrar el contrato.");
+      }
       if (t.byClient === true && !isClient) throw new Error("Solo el cliente puede realizar esta acción.");
       if (t.byClient === false && isClient) throw new Error("Solo el profesional puede realizar esta acción.");
       // A refund request remembers the exact status it came from, so
@@ -5644,6 +5745,362 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // ---------- contratos por hora: creación, temporizador y registro semanal ----------
+
+  createHourlyContract: defineAction({
+    description: "Creates an hourly contract directly between a client and a professional: agreed hourly rate, born active (no upfront payment), worked with the timer and billed through the client-approved weekly log with the same 95/5 split.",
+    request: z.object({
+      clientId: z.number().int().positive(),
+      professionalId: z.number().int().positive(),
+      title: z.string().trim().min(5).max(140),
+      scope: z.string().trim().max(1200).default(""),
+      hourlyRateMxn: z.number().int().min(1).max(1000000),
+    }),
+    response: z.object({ contractId: z.number(), conversationId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (args.clientId === args.professionalId) throw new Error("No puedes contratarte a ti mismo por hora.");
+      await assertAccountActive(db, args.clientId);
+      await enforceRateLimit(db, `user:${args.clientId}`, "create_hourly_contract", 20, 60);
+      const pro = await db.select().from(schema.users).where(eq(schema.users.id, args.professionalId)).limit(1);
+      if (!pro[0] || pro[0].status !== "active") throw new Error("Profesional no encontrado.");
+      const scope = [args.scope, `Contrato por hora: tarifa pactada de ${moneyFmt(args.hourlyRateMxn)} por hora trabajada. El tiempo se registra con el temporizador de KYVA (o captura manual) y se cobra por registro semanal aprobado por el cliente.`].filter(Boolean).join("\n");
+      const [contract] = await db
+        .insert(schema.contracts)
+        .values({
+          clientId: args.clientId,
+          professionalId: args.professionalId,
+          title: args.title,
+          scope,
+          amount: 0,
+          billingType: "hourly",
+          hourlyRateMxn: args.hourlyRateMxn,
+          status: "in_progress",
+        })
+        .returning({ id: schema.contracts.id });
+      const [conv] = await db
+        .insert(schema.conversations)
+        .values({ clientId: args.clientId, professionalId: args.professionalId, contractId: contract!.id })
+        .returning({ id: schema.conversations.id });
+      await notify(db, args.professionalId, "contract", `Nueva contratación POR HORA: “${args.title}” a ${moneyFmt(args.hourlyRateMxn)} por hora. Ya puedes registrar tu tiempo con el temporizador en Mis contrataciones.`);
+      ctx.invalidateQueries();
+      return { contractId: contract!.id, conversationId: conv!.id };
+    },
+  }),
+
+  getTimeTracking: defineAction({
+    description: "Time tracking of one hourly contract for its two parties: timer state, every time entry, the weekly logs and the tracked / submitted / approved / paid totals.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      contractId: z.number().int().positive(),
+    }),
+    response: z.object({
+      billingType: z.string(),
+      hourlyRateMxn: z.number(),
+      runningEntryId: z.number(),
+      entries: z.array(z.object({
+        id: z.number(), contractId: z.number(), startedAt: z.string(), endedAt: z.string(),
+        durationSec: z.number(), note: z.string(), source: z.string(), weeklyLogId: z.number(),
+        weekStart: z.string(), running: z.boolean(),
+      })),
+      weeklyLogs: z.array(z.object({
+        id: z.number(), contractId: z.number(), weekStart: z.string(), weekEnd: z.string(),
+        totalSeconds: z.number(), totalAmountMxn: z.number(), hourlyRateMxn: z.number(),
+        status: z.string(), clientNote: z.string(), paymentId: z.number(),
+        submittedAt: z.string(), reviewedAt: z.string(), paidAt: z.string(),
+      })),
+      totals: z.object({
+        trackedSeconds: z.number(),
+        unbilledSeconds: z.number(),
+        submittedSeconds: z.number(),
+        approvedSeconds: z.number(),
+        paidSeconds: z.number(),
+        paidAmountMxn: z.number(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
+      if (!c || (c.clientId !== args.userId && c.professionalId !== args.userId)) throw new Error("Contratación no encontrada.");
+      const entries = await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.contractId, c.id)).orderBy(desc(schema.timeEntries.id));
+      const logs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id)).orderBy(desc(schema.weeklyLogs.id));
+      const logById = new Map(logs.map((l) => [l.id, l]));
+      const stopped = entries.filter((e) => e.endedAt !== null);
+      const trackedSeconds = stopped.reduce((a, e) => a + e.durationSec, 0);
+      const secondsWhere = (pred: (e: TimeEntryRow) => boolean) => stopped.filter(pred).reduce((a, e) => a + e.durationSec, 0);
+      const unbilledSeconds = secondsWhere((e) => e.weeklyLogId === null);
+      const byStatus = (st: string) => secondsWhere((e) => e.weeklyLogId !== null && logById.get(e.weeklyLogId)?.status === st);
+      return {
+        billingType: c.billingType,
+        hourlyRateMxn: c.hourlyRateMxn,
+        runningEntryId: entries.find((e) => e.endedAt === null)?.id ?? 0,
+        entries: entries.map(toTimeEntry),
+        weeklyLogs: logs.map(toWeeklyLog),
+        totals: {
+          trackedSeconds,
+          unbilledSeconds,
+          submittedSeconds: byStatus("submitted"),
+          approvedSeconds: byStatus("approved"),
+          paidSeconds: byStatus("paid"),
+          paidAmountMxn: logs.filter((l) => l.status === "paid").reduce((a, l) => a + l.totalAmountMxn, 0),
+        },
+      };
+    },
+  }),
+
+  startTimer: defineAction({
+    description: "Starts the work timer of an hourly contract (professional only). Only one timer can run per contract; the session is timed server-side from this moment.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      contractId: z.number().int().positive(),
+      note: z.string().trim().max(300).default(""),
+    }),
+    response: z.object({ entryId: z.number(), startedAt: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
+      if (!c || c.professionalId !== args.userId) throw new Error("Solo el profesional de este contrato puede iniciar el temporizador.");
+      if (c.billingType !== "hourly") throw new Error("Este contrato no es por hora.");
+      if (!["in_progress", "paid", "delivered"].includes(c.status)) throw new Error("El contrato no está activo para registrar tiempo.");
+      await assertAccountActive(db, args.userId);
+      const entries = await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.contractId, c.id));
+      if (entries.some((e) => e.endedAt === null)) throw new Error("Ya hay un temporizador corriendo en este contrato: deténlo antes de iniciar otro.");
+      const now = new Date();
+      const [e] = await db
+        .insert(schema.timeEntries)
+        .values({ contractId: c.id, professionalId: args.userId, startedAt: now, endedAt: null, durationSec: 0, note: args.note, source: "timer" })
+        .returning({ id: schema.timeEntries.id });
+      await notify(db, c.clientId, "contract", `El profesional inició el temporizador en “${c.title}”: el tiempo ya se está registrando en vivo.`);
+      ctx.invalidateQueries();
+      return { entryId: e!.id, startedAt: now.toISOString() };
+    },
+  }),
+
+  stopTimer: defineAction({
+    description: "Stops a running timer session (professional only) and freezes its real duration in seconds, computed server-side from the start timestamp.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      entryId: z.number().int().positive(),
+      note: z.string().trim().max(300).default(""),
+    }),
+    response: z.object({ durationSec: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const e = (await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.id, args.entryId)).limit(1))[0];
+      if (!e || e.professionalId !== args.userId) throw new Error("Sesión de tiempo no encontrada.");
+      if (e.endedAt !== null) throw new Error("Esta sesión ya fue detenida.");
+      await assertAccountActive(db, args.userId);
+      const now = new Date();
+      const durationSec = Math.max(0, Math.floor((now.getTime() - e.startedAt.getTime()) / 1000));
+      await db
+        .update(schema.timeEntries)
+        .set({ endedAt: now, durationSec, note: args.note || e.note, updatedAt: now })
+        .where(eq(schema.timeEntries.id, e.id));
+      const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, e.contractId)).limit(1))[0];
+      if (c) await notify(db, c.clientId, "contract", `El profesional detuvo el temporizador en “${c.title}”: sesión de ${Math.floor(durationSec / 3600)} h ${Math.floor((durationSec % 3600) / 60)} min registrada.`);
+      ctx.invalidateQueries();
+      return { durationSec };
+    },
+  }),
+
+  addManualTimeEntry: defineAction({
+    description: "Adds a manual time entry to an hourly contract (professional only): a date plus a duration in minutes, for work done without the timer. Rejected when that week already has a submitted, approved or paid weekly log.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      contractId: z.number().int().positive(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Fecha inválida (AAAA-MM-DD)."),
+      minutes: z.number().int().min(1).max(1440),
+      note: z.string().trim().max(300).default(""),
+    }),
+    response: z.object({ entryId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
+      if (!c || c.professionalId !== args.userId) throw new Error("Solo el profesional de este contrato puede registrar tiempo.");
+      if (c.billingType !== "hourly") throw new Error("Este contrato no es por hora.");
+      if (!["in_progress", "paid", "delivered"].includes(c.status)) throw new Error("El contrato no está activo para registrar tiempo.");
+      await assertAccountActive(db, args.userId);
+      const startedAt = new Date(`${args.date}T09:00:00Z`);
+      if (Number.isNaN(startedAt.getTime())) throw new Error("Fecha inválida.");
+      const ws = weekStartOf(startedAt);
+      const logs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
+      if (logs.some((l) => l.weekStart === ws && ["submitted", "approved", "paid"].includes(l.status))) {
+        throw new Error("Esa semana ya tiene un registro enviado, aprobado o pagado: no se le pueden agregar horas.");
+      }
+      const endedAt = new Date(startedAt.getTime() + args.minutes * 60_000);
+      const [e] = await db
+        .insert(schema.timeEntries)
+        .values({ contractId: c.id, professionalId: args.userId, startedAt, endedAt, durationSec: args.minutes * 60, note: args.note, source: "manual" })
+        .returning({ id: schema.timeEntries.id });
+      ctx.invalidateQueries();
+      return { entryId: e!.id };
+    },
+  }),
+
+  deleteTimeEntry: defineAction({
+    description: "Deletes one of the professional's own time entries while it is not locked inside a submitted, approved or paid weekly log.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      entryId: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const e = (await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.id, args.entryId)).limit(1))[0];
+      if (!e || e.professionalId !== args.userId) throw new Error("Sesión de tiempo no encontrada.");
+      await assertAccountActive(db, args.userId);
+      if (e.weeklyLogId !== null) {
+        const log = (await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.id, e.weeklyLogId)).limit(1))[0];
+        if (log && ["submitted", "approved", "paid"].includes(log.status)) {
+          throw new Error("Esta sesión está dentro de un registro semanal enviado: no se puede borrar.");
+        }
+      }
+      await db.delete(schema.timeEntries).where(eq(schema.timeEntries.id, e.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  submitWeeklyLog: defineAction({
+    description: "Submits one week of tracked time to the client for approval (professional only): freezes the week's total hours and amount at the contract's hourly rate and locks its entries.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      contractId: z.number().int().positive(),
+      weekStart: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Semana inválida (AAAA-MM-DD)."),
+    }),
+    response: z.object({ weeklyLogId: z.number(), totalSeconds: z.number(), totalAmountMxn: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
+      if (!c || c.professionalId !== args.userId) throw new Error("Solo el profesional de este contrato puede enviar el registro semanal.");
+      if (c.billingType !== "hourly") throw new Error("Este contrato no es por hora.");
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "submit_weekly_log", 30, 60);
+      const logs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
+      if (logs.some((l) => l.weekStart === args.weekStart && ["submitted", "approved", "paid"].includes(l.status))) {
+        throw new Error("Esa semana ya tiene un registro enviado, aprobado o pagado.");
+      }
+      const entries = await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.contractId, c.id));
+      const weekEntries = entries.filter((e) => e.endedAt !== null && e.weeklyLogId === null && weekStartOf(e.startedAt) === args.weekStart);
+      if (weekEntries.length === 0) throw new Error("No hay horas registradas y sin enviar en esa semana.");
+      const totalSeconds = weekEntries.reduce((a, e) => a + e.durationSec, 0);
+      if (totalSeconds <= 0) throw new Error("El total de esa semana es cero: registra tiempo antes de enviarla.");
+      const totalAmountMxn = hourlyAmountMxn(c.hourlyRateMxn, totalSeconds);
+      const [log] = await db
+        .insert(schema.weeklyLogs)
+        .values({
+          contractId: c.id,
+          professionalId: c.professionalId,
+          clientId: c.clientId,
+          weekStart: args.weekStart,
+          weekEnd: weekEndOf(args.weekStart),
+          totalSeconds,
+          totalAmountMxn,
+          hourlyRateMxn: c.hourlyRateMxn,
+          status: "submitted",
+        })
+        .returning({ id: schema.weeklyLogs.id });
+      for (const e of weekEntries) {
+        await db.update(schema.timeEntries).set({ weeklyLogId: log!.id, updatedAt: new Date() }).where(eq(schema.timeEntries.id, e.id));
+      }
+      const hours = (totalSeconds / 3600).toFixed(2);
+      await notify(db, c.clientId, "contract", `Registro semanal para tu aprobación: “${c.title}”, semana del ${args.weekStart} al ${weekEndOf(args.weekStart)} — ${hours} h por ${moneyFmt(totalAmountMxn)}. Revísalo en Mis contrataciones.`);
+      ctx.invalidateQueries();
+      return { weeklyLogId: log!.id, totalSeconds, totalAmountMxn };
+    },
+  }),
+
+  reviewWeeklyLog: defineAction({
+    description: "Client reviews a submitted weekly log: approving freezes it as payable; requesting changes unlocks its entries so the professional can correct and resubmit.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      weeklyLogId: z.number().int().positive(),
+      action: z.enum(["approve", "changes"]),
+      note: z.string().trim().max(600).default(""),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const log = (await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.id, args.weeklyLogId)).limit(1))[0];
+      if (!log || log.clientId !== args.userId) throw new Error("Solo el cliente de este contrato puede revisar el registro semanal.");
+      if (log.status !== "submitted") throw new Error("Este registro ya fue revisado.");
+      await assertAccountActive(db, args.userId);
+      const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, log.contractId)).limit(1))[0];
+      const now = new Date();
+      if (args.action === "approve") {
+        await db.update(schema.weeklyLogs).set({ status: "approved", clientNote: args.note, reviewedAt: now, updatedAt: now }).where(eq(schema.weeklyLogs.id, log.id));
+        if (c) await notify(db, c.professionalId, "contract", `El cliente APROBÓ tu registro semanal de “${c.title}” (semana del ${log.weekStart}): ${moneyFmt(log.totalAmountMxn)}. Ya puede pagarlo con KYVA PAY.`);
+      } else {
+        await db.update(schema.weeklyLogs).set({ status: "changes_requested", clientNote: args.note, reviewedAt: now, updatedAt: now }).where(eq(schema.weeklyLogs.id, log.id));
+        const entries = await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.weeklyLogId, log.id));
+        for (const e of entries) {
+          await db.update(schema.timeEntries).set({ weeklyLogId: null, updatedAt: now }).where(eq(schema.timeEntries.id, e.id));
+        }
+        if (c) await notify(db, c.professionalId, "contract", `El cliente pidió CAMBIOS en tu registro semanal de “${c.title}” (semana del ${log.weekStart})${args.note ? `: “${args.note}”` : ""}. Tus horas quedaron liberadas para corregirlas y reenviar.`);
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  payWeeklyLog: defineAction({
+    description: "KYVA PAY test-mode payment of an APPROVED weekly log: records the payment with the same 95/5 split (5% KYVA commission, 95% professional net) and creates the professional's guaranteed settlement in the same flow — the client's approval of the log is the delivery approval, so no escrow hold applies. No real money moves in test mode.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      weeklyLogId: z.number().int().positive(),
+      method: z.enum(["card", "spei"]),
+    }),
+    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutReference: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const log = (await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.id, args.weeklyLogId)).limit(1))[0];
+      if (!log || log.clientId !== args.userId) throw new Error("Solo el cliente de este contrato puede pagar el registro semanal.");
+      if (log.status !== "approved") throw new Error("Este registro no está aprobado y listo para pagar.");
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "pay_weekly_log", 10, 60);
+      const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, log.contractId)).limit(1))[0];
+      if (!c) throw new Error("Contratación no encontrada.");
+      const { commission, proNet } = splitServicePayment(log.totalAmountMxn);
+      const reference = ref("KYVA-PAY");
+      const [pay] = await db
+        .insert(schema.payments)
+        .values({
+          userId: args.userId,
+          counterpartyId: c.professionalId,
+          kind: "service",
+          contractId: c.id,
+          amount: log.totalAmountMxn,
+          method: args.method,
+          status: "confirmed_test",
+          reference,
+          commissionMxn: commission,
+          proNetMxn: proNet,
+        })
+        .returning({ id: schema.payments.id });
+      const payoutReference = ref("KYVA-LIQ");
+      await db.insert(schema.payouts).values({
+        paymentId: pay!.id,
+        professionalId: c.professionalId,
+        contractId: c.id,
+        grossMxn: log.totalAmountMxn,
+        commissionMxn: commission,
+        netMxn: proNet,
+        status: "guaranteed",
+        reference: payoutReference,
+      });
+      const now = new Date();
+      await db.update(schema.weeklyLogs).set({ status: "paid", paymentId: pay!.id, paidAt: now, updatedAt: now }).where(eq(schema.weeklyLogs.id, log.id));
+      // El importe del contrato por hora es la suma de sus semanas pagadas.
+      const paidLogs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
+      const paidTotal = paidLogs.filter((l) => l.status === "paid").reduce((a, l) => a + l.totalAmountMxn, 0);
+      await db.update(schema.contracts).set({ amount: paidTotal, updatedAt: now }).where(eq(schema.contracts.id, c.id));
+      await notify(db, c.professionalId, "payment", `Semana pagada (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.`);
+      await notify(db, args.userId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}).`);
+      ctx.invalidateQueries();
+      return { paymentId: pay!.id, reference, commission, proNet, payoutReference };
     },
   }),
 

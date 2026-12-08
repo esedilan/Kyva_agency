@@ -160,7 +160,12 @@ export const services = sqliteTable("services", {
     .references(() => profiles.id),
   title: text("title").notNull(),
   description: text("description").notNull().default(""),
-  price: integer("price").notNull().default(0), // MXN
+  price: integer("price").notNull().default(0), // MXN (tarifa por hora cuando billing_type = hourly)
+  // Cobro: precio fijo por entrega, o por hora trabajada con
+  // temporizador y registro semanal aprobado por el cliente.
+  billingType: text("billing_type", { enum: ["fixed", "hourly"] })
+    .notNull()
+    .default("fixed"),
   deliveryTime: text("delivery_time").notNull().default(""),
   // Tiered packages (Básico / Estándar / Premium…) and paid extras
   // (entrega rápida, revisiones extra, archivos fuente…), stored as
@@ -300,7 +305,16 @@ export const contracts = sqliteTable("contracts", {
   // defined; other creation paths leave them empty.
   deliverables: text("deliverables").notNull().default(""),
   deliveryDate: text("delivery_date").notNull().default(""),
-  amount: integer("amount").notNull(), // MXN agreed fees
+  amount: integer("amount").notNull(), // MXN agreed fees (en contratos por hora: total ya pagado por semanas aprobadas)
+  // Cobro por hora: la tarifa pactada por hora trabajada. El importe
+  // no se fija al inicio: nace de las horas registradas con el
+  // temporizador (o captura manual) que el cliente aprueba en el
+  // registro semanal (weekly_logs); cada semana aprobada y pagada
+  // suma su total a `amount` con el mismo reparto 95/5.
+  billingType: text("billing_type", { enum: ["fixed", "hourly"] })
+    .notNull()
+    .default("fixed"),
+  hourlyRateMxn: integer("hourly_rate_mxn").notNull().default(0), // MXN por hora
   status: text("status", {
     enum: [
       "pending_payment",
@@ -1230,4 +1244,70 @@ export const conferences = sqliteTable("conferences", {
   nextSteps: text("next_steps").notNull().default("[]"),
   topics: text("topics").notNull().default("[]"),
   createdAt: ts("created_at"),
+});
+
+// ---------- Contratos por hora: seguimiento de tiempo ----------
+// Cada sesión de trabajo de un contrato por hora. El temporizador
+// crea la fila al iniciar (ended_at NULL = corriendo) y la cierra al
+// detener; la captura manual nace cerrada con la duración declarada.
+// Cuando el profesional envía el registro semanal, las filas de esa
+// semana quedan ligadas a su weekly_log y bloqueadas; si el cliente
+// pide cambios, se desligan y vuelven a ser editables.
+
+export const timeEntries = sqliteTable("time_entries", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  contractId: integer("contract_id")
+    .notNull()
+    .references(() => contracts.id),
+  professionalId: integer("professional_id")
+    .notNull()
+    .references(() => users.id),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
+  endedAt: integer("ended_at", { mode: "timestamp_ms" }),
+  durationSec: integer("duration_sec").notNull().default(0),
+  note: text("note").notNull().default(""),
+  source: text("source", { enum: ["timer", "manual"] })
+    .notNull()
+    .default("timer"),
+  weeklyLogId: integer("weekly_log_id").references(() => weeklyLogs.id),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- Contratos por hora: registro semanal ----------
+// El profesional agrupa las horas de una semana (lunes a domingo) y
+// las envía al cliente. El cliente aprueba o pide cambios; solo una
+// semana APROBADA se puede pagar, y al pagarla se registra el pago
+// con el reparto de siempre (95% profesional / 5% KYVA) y su
+// liquidación garantizada — la aprobación del registro ES la
+// aprobación de la entrega de esa semana.
+
+export const weeklyLogs = sqliteTable("weekly_logs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  contractId: integer("contract_id")
+    .notNull()
+    .references(() => contracts.id),
+  professionalId: integer("professional_id")
+    .notNull()
+    .references(() => users.id),
+  clientId: integer("client_id")
+    .notNull()
+    .references(() => users.id),
+  weekStart: text("week_start").notNull(), // YYYY-MM-DD (lunes)
+  weekEnd: text("week_end").notNull(), // YYYY-MM-DD (domingo)
+  totalSeconds: integer("total_seconds").notNull().default(0),
+  totalAmountMxn: integer("total_amount_mxn").notNull().default(0),
+  hourlyRateMxn: integer("hourly_rate_mxn").notNull().default(0), // tarifa congelada al enviar
+  status: text("status", {
+    enum: ["submitted", "approved", "changes_requested", "paid"],
+  })
+    .notNull()
+    .default("submitted"),
+  clientNote: text("client_note").notNull().default(""),
+  paymentId: integer("payment_id").references(() => payments.id),
+  submittedAt: ts("submitted_at"),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
+  paidAt: integer("paid_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
 });

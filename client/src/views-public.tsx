@@ -1549,7 +1549,13 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   const hire = useMutation({
     mutationFn: async (args: { serviceId: number; tierIndex: number; extraIndexes: number[]; includeNda: boolean; ipTransfer: boolean }) =>
       await api.hireService({ clientId: shell.user!.id, ...args }),
-    onSuccess: (r) => shell.go({ name: "checkout", kind: "contract", contractId: r.contractId, title: "Contratación de servicio", amount: 0 }),
+    onSuccess: (r, vars) => {
+      // Un servicio por hora nace activo y sin pago anticipado: va
+      // directo a Mis contrataciones, donde vive el temporizador.
+      const svc = data.data?.services.find((s) => s.id === vars.serviceId);
+      if (svc?.billingType === "hourly") shell.go({ name: "contracts" });
+      else shell.go({ name: "checkout", kind: "contract", contractId: r.contractId, title: "Contratación de servicio", amount: 0 });
+    },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo crear la contratación."),
   });
   const recurring = useMutation({
@@ -1800,7 +1806,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
             <h2 className="mt-10 text-lg font-extrabold text-[var(--text)]">{t("portfolio.title")}</h2>
             <p className="mt-1 text-sm text-[var(--dim)]">{t("detail.chooseService")}</p>
           </Reveal>
-          {services.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">Este profesional aún no publica servicios con precio fijo.</p>}
+          {services.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">{t("detail.noServicesYet")}</p>}
           <div className="mt-4 space-y-3.5" role="radiogroup" aria-label={t("detail.chooseService")}>
             {services.map((s, i) => {
               const selected = selectedService?.id === s.id;
@@ -1810,7 +1816,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-2">
                       <span className="font-extrabold leading-snug text-[var(--text)]">{s.title}</span>
-                      <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">{t("detail.fixedPrice")}</span>
+                      <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">{s.billingType === "hourly" ? t("detail.hourly") : t("detail.fixedPrice")}</span>
                     </span>
                     {s.description && <span className="mt-1 line-clamp-2 block text-sm leading-relaxed text-[var(--dim)]">{s.description}</span>}
                     {/* Calificación EN VIVO de ESTE servicio: nace solo
@@ -1838,7 +1844,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                     )}
                   </span>
                   <span className="shrink-0 text-right">
-                    <span className="block text-lg font-extrabold leading-none text-[var(--text)]">{moneyShort(s.price)}</span>
+                    <span className="block text-lg font-extrabold leading-none text-[var(--text)]">{moneyShort(s.price)}{s.billingType === "hourly" ? <span className="text-xs font-bold text-[var(--faint)]">{t("detail.perHour")}</span> : null}</span>
                     <span className="mt-1 block text-[10px] font-bold uppercase tracking-wide text-[var(--faint)]">MXN</span>
                     {isOwn && (
                       <span className="mt-2 block">
@@ -2037,7 +2043,14 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                     <span key={`total-${selectedService.id}-${effectivePrice}`} className="price-pop text-xl font-extrabold text-[var(--text)]">{money(effectivePrice)}</span>
                   </div>
 
-                  {selectedService.tiers.length > 0 && (
+                  {selectedService.billingType === "hourly" && (
+                    <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--accent-soft)] px-3.5 py-3 text-[13px] font-semibold leading-relaxed text-[var(--accent-strong)]" role="note">
+                      <Clock size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+                      {t("detail.hourlyNote")}
+                    </p>
+                  )}
+
+                  {selectedService.tiers.length > 0 && selectedService.billingType !== "hourly" && (
                     <fieldset className="mt-4">
                       <legend className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">Paquetes por nivel</legend>
                       <div className="mt-2 space-y-2" role="radiogroup" aria-label="Paquetes por nivel">
@@ -2060,7 +2073,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                     </fieldset>
                   )}
 
-                  {selectedService.extras.length > 0 && (
+                  {selectedService.extras.length > 0 && selectedService.billingType !== "hourly" && (
                     <fieldset className="mt-4">
                       <legend className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">Extras</legend>
                       <div className="mt-2 space-y-1.5">
@@ -2109,7 +2122,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                       onClick={() => (shell.requireAuth() ? hire.mutate(hireArgs) : undefined)}
                       className="shine w-full rounded-full bg-[var(--accent)] py-3.5 text-[15px] font-extrabold text-white shadow-[0_14px_28px_rgba(36,107,253,0.38)] transition hover:opacity-95 active:scale-[0.98] disabled:opacity-50"
                     >
-                      {t("detail.hireNow")}
+                      {selectedService.billingType === "hourly" ? t("detail.hireHourly") : t("detail.hireNow")}
                     </button>
                   )}
                   <div className="grid grid-cols-2 gap-2.5">
@@ -2137,7 +2150,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   >
                     Solicitar propuesta
                   </button>
-                  {selectedService && (
+                  {selectedService && selectedService.billingType !== "hourly" && (
                     <div className="border-t border-[var(--border)] pt-3">
                       <button
                         type="button"

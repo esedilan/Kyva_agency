@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Barcode, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, FileCheck2,
-GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Mic, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
+GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Mic, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -750,6 +750,293 @@ function WorkspacePanel({ contractId, userId, role }: { contractId: number; user
   );
 }
 
+// ---------------- Contratos por hora: temporizador + registro semanal ----------------
+// El profesional trabaja con un temporizador en vivo (la sesión la
+// mide el servidor: iniciar crea la sesión y detener congela su
+// duración real) o con captura manual. Las horas se agrupan por
+// semana (lunes a domingo); el profesional envía el registro semanal
+// y el cliente lo aprueba o pide cambios. Solo una semana aprobada se
+// paga, con el reparto 95/5 de siempre y liquidación garantizada.
+
+function fmtHours(sec: number): string {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (h > 0) return `${h} h ${String(m).padStart(2, "0")} min`;
+  if (m > 0) return `${m} min`;
+  return `${sec} s`;
+}
+
+function fmtTimer(sec: number): string {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function HourlyPanel({ contractId, userId, role, hourlyRateMxn }: { contractId: number; userId: number; role: "client" | "professional"; hourlyRateMxn: number }) {
+  const qc = useQueryClient();
+  const tt = useQuery({
+    queryKey: ["timeTracking", contractId, userId],
+    queryFn: () => api.getTimeTracking({ contractId, userId }),
+    refetchInterval: 5000,
+  });
+  const [notice, setNotice] = useState("");
+  const [timerNote, setTimerNote] = useState("");
+  const [manual, setManual] = useState({ date: new Date().toISOString().slice(0, 10), hours: "1", minutes: "0", note: "" });
+  const [reviewNotes, setReviewNotes] = useState<Record<number, string>>({});
+  const [payMethod, setPayMethod] = useState<"card" | "spei">("card");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const data = tt.data;
+  const running = data?.entries.find((e) => e.running) ?? null;
+  useEffect(() => {
+    if (!running) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [running?.id]);
+  const elapsed = running ? Math.max(0, Math.floor((nowMs - new Date(running.startedAt).getTime()) / 1000)) : 0;
+
+  const inv = () => {
+    qc.invalidateQueries({ queryKey: ["timeTracking", contractId] });
+    qc.invalidateQueries({ queryKey: ["contracts", userId] });
+    qc.invalidateQueries({ queryKey: ["wallet", userId] });
+  };
+  const fail = (e: unknown) => setNotice(e instanceof Error ? e.message : "No se pudo completar la acción.");
+
+  const start = useMutation({
+    mutationFn: async () => await api.startTimer({ contractId, userId, note: timerNote }),
+    onSuccess: () => { setTimerNote(""); setNotice("Temporizador en marcha: tu tiempo se está registrando en vivo."); inv(); },
+    onError: fail,
+  });
+  const stop = useMutation({
+    mutationFn: async (entryId: number) => await api.stopTimer({ entryId, userId, note: timerNote }),
+    onSuccess: (r) => { setTimerNote(""); setNotice(`Sesión registrada: ${fmtHours(r.durationSec)} de trabajo.`); inv(); },
+    onError: fail,
+  });
+  const addManual = useMutation({
+    mutationFn: async () => await api.addManualTimeEntry({
+      contractId, userId, date: manual.date,
+      minutes: Math.round(Number(manual.hours || 0)) * 60 + Math.round(Number(manual.minutes || 0)),
+      note: manual.note,
+    }),
+    onSuccess: () => { setManual({ ...manual, hours: "1", minutes: "0", note: "" }); setNotice("Hora manual registrada en su semana."); inv(); },
+    onError: fail,
+  });
+  const del = useMutation({
+    mutationFn: async (entryId: number) => await api.deleteTimeEntry({ entryId, userId }),
+    onSuccess: () => inv(),
+    onError: fail,
+  });
+  const submitWeek = useMutation({
+    mutationFn: async (weekStart: string) => await api.submitWeeklyLog({ contractId, userId, weekStart }),
+    onSuccess: (r) => { setNotice(`Registro semanal enviado al cliente: ${fmtHours(r.totalSeconds)} por ${money(r.totalAmountMxn)}. Queda en espera de su aprobación.`); inv(); },
+    onError: fail,
+  });
+  const review = useMutation({
+    mutationFn: async (args: { weeklyLogId: number; action: "approve" | "changes" }) =>
+      await api.reviewWeeklyLog({ weeklyLogId: args.weeklyLogId, userId, action: args.action, note: reviewNotes[args.weeklyLogId] ?? "" }),
+    onSuccess: (_r, vars) => { setNotice(vars.action === "approve" ? "Registro aprobado: ya puedes pagarlo con KYVA PAY." : "Pediste cambios: el profesional puede corregir sus horas y reenviar el registro."); inv(); },
+    onError: fail,
+  });
+  const pay = useMutation({
+    mutationFn: async (weeklyLogId: number) => await api.payWeeklyLog({ weeklyLogId, userId, method: payMethod }),
+    onSuccess: (r) => { setNotice(`Semana pagada (entorno de pruebas): ${money(r.proNet + r.commission)}. El profesional recibe el 95% (${money(r.proNet)}), garantizado con el folio ${r.payoutReference}; KYVA retiene el 5% (${money(r.commission)}). Comprobante ${r.reference}.`); inv(); },
+    onError: fail,
+  });
+
+  if (tt.isPending) return <p className="mt-6 text-sm text-[var(--dim)]">Cargando seguimiento de tiempo…</p>;
+  if (!data) return null;
+
+  const logById = new Map(data.weeklyLogs.map((l) => [l.id, l]));
+  const logLabel = (s: string) => s === "submitted" ? "Enviado · esperando aprobación" : s === "approved" ? "Aprobado · listo para pagar" : s === "changes_requested" ? "Cambios pedidos" : "Pagado";
+  // Semanas con horas cerradas aún sin enviar (solo las ve el profesional para enviarlas).
+  const openWeeks = new Map<string, number>();
+  for (const e of data.entries) {
+    if (!e.running && e.weeklyLogId === 0) openWeeks.set(e.weekStart, (openWeeks.get(e.weekStart) ?? 0) + e.durationSec);
+  }
+  const earned = Math.round((hourlyRateMxn * data.totals.trackedSeconds) / 3600);
+
+  return (
+    <section aria-label="Seguimiento de tiempo por hora" className="mt-7 border-t border-[var(--border)] pt-6">
+      <h3 className="flex flex-wrap items-center gap-2 font-extrabold text-[var(--text)]">
+        <Timer size={18} className="text-[var(--accent)]" aria-hidden="true" /> Seguimiento de tiempo · por hora
+        <Chip tone="blue">{money(hourlyRateMxn)}/hora</Chip>
+      </h3>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+        El tiempo se registra con el temporizador (o captura manual), se agrupa por semana y el cliente aprueba cada registro semanal antes de pagarlo. Reparto de siempre: 95% para el profesional y 5% para KYVA, solo sobre semanas aprobadas y pagadas.
+      </p>
+      {notice && <p className="mt-3 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+
+      <div className="mt-4 grid gap-3 sm:grid-cols-4">
+        <div className="rounded-xl bg-[var(--surface-2)] p-3.5">
+          <p className="text-xs font-bold text-[var(--faint)]">Tiempo registrado</p>
+          <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{fmtHours(data.totals.trackedSeconds)}</p>
+        </div>
+        <div className="rounded-xl bg-[var(--surface-2)] p-3.5">
+          <p className="text-xs font-bold text-[var(--faint)]">Generado a la tarifa</p>
+          <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{money(earned)}</p>
+        </div>
+        <div className="rounded-xl bg-[var(--surface-2)] p-3.5">
+          <p className="text-xs font-bold text-[var(--faint)]">Sin enviar</p>
+          <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{fmtHours(data.totals.unbilledSeconds)}</p>
+        </div>
+        <div className="rounded-xl bg-[var(--surface-2)] p-3.5">
+          <p className="text-xs font-bold text-[var(--faint)]">Ya pagado</p>
+          <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{money(data.totals.paidAmountMxn)}</p>
+        </div>
+      </div>
+
+      {/* TEMPORIZADOR EN VIVO */}
+      <div className={`mt-4 rounded-2xl border p-4 ${running ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)]"}`}>
+        {running ? (
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="relative grid h-12 w-12 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-white">
+              <span className="dot-ring absolute inset-0 rounded-full" aria-hidden="true" />
+              <Timer size={22} aria-hidden="true" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">{role === "professional" ? "Estás trabajando ahora" : "El profesional está trabajando ahora"}</p>
+              <p className="font-display text-3xl font-bold tabular-nums tracking-wide text-[var(--text)]" aria-live="off">{fmtTimer(elapsed)}</p>
+              <p className="text-xs font-semibold text-[var(--dim)]">Desde las {fmtDateTime(running.startedAt)}{running.note ? ` · ${running.note}` : ""} · equivale a {money(Math.round((hourlyRateMxn * elapsed) / 3600))} hasta ahora</p>
+            </div>
+            {role === "professional" && (
+              <button type="button" disabled={stop.isPending} onClick={() => stop.mutate(running.id)} className="rounded-xl bg-[var(--red)] px-5 py-3 text-sm font-extrabold text-white transition active:scale-[0.98] disabled:opacity-50">
+                Detener y registrar
+              </button>
+            )}
+          </div>
+        ) : role === "professional" ? (
+          <div className="flex flex-wrap items-end gap-2.5">
+            <div className="min-w-0 flex-1">
+              <label htmlFor={`timer-note-${contractId}`} className="text-sm font-bold text-[var(--text)]">Temporizador</label>
+              <input id={`timer-note-${contractId}`} {...FIELDS.startTimer.note} value={timerNote} onChange={(e) => setTimerNote(e.target.value)} placeholder="¿En qué vas a trabajar? (opcional)" className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)]" />
+            </div>
+            <button type="button" disabled={start.isPending} onClick={() => start.mutate()} className="inline-flex items-center gap-2 rounded-xl bg-[var(--green)] px-5 py-2.5 text-sm font-extrabold text-white transition active:scale-[0.98] disabled:opacity-50">
+              <Play size={16} aria-hidden="true" /> Iniciar temporizador
+            </button>
+          </div>
+        ) : (
+          <p className="flex items-center gap-2 text-sm font-semibold text-[var(--dim)]"><Timer size={16} className="text-[var(--faint)]" aria-hidden="true" /> El temporizador está detenido. Cuando el profesional lo inicie, verás su tiempo correr aquí en vivo.</p>
+        )}
+      </div>
+
+      {/* CAPTURA MANUAL (profesional) */}
+      {role === "professional" && (
+        <form
+          className="mt-4 grid gap-2.5 rounded-2xl border border-dashed border-[var(--border)] p-4 sm:grid-cols-[1fr_auto_auto_1fr_auto] sm:items-end"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const mins = Math.round(Number(manual.hours || 0)) * 60 + Math.round(Number(manual.minutes || 0));
+            if (!manual.date) { setNotice("Elige la fecha de la captura manual."); return; }
+            if (mins < 1 || mins > 1440) { setNotice("La captura manual debe ser de 1 minuto a 24 horas."); return; }
+            addManual.mutate();
+          }}
+        >
+          <p className="text-sm font-extrabold text-[var(--text)] sm:col-span-5">¿Trabajaste sin temporizador? Regístralo manual</p>
+          <div>
+            <label htmlFor={`mt-date-${contractId}`} className="text-xs font-bold text-[var(--dim)]">Fecha</label>
+            <input id={`mt-date-${contractId}`} type="date" value={manual.date} onChange={(e) => setManual({ ...manual, date: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+          </div>
+          <div>
+            <label htmlFor={`mt-hours-${contractId}`} className="text-xs font-bold text-[var(--dim)]">Horas</label>
+            <input id={`mt-hours-${contractId}`} type="number" min={0} max={24} value={manual.hours} onChange={(e) => setManual({ ...manual, hours: e.target.value })} className="mt-1 w-20 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+          </div>
+          <div>
+            <label htmlFor={`mt-mins-${contractId}`} className="text-xs font-bold text-[var(--dim)]">Minutos</label>
+            <input id={`mt-mins-${contractId}`} type="number" min={0} max={59} value={manual.minutes} onChange={(e) => setManual({ ...manual, minutes: e.target.value })} className="mt-1 w-20 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+          </div>
+          <div>
+            <label htmlFor={`mt-note-${contractId}`} className="text-xs font-bold text-[var(--dim)]">Nota</label>
+            <input id={`mt-note-${contractId}`} {...FIELDS.addManualTimeEntry.note} value={manual.note} onChange={(e) => setManual({ ...manual, note: e.target.value })} placeholder="Qué hiciste…" className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+          </div>
+          <button type="submit" disabled={addManual.isPending} className="rounded-lg bg-[var(--navy)] px-4 py-2 text-sm font-bold text-white disabled:opacity-50">Registrar</button>
+        </form>
+      )}
+
+      {/* REGISTROS SEMANALES */}
+      <h4 className="mt-6 text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">Registros semanales</h4>
+      {role === "professional" && openWeeks.size > 0 && (
+        <ul className="mt-2.5 space-y-2">
+          {[...openWeeks.entries()].sort().map(([ws, secs]) => (
+            <li key={ws} className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-3.5 py-2.5">
+              <span className="min-w-0 flex-1 text-sm font-bold text-[var(--accent-strong)]">Semana del {fmtDate(`${ws}T00:00:00`)} · {fmtHours(secs)} sin enviar · {money(Math.round((hourlyRateMxn * secs) / 3600))}</span>
+              <button type="button" disabled={submitWeek.isPending} onClick={() => submitWeek.mutate(ws)} className="rounded-lg bg-[var(--accent)] px-3.5 py-2 text-xs font-extrabold text-white disabled:opacity-50">
+                Enviar al cliente para aprobación
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <ul className="mt-2.5 space-y-2.5">
+        {data.weeklyLogs.map((l) => (
+          <li key={l.id} className="rounded-xl bg-[var(--surface-2)] px-4 py-3">
+            <p className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-extrabold text-[var(--text)]">Semana del {fmtDate(`${l.weekStart}T00:00:00`)} al {fmtDate(`${l.weekEnd}T00:00:00`)}</span>
+              <Chip tone={l.status === "paid" ? "green" : l.status === "approved" ? "blue" : l.status === "changes_requested" ? "amber" : "neutral"}>{logLabel(l.status)}</Chip>
+            </p>
+            <p className="mt-1 text-sm text-[var(--dim)]">{fmtHours(l.totalSeconds)} a {money(l.hourlyRateMxn)}/hora = <strong className="text-[var(--text)]">{money(l.totalAmountMxn)}</strong> · el profesional recibe {money(l.totalAmountMxn - Math.round(l.totalAmountMxn * 0.05))} (95%) y KYVA {money(Math.round(l.totalAmountMxn * 0.05))} (5%)</p>
+            {l.clientNote && <p className="mt-1 text-xs font-semibold text-[var(--dim)]">Nota del cliente: “{l.clientNote}”</p>}
+            {role === "client" && l.status === "submitted" && (
+              <div className="mt-2.5 flex flex-wrap items-end gap-2">
+                <span className="min-w-0 flex-1">
+                  <label htmlFor={`wl-note-${l.id}`} className="sr-only">Nota para el profesional (opcional)</label>
+                  <input id={`wl-note-${l.id}`} {...FIELDS.reviewWeeklyLog.note} value={reviewNotes[l.id] ?? ""} onChange={(e) => setReviewNotes({ ...reviewNotes, [l.id]: e.target.value })} placeholder="Nota para el profesional (opcional)" className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)]" />
+                </span>
+                <button type="button" disabled={review.isPending} onClick={() => review.mutate({ weeklyLogId: l.id, action: "approve" })} className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-sm font-bold text-white disabled:opacity-50">Aprobar registro</button>
+                <button type="button" disabled={review.isPending} onClick={() => review.mutate({ weeklyLogId: l.id, action: "changes" })} className="rounded-lg bg-[var(--surface)] px-3.5 py-2 text-sm font-bold text-[var(--text)] disabled:opacity-50">Pedir cambios</button>
+              </div>
+            )}
+            {role === "client" && l.status === "approved" && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <span>
+                  <label htmlFor={`wl-method-${l.id}`} className="sr-only">Método de pago KYVA PAY</label>
+                  <select id={`wl-method-${l.id}`} value={payMethod} onChange={(e) => setPayMethod(e.target.value as "card" | "spei")} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]">
+                    <option value="card">Tarjeta</option>
+                    <option value="spei">SPEI</option>
+                  </select>
+                </span>
+                <button type="button" disabled={pay.isPending} onClick={() => pay.mutate(l.id)} className="rounded-lg bg-[var(--green)] px-4 py-2 text-sm font-extrabold text-white disabled:opacity-50">
+                  Pagar {money(l.totalAmountMxn)} con KYVA PAY
+                </button>
+                <span className="text-xs font-semibold text-[var(--faint)]">Entorno de pruebas: ningún cargo real.</span>
+              </div>
+            )}
+            {l.status === "paid" && (
+              <p className="mt-1.5 flex items-center gap-1.5 text-xs font-bold text-[#14704f]"><BadgeCheck size={13} aria-hidden="true" /> Pagada el {l.paidAt ? fmtDateTime(l.paidAt) : ""} · liquidación del 95% garantizada al profesional.</p>
+            )}
+          </li>
+        ))}
+        {data.weeklyLogs.length === 0 && <li className="text-sm text-[var(--dim)]">Aún no se envía ningún registro semanal. Las horas registradas aparecerán aquí semana a semana.</li>}
+      </ul>
+
+      {/* SESIONES REGISTRADAS */}
+      <h4 className="mt-6 text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">Sesiones registradas</h4>
+      <ul className="mt-2.5 space-y-2">
+        {data.entries.filter((e) => !e.running).map((e) => {
+          const log = e.weeklyLogId ? logById.get(e.weeklyLogId) : undefined;
+          const locked = !!log && ["submitted", "approved", "paid"].includes(log.status);
+          return (
+            <li key={e.id} className="flex flex-wrap items-center gap-2.5 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5">
+              <Clock size={15} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-bold text-[var(--text)]">{fmtHours(e.durationSec)} · {money(Math.round((hourlyRateMxn * e.durationSec) / 3600))}</span>
+                <span className="block text-xs text-[var(--dim)]">{fmtDateTime(e.startedAt)} · {e.source === "timer" ? "Temporizador" : "Captura manual"}{e.note ? ` · ${e.note}` : ""}</span>
+              </span>
+              {log ? <Chip tone={log.status === "paid" ? "green" : "blue"}>Semana {fmtDate(`${log.weekStart}T00:00:00`)} · {logLabel(log.status)}</Chip> : <Chip tone="neutral">Sin enviar</Chip>}
+              {role === "professional" && !locked && (
+                <button type="button" disabled={del.isPending} onClick={() => del.mutate(e.id)} aria-label={`Borrar sesión del ${fmtDateTime(e.startedAt)}`} className="grid h-8 w-8 place-items-center rounded-lg text-[var(--red)] transition hover:bg-[var(--red-soft)] disabled:opacity-50">
+                  <Trash2 size={15} aria-hidden="true" />
+                </button>
+              )}
+            </li>
+          );
+        })}
+        {data.entries.filter((e) => !e.running).length === 0 && <li className="text-sm text-[var(--dim)]">Todavía no hay sesiones registradas en este contrato.</li>}
+      </ul>
+    </section>
+  );
+}
+
 // ---------------- Recurring plans (contratos recurrentes) ----------------
 
 function RecurringPlansPanel({ shell }: { shell: Shell }) {
@@ -1074,6 +1361,83 @@ function ConferencesPanel({ userId, contractId }: { userId: number; contractId: 
   );
 }
 
+// ---------------- Crear contrato por hora (cliente) ----------------
+
+function CreateHourlyContract({ shell, onNotice }: { shell: Shell; onNotice: (msg: string) => void }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const pros = useQuery({ queryKey: ["hourlyPros"], queryFn: () => api.searchProfessionals({}) });
+  const [form, setForm] = useState({ professionalId: 0, title: "", hourlyRateMxn: "350", scope: "" });
+  const [open, setOpen] = useState(false);
+  const create = useMutation({
+    mutationFn: async () => await api.createHourlyContract({
+      clientId: userId,
+      professionalId: form.professionalId,
+      title: form.title,
+      scope: form.scope,
+      hourlyRateMxn: Number(form.hourlyRateMxn || 0),
+    }),
+    onSuccess: () => {
+      setForm({ professionalId: 0, title: "", hourlyRateMxn: "350", scope: "" });
+      setOpen(false);
+      onNotice("Contrato por hora creado y activo: el profesional ya puede registrar su tiempo con el temporizador. Tú apruebas y pagas cada registro semanal.");
+      qc.invalidateQueries({ queryKey: ["contracts", userId] });
+    },
+    onError: (e) => onNotice(e instanceof Error ? e.message : "No se pudo crear el contrato por hora."),
+  });
+  const list = (pros.data?.professionals ?? []).filter((p) => p.userId !== userId);
+  return (
+    <section aria-label="Nuevo contrato por hora" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="grid h-11 w-11 place-items-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]"><Timer size={20} aria-hidden="true" /></span>
+        <div className="min-w-0 flex-1">
+          <h2 className="font-extrabold text-[var(--text)]">Contratos por hora</h2>
+          <p className="text-sm text-[var(--dim)]">Paga solo el tiempo trabajado: temporizador en vivo, registro semanal que tú apruebas y el reparto 95/5 de siempre.</p>
+        </div>
+        <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">
+          {open ? "Cerrar" : "Nuevo contrato por hora"}
+        </button>
+      </div>
+      {open && (
+        <form
+          className="mt-4 grid gap-3 border-t border-[var(--border)] pt-4 sm:grid-cols-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!form.professionalId) { onNotice("Elige al profesional del contrato por hora."); return; }
+            if (form.title.trim().length < 5) { onNotice("El contrato por hora necesita un título de al menos 5 caracteres."); return; }
+            if (!(Number(form.hourlyRateMxn) >= 1)) { onNotice("Indica la tarifa por hora acordada (MXN)."); return; }
+            create.mutate();
+          }}
+        >
+          <div>
+            <label htmlFor="hc-pro" className={labelCls}>Profesional</label>
+            <select id="hc-pro" value={form.professionalId} onChange={(e) => setForm({ ...form, professionalId: Number(e.target.value) })} className={inputCls}>
+              <option value={0}>Elige un profesional…</option>
+              {list.map((p) => <option key={p.id} value={p.userId}>{p.businessName || p.ownerName} · {p.category}</option>)}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="hc-rate" className={labelCls}>Tarifa por hora (MXN)</label>
+            <input id="hc-rate" {...FIELDS.createHourlyContract.hourlyRateMxn} type="number" inputMode="numeric" value={form.hourlyRateMxn} onChange={(e) => setForm({ ...form, hourlyRateMxn: e.target.value })} className={inputCls} />
+          </div>
+          <div className="sm:col-span-2">
+            <label htmlFor="hc-title" className={labelCls}>Título del trabajo</label>
+            <input id="hc-title" {...FIELDS.createHourlyContract.title} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="Ej. Asesoría legal continua para mi empresa" className={inputCls} />
+          </div>
+          <div className="sm:col-span-2">
+            <label htmlFor="hc-scope" className={labelCls}>Alcance (opcional)</label>
+            <textarea id="hc-scope" {...FIELDS.createHourlyContract.scope} value={form.scope} onChange={(e) => setForm({ ...form, scope: e.target.value })} rows={2} className={inputCls} placeholder="Qué incluye el trabajo por hora, entregables esperados, horarios…" />
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--faint)] sm:col-span-2">El contrato nace activo y sin pago anticipado: el profesional registra su tiempo, te envía el registro de cada semana y solo pagas las semanas que apruebes.</p>
+          <button type="submit" disabled={create.isPending} className="justify-self-start rounded-xl bg-[var(--green)] px-5 py-2.5 text-sm font-extrabold text-white disabled:opacity-50">
+            {create.isPending ? "Creando…" : "Crear contrato por hora"}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}
+
 export function Contracts({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
   const qc = useQueryClient();
@@ -1130,6 +1494,7 @@ export function Contracts({ shell }: { shell: Shell }) {
     <div className="mx-auto max-w-6xl px-4 py-8">
       <PageTitle title="Mis contrataciones" sub="Seguimiento completo: alcance, importe, pagos, estado y reseñas." />
       {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      <CreateHourlyContract shell={shell} onNotice={setNotice} />
       {contracts.data && list.length === 0 && (
         <div className="mt-6"><EmptyState title="Sin contrataciones todavía" body="Contrata un servicio desde un perfil o acepta una propuesta en una de tus solicitudes para empezar.">
           <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Explorar profesionales</button>
@@ -1150,6 +1515,12 @@ export function Contracts({ shell }: { shell: Shell }) {
                   <Chip tone={contractStatus(c.status).tone}>{contractStatus(c.status).label}</Chip>
                 </span>
                 <span className="mt-1 block text-sm text-[var(--dim)]">{c.role === "client" ? c.professionalName : c.clientName} · {money(c.amount)}</span>
+                {c.billingType === "hourly" && (
+                  <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <Chip tone="blue"><Timer size={11} aria-hidden="true" /> Por hora · {money(c.hourlyRateMxn)}/h</Chip>
+                    <span className="text-xs font-bold text-[var(--dim)]">{fmtHours(c.trackedSeconds)} registrados · {money(c.earnedMxn)} generados</span>
+                  </span>
+                )}
               </button>
             </li>
           ))}
@@ -1163,8 +1534,8 @@ export function Contracts({ shell }: { shell: Shell }) {
             </p>
             <div className="mt-4 grid gap-3 sm:grid-cols-3">
               <div className="rounded-xl bg-[var(--surface-2)] p-3.5">
-                <p className="text-xs font-bold text-[var(--faint)]">Importe acordado</p>
-                <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{money(selected.amount)}</p>
+                <p className="text-xs font-bold text-[var(--faint)]">{selected.billingType === "hourly" ? "Tarifa por hora · pagado a la fecha" : "Importe acordado"}</p>
+                <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{selected.billingType === "hourly" ? `${money(selected.hourlyRateMxn)}/h · ${money(selected.amount)}` : money(selected.amount)}</p>
               </div>
               <div className="rounded-xl bg-[var(--surface-2)] p-3.5">
                 <p className="text-xs font-bold text-[var(--faint)]">Estado</p>
@@ -1175,7 +1546,7 @@ export function Contracts({ shell }: { shell: Shell }) {
                 <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{selected.role === "client" ? "Cliente" : "Profesional"}</p>
               </div>
             </div>
-            {selected.status !== "pending_payment" && selected.status !== "cancelled" && (
+            {selected.billingType !== "hourly" && selected.status !== "pending_payment" && selected.status !== "cancelled" && (
               <div className="mt-4 rounded-xl border border-[var(--border)] p-4">
                 <h3 className="text-sm font-extrabold text-[var(--text)]">Desglose del pago · KYVA PAY</h3>
                 <dl className="mt-2.5 space-y-1.5 text-sm">
@@ -1260,6 +1631,9 @@ export function Contracts({ shell }: { shell: Shell }) {
               </p>
             )}
             <ConferencesPanel userId={userId} contractId={selected.id} />
+            {selected.billingType === "hourly" && (
+              <HourlyPanel contractId={selected.id} userId={userId} role={selected.role === "client" ? "client" : "professional"} hourlyRateMxn={selected.hourlyRateMxn} />
+            )}
             <div className="mt-6 flex flex-wrap gap-2">
               {selected.status === "pending_payment" && selected.role === "client" && (
                 <button type="button" onClick={() => shell.go({ name: "checkout", kind: "contract", contractId: selected.id, title: selected.title, amount: selected.amount })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">
@@ -4377,11 +4751,11 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
     responseTime: p?.responseTime ?? "",
     socialLinks: p?.socialLinks ?? "",
   });
-  const [svc, setSvc] = useState({ title: "", description: "", price: "", deliveryTime: "" });
+  const [svc, setSvc] = useState({ title: "", description: "", price: "", deliveryTime: "", billingType: "fixed" as "fixed" | "hourly" });
   const [svcTiers, setSvcTiers] = useState<TierDraft[]>([]);
   const [svcExtras, setSvcExtras] = useState<ExtraDraft[]>([]);
   const [editSvcId, setEditSvcId] = useState<number | null>(null);
-  const [editSvc, setEditSvc] = useState({ title: "", description: "", price: "", deliveryTime: "" });
+  const [editSvc, setEditSvc] = useState({ title: "", description: "", price: "", deliveryTime: "", billingType: "fixed" as "fixed" | "hourly" });
   const [editTiers, setEditTiers] = useState<TierDraft[]>([]);
   const [editExtras, setEditExtras] = useState<ExtraDraft[]>([]);
   const [notice, setNotice] = useState("");
@@ -4409,18 +4783,18 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar el perfil."),
   });
   const addService = useMutation({
-    mutationFn: async () => await api.createService({ userId, title: svc.title, description: svc.description, price: Number(svc.price || 0), deliveryTime: svc.deliveryTime, tiers: tiersToApi(svcTiers), extras: extrasToApi(svcExtras) }),
-    onSuccess: () => { setSvc({ title: "", description: "", price: "", deliveryTime: "" }); setSvcTiers([]); setSvcExtras([]); setNotice("Servicio publicado en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
+    mutationFn: async () => await api.createService({ userId, title: svc.title, description: svc.description, price: Number(svc.price || 0), billingType: svc.billingType, deliveryTime: svc.deliveryTime, tiers: svc.billingType === "hourly" ? [] : tiersToApi(svcTiers), extras: svc.billingType === "hourly" ? [] : extrasToApi(svcExtras) }),
+    onSuccess: () => { setSvc({ title: "", description: "", price: "", deliveryTime: "", billingType: "fixed" }); setSvcTiers([]); setSvcExtras([]); setNotice("Servicio publicado en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo publicar el servicio."),
   });
   const updateService = useMutation({
-    mutationFn: async () => await api.updateService({ userId, serviceId: editSvcId!, title: editSvc.title, description: editSvc.description, price: Number(editSvc.price || 0), deliveryTime: editSvc.deliveryTime, tiers: tiersToApi(editTiers), extras: extrasToApi(editExtras) }),
+    mutationFn: async () => await api.updateService({ userId, serviceId: editSvcId!, title: editSvc.title, description: editSvc.description, price: Number(editSvc.price || 0), billingType: editSvc.billingType, deliveryTime: editSvc.deliveryTime, tiers: editSvc.billingType === "hourly" ? [] : tiersToApi(editTiers), extras: editSvc.billingType === "hourly" ? [] : extrasToApi(editExtras) }),
     onSuccess: () => { setEditSvcId(null); setNotice("Servicio actualizado: ya se ve con sus paquetes y extras en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar el servicio."),
   });
   const startEditSvc = (s: NonNullable<typeof myServices.data>["services"][number]) => {
     setEditSvcId(s.id);
-    setEditSvc({ title: s.title, description: s.description, price: String(s.price), deliveryTime: s.deliveryTime });
+    setEditSvc({ title: s.title, description: s.description, price: String(s.price), deliveryTime: s.deliveryTime, billingType: s.billingType === "hourly" ? "hourly" : "fixed" });
     setEditTiers(s.tiers.map((t) => ({ name: t.name, price: String(t.price), deliveryTime: t.deliveryTime, features: t.features })));
     setEditExtras(s.extras.map((e) => ({ name: e.name, price: String(e.price) })));
   };
@@ -4619,7 +4993,7 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="min-w-0 flex-1">
                       <span className="block font-extrabold text-[var(--text)]">{s.title}</span>
-                      <span className="block text-sm text-[var(--dim)]">{money(s.price)} · {s.deliveryTime || "Tiempo por definir"} · {s.active ? "Publicado" : "En pausa"}</span>
+                      <span className="block text-sm text-[var(--dim)]">{s.billingType === "hourly" ? `${money(s.price)}/hora · Por hora (temporizador + registro semanal)` : `${money(s.price)} · ${s.deliveryTime || "Tiempo por definir"}`} · {s.active ? "Publicado" : "En pausa"}</span>
                       {(s.tiers.length > 0 || s.extras.length > 0) && (
                         <span className="block text-xs font-semibold text-[var(--accent)]">
                           {s.tiers.map((tier) => `${tier.name} ${money(tier.price)}`).join(" · ")}{s.tiers.length > 0 && s.extras.length > 0 ? " · " : ""}{s.extras.map((e) => `${e.name} +${money(e.price)}`).join(" · ")}
@@ -4647,10 +5021,20 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                           <input id={`es-title-${s.id}`} {...FIELDS.updateService.title} value={editSvc.title} onChange={(e) => setEditSvc({ ...editSvc, title: e.target.value })} className={inputCls} />
                         </div>
                         <div>
-                          <label htmlFor={`es-price-${s.id}`} className={labelCls}>Precio base (MXN)</label>
+                          <label htmlFor={`es-price-${s.id}`} className={labelCls}>{editSvc.billingType === "hourly" ? "Tarifa por hora (MXN)" : "Precio base (MXN)"}</label>
                           <input id={`es-price-${s.id}`} {...FIELDS.updateService.price} type="number" inputMode="numeric" value={editSvc.price} onChange={(e) => setEditSvc({ ...editSvc, price: e.target.value })} className={inputCls} />
                         </div>
                       </div>
+                      <fieldset>
+                        <legend className={labelCls}>¿Cómo se cobra?</legend>
+                        <div className="mt-1.5 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Tipo de cobro del servicio">
+                          {([["fixed", "Precio fijo"], ["hourly", "Por hora"]] as const).map(([v, label]) => (
+                            <button key={v} type="button" role="radio" aria-checked={editSvc.billingType === v} onClick={() => setEditSvc({ ...editSvc, billingType: v })} className={`rounded-xl border px-3.5 py-2.5 text-left text-sm font-extrabold transition ${editSvc.billingType === v ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text)]" : "border-[var(--border)] text-[var(--text)]"}`}>
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </fieldset>
                       <div>
                         <label htmlFor={`es-desc-${s.id}`} className={labelCls}>Descripción</label>
                         <textarea id={`es-desc-${s.id}`} {...FIELDS.updateService.description} value={editSvc.description} onChange={(e) => setEditSvc({ ...editSvc, description: e.target.value })} rows={2} className={inputCls} />
@@ -4659,7 +5043,7 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                         <label htmlFor={`es-time-${s.id}`} className={labelCls}>Tiempo de entrega</label>
                         <input id={`es-time-${s.id}`} {...FIELDS.updateService.deliveryTime} value={editSvc.deliveryTime} onChange={(e) => setEditSvc({ ...editSvc, deliveryTime: e.target.value })} className={inputCls} />
                       </div>
-                      <TierExtraEditor tiers={editTiers} setTiers={setEditTiers} extras={editExtras} setExtras={setEditExtras} idPrefix={`es-${s.id}`} />
+                      {editSvc.billingType !== "hourly" && <TierExtraEditor tiers={editTiers} setTiers={setEditTiers} extras={editExtras} setExtras={setEditExtras} idPrefix={`es-${s.id}`} />}
                       <button type="submit" disabled={updateService.isPending} className="justify-self-start rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">{updateService.isPending ? "Guardando…" : "Guardar cambios"}</button>
                     </form>
                   )}
@@ -4675,16 +5059,28 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
               }}
             >
               <p className="font-extrabold text-[var(--text)]">Publicar un servicio nuevo</p>
+              <fieldset>
+                <legend className={labelCls}>¿Cómo se cobra?</legend>
+                <div className="mt-1.5 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Tipo de cobro del servicio">
+                  {([["fixed", "Precio fijo", "Un importe por el servicio completo"], ["hourly", "Por hora", "Temporizador + registro semanal aprobado"]] as const).map(([v, label, hint]) => (
+                    <button key={v} type="button" role="radio" aria-checked={svc.billingType === v} onClick={() => setSvc({ ...svc, billingType: v })} className={`rounded-xl border px-3.5 py-2.5 text-left transition ${svc.billingType === v ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)]"}`}>
+                      <span className="block text-sm font-extrabold text-[var(--text)]">{label}</span>
+                      <span className="block text-xs text-[var(--dim)]">{hint}</span>
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label htmlFor="ns-title" className={labelCls}>Título</label>
                   <input id="ns-title" {...FIELDS.createService.title} value={svc.title} onChange={(e) => setSvc({ ...svc, title: e.target.value })} className={inputCls} />
                 </div>
                 <div>
-                  <label htmlFor="ns-price" className={labelCls}>Precio (MXN)</label>
+                  <label htmlFor="ns-price" className={labelCls}>{svc.billingType === "hourly" ? "Tarifa por hora (MXN)" : "Precio (MXN)"}</label>
                   <input id="ns-price" {...FIELDS.createService.price} type="number" inputMode="numeric" value={svc.price} onChange={(e) => setSvc({ ...svc, price: e.target.value })} className={inputCls} />
                 </div>
               </div>
+              {svc.billingType === "hourly" && <p className="text-xs leading-relaxed text-[var(--dim)]">Al contratarlo se crea un contrato por hora activo, sin pago anticipado: registras tu tiempo con el temporizador y cobras cada semana que el cliente apruebe, con el reparto 95/5. Los paquetes y extras no aplican a servicios por hora.</p>}
               <div>
                 <label htmlFor="ns-desc" className={labelCls}>Descripción</label>
                 <textarea id="ns-desc" {...FIELDS.createService.description} value={svc.description} onChange={(e) => setSvc({ ...svc, description: e.target.value })} rows={2} className={inputCls} />
@@ -4693,7 +5089,7 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                 <label htmlFor="ns-time" className={labelCls}>Tiempo de entrega</label>
                 <input id="ns-time" {...FIELDS.createService.deliveryTime} value={svc.deliveryTime} onChange={(e) => setSvc({ ...svc, deliveryTime: e.target.value })} placeholder="Ej. Entrega en 72 h" className={inputCls} />
               </div>
-              <TierExtraEditor tiers={svcTiers} setTiers={setSvcTiers} extras={svcExtras} setExtras={setSvcExtras} idPrefix="ns" />
+              {svc.billingType !== "hourly" && <TierExtraEditor tiers={svcTiers} setTiers={setSvcTiers} extras={svcExtras} setExtras={setSvcExtras} idPrefix="ns" />}
               <button type="submit" disabled={addService.isPending} className="justify-self-start rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">{addService.isPending ? "Publicando…" : "Publicar servicio"}</button>
             </form>
           </section>

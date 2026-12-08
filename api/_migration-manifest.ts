@@ -114,7 +114,11 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0026_push_subscriptions_pwa.sql",
     "sha256": "36c547786bd4eb24bf6c354ffb39b3fed41885bad365d68fc7d540f1c4e12e1a"
+  },
+  {
+    "name": "0027_hourly_contracts_time_tracking_weekly_logs.sql",
+    "sha256": "2568ca721ba3ac53c4ce63743c3d7c065d4cb28cfc425d3115498895596f1a15"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 26;
+export const EXPECTED_MIGRATION_COUNT: number = 27;
