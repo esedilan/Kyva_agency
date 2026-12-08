@@ -52,5 +52,9 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   {
     "name": "0012_admin_owner_only_lock_demo_accounts.sql",
     "sql": "ALTER TABLE `users` ADD COLUMN `username` text DEFAULT '' NOT NULL;\n--> statement-breakpoint\nUPDATE `users` SET `username` = 'dilan.admin', `name` = 'Dilan' WHERE `account_type` = 'admin';\n--> statement-breakpoint\nUPDATE `users` SET `password_hash` = 'locked$admin-setup-required' WHERE `email` LIKE '%@catalogo.kyva.agency' OR `email` IN ('demo.cliente@kyva.agency', 'demo.pro@kyva.agency');\n--> statement-breakpoint\nUPDATE `users` SET `password_hash` = 'locked$admin-setup-required', `must_change_password` = 1 WHERE `account_type` = 'admin';\n--> statement-breakpoint\nINSERT INTO `app_settings` (`key`, `value`, `updated_at`) VALUES ('admin_activation_code_hash', '31ba9a886bbfcb967545cd1be702a7faf66830e0d32e00277dcb3b054706287d', 0) ON CONFLICT(`key`) DO NOTHING;\n"
+  },
+  {
+    "name": "0013_chat_public_key_e2ee.sql",
+    "sql": "ALTER TABLE `users` ADD COLUMN `chat_public_key` text DEFAULT '' NOT NULL;\n"
   }
 ];

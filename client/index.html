@@ -160,10 +160,12 @@
     <link rel="icon" href="data:," />
     <script>
       // Apply the saved appearance + language before first paint (no flash).
-      // Theme preference: "auto" (default) follows the operating system.
+      // Theme preference: a first-time visitor (nothing saved yet) gets
+      // LIGHT mode by default; "auto" follows the OS only when the
+      // visitor explicitly chose it in the appearance selector.
       (function () {
         try {
-          var pref = localStorage.getItem("kyva-theme") || "auto";
+          var pref = localStorage.getItem("kyva-theme") || "light";
           var dark = pref === "dark" || (pref === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches);
           document.documentElement.dataset.theme = dark ? "dark" : "light";
           var lang = localStorage.getItem("kyva-lang");

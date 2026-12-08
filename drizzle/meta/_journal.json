@@ -85,6 +85,13 @@
       "when": 1796687118484,
       "tag": "0012_admin_owner_only_lock_demo_accounts",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796694022096,
+      "tag": "0013_chat_public_key_e2ee",
+      "breakpoints": true
     }
   ]
 }

@@ -161,6 +161,24 @@ function assertPasswordStrength(pw: string, email: string) {
   if (local.length >= 4 && lower.includes(local)) {
     throw new Error("Tu contraseña no puede contener tu correo. Elige una distinta.");
   }
+  // Composition policy (owner-defined): a password is only approved
+  // when it mixes character classes — at least one lowercase letter,
+  // one uppercase letter, one number and one symbol — on top of the
+  // per-flow minimum length enforced by each action's schema (8 for
+  // registration / password change, 12 for the admin activation). The
+  // client shows the same checklist live, requirement by requirement.
+  if (!/[a-záéíóúñü]/.test(pw)) {
+    throw new Error("Tu contraseña necesita al menos una letra minúscula.");
+  }
+  if (!/[A-ZÁÉÍÓÚÑÜ]/.test(pw)) {
+    throw new Error("Tu contraseña necesita al menos una letra mayúscula.");
+  }
+  if (!/[0-9]/.test(pw)) {
+    throw new Error("Tu contraseña necesita al menos un número.");
+  }
+  if (!/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]/.test(pw)) {
+    throw new Error("Tu contraseña necesita al menos un símbolo (por ejemplo !, #, $ o %).");
+  }
 }
 
 // ---------- admin credential lockdown ----------
@@ -1265,6 +1283,9 @@ export const Actions = {
           accountType: args.accountType,
           phone: args.phone,
           location: args.location,
+          // First-time default appearance: light mode. The user can
+          // switch to dark or auto at any time; the choice then syncs.
+          themePref: "light",
         })
         .returning();
       ctx.invalidateQueries();
@@ -1532,6 +1553,83 @@ export const Actions = {
     },
   }),
 
+  changePassword: defineAction({
+    description: "Changes the signed-in account's password: verifies the current password, enforces the full composition policy (lowercase, uppercase, number, symbol, minimum length and the breach blocklist) and stores a fresh v3 PBKDF2 hash.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      currentPassword: z.string().min(1).max(72),
+      newPassword: z.string().min(8).max(72),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "change_password", 10, 60);
+      const rows = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
+      const u = rows[0];
+      if (!u) throw new Error("La cuenta ya no existe. Inicia sesión de nuevo.");
+      if (u.mustChangePassword) throw new Error(ADMIN_SETUP_REQUIRED_MSG);
+      const matched = await verifyPassword(args.currentPassword, u.passwordHash);
+      if (!matched) {
+        await logSecurityEvent(db, u.email, "login_fail");
+        throw new Error("Tu contraseña actual no es correcta.");
+      }
+      if (args.newPassword === args.currentPassword) {
+        throw new Error("La contraseña nueva debe ser distinta de la actual.");
+      }
+      assertPasswordStrength(args.newPassword, u.email);
+      await db
+        .update(schema.users)
+        .set({ passwordHash: await hashPassword(args.newPassword) })
+        .where(eq(schema.users.id, u.id));
+      await notify(db, u.id, "security", "La contraseña de tu cuenta KYVA se cambió correctamente.");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  chatKeyStatus: defineAction({
+    description: "Returns the account's published KYVA CONNECT end-to-end-encryption public key (empty until the user's device publishes one). Only the public key ever reaches the server.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({ publicKey: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
+      return { publicKey: rows[0]?.chatPublicKey ?? "" };
+    },
+  }),
+
+  publishChatKey: defineAction({
+    description: "Publishes the account's KYVA CONNECT E2EE public key (ECDH P-256 JWK) so conversation partners can derive the shared encryption key on their own devices. The private key is generated and stored only in the user's browser and is never sent.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      publicKey: z.string().trim().min(10).max(4096),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      // Shape check only: a P-256 public JWK. The server cannot (and
+      // must not) do anything with this beyond handing it to the two
+      // conversation participants.
+      let parsed: { kty?: string; crv?: string };
+      try {
+        parsed = JSON.parse(args.publicKey) as { kty?: string; crv?: string };
+      } catch {
+        throw new Error("Clave pública no válida.");
+      }
+      if (parsed.kty !== "EC" || parsed.crv !== "P-256") {
+        throw new Error("Clave pública no válida.");
+      }
+      await db
+        .update(schema.users)
+        .set({ chatPublicKey: args.publicKey })
+        .where(eq(schema.users.id, args.userId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
   verifyContact: defineAction({
     description: "Marks the account email or phone as verified (KYVA VERIFIED basic checks).",
     request: z.object({
@@ -1784,6 +1882,7 @@ export const Actions = {
             passwordHash: await hashPassword(randomToken(24)),
             accountType: "client",
             emailVerified: true,
+            themePref: "light",
           })
           .returning();
         u = created!;
@@ -2432,6 +2531,10 @@ export const Actions = {
           otherAvatarUrl: z.string(),
           otherHeadline: z.string(),
           lastMessage: z.string(),
+          // True when the newest message is E2EE ciphertext: the
+          // preview must never render (or leak) the raw ciphertext, so
+          // the client shows a lock label instead of a text preview.
+          lastEncrypted: z.boolean(),
           lastAt: z.string(),
           unread: z.number(),
           contractId: z.number().nullable(),
@@ -2462,7 +2565,8 @@ export const Actions = {
           otherName: other[0]?.name ?? "",
           otherAvatarUrl: other[0] ? await blobUrl(ctx, other[0].avatarBlobKey) : "",
           otherHeadline: prof[0]?.headline ?? "",
-          lastMessage: last?.body ?? "",
+          lastMessage: last && !last.body.startsWith("e2ee1:") ? last.body : "",
+          lastEncrypted: !!last && last.body.startsWith("e2ee1:"),
           lastAt: (last?.createdAt ?? c.createdAt).toISOString(),
           unread: msgs.filter((m) => m.senderId !== args.userId && m.readAt === null).length,
           contractId: c.contractId ?? null,
@@ -2493,6 +2597,11 @@ export const Actions = {
       otherName: z.string(),
       otherAvatarUrl: z.string(),
       otherId: z.number(),
+      // The other participant's E2EE public key (ECDH P-256 JWK JSON,
+      // empty until they publish one from their device). The client
+      // derives the conversation key locally; message bodies stored in
+      // the database are AES-GCM ciphertext the server cannot read.
+      peerPublicKey: z.string(),
       canSend: z.boolean(),
       needsPlan: z.string(),
       contractId: z.number().nullable(),
@@ -2546,6 +2655,7 @@ export const Actions = {
         otherName: other[0]?.name ?? "",
         otherAvatarUrl: other[0] ? await blobUrl(ctx, other[0].avatarBlobKey) : "",
         otherId,
+        peerPublicKey: other[0]?.chatPublicKey ?? "",
         canSend,
         needsPlan,
         contractId: conv.contractId ?? null,
@@ -2554,7 +2664,7 @@ export const Actions = {
   }),
 
   sendMessage: defineAction({
-    description: "Sends a KYVA CONNECT message. Requires the matching active membership or a paid contract on the conversation.",
+    description: "Sends a KYVA CONNECT message. Requires the matching active membership or a paid contract on the conversation. The body arrives already encrypted end-to-end by the sender's device (AES-GCM ciphertext, prefix e2ee1:) and is stored verbatim — the server cannot read it.",
     request: z.object({
       conversationId: z.number().int().positive(),
       senderId: z.number().int().positive(),

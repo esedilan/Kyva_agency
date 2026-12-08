@@ -29,7 +29,10 @@ export function loadThemePref(): ThemePref {
     const v = localStorage.getItem("kyva-theme");
     if (v === "light" || v === "dark" || v === "auto") return v;
   } catch { /* noop */ }
-  return "auto";
+  // First visit: the site opens in LIGHT mode by default. The visitor
+  // can switch to dark or automatic at any time; that choice is what
+  // gets stored and synced from then on.
+  return "light";
 }
 
 export function ThemeToggle({

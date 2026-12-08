@@ -5,7 +5,7 @@ import {
 BookOpen, Briefcase, Calculator, Camera, Compass, Flower2, Hammer, HeartPulse,
 Home, MapPin, Megaphone, PartyPopper, PenTool, Scale, Sparkles, Truck, Code2, Star,
 BadgeCheck, ShieldCheck, MailCheck, PhoneCall, FileCheck2, Check, CircleDashed,
-Crown, TriangleAlert, Building2, ChevronLeft, ChevronRight,
+Crown, TriangleAlert, Building2, ChevronLeft, ChevronRight, Eye, EyeOff,
 } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -42,15 +42,18 @@ export const fmtDateTime = (iso: string) =>
  * minimalist and professional signature for the header.
  */
 export function Logo({ light = false, compact = false, horizontal = false }: { light?: boolean; compact?: boolean; horizontal?: boolean }) {
-  const main = light ? "#ffffff" : "#163b5c";
-  const sub = light ? "rgba(255,255,255,0.6)" : "#8b949e";
+  // Theme-aware ink: navy on light mode, pure white on dark mode (the
+  // --logo-main / --logo-sub tokens flip with <html data-theme>). The
+  // `light` prop still forces the white cut for navy surfaces (footer).
+  const main = light ? "#ffffff" : "var(--logo-main)";
+  const sub = light ? "rgba(255,255,255,0.6)" : "var(--logo-sub)";
   if (horizontal) {
     // One-line cut for the site header: wordmark + hairline + AGENCY on
     // a single baseline, so the header stays one slim line at every
     // desktop width instead of stacking into two rows.
     return (
       <span className="inline-flex items-center gap-2.5 leading-none" aria-label="KYVA AGENCY">
-        <span className="text-[20px] font-extrabold tracking-[0.09em]" style={{ color: main }} aria-hidden="true">
+        <span className="logo-mark text-[20px] font-extrabold tracking-[0.09em]" style={{ color: main }} aria-hidden="true">
           KYV<span className="inline-block -translate-y-[1px]">Λ</span>
         </span>
         <span className="h-4 w-px shrink-0" style={{ background: sub }} aria-hidden="true" />
@@ -89,6 +92,99 @@ export function Kubi({ size = 96, className = "" }: { size?: number; className?:
       className={`rounded-full object-cover ${className}`}
       loading="lazy"
     />
+  );
+}
+
+/**
+ * Password composition policy — the exact mirror of the server rule in
+ * `assertPasswordStrength`: minimum length plus one lowercase, one
+ * uppercase, one number and one symbol. The checklist paints each
+ * requirement green the moment it is met, and forms only submit when
+ * `passwordMeetsPolicy` returns true (the server re-checks anyway).
+ */
+export function passwordChecks(pw: string, minLength: number): Array<{ key: string; label: string; ok: boolean }> {
+  return [
+    { key: "len", label: t(minLength >= 12 ? "pw.len12" : "pw.len8"), ok: pw.length >= minLength },
+    { key: "lower", label: t("pw.lower"), ok: /[a-záéíóúñü]/.test(pw) },
+    { key: "upper", label: t("pw.upper"), ok: /[A-ZÁÉÍÓÚÑÜ]/.test(pw) },
+    { key: "number", label: t("pw.number"), ok: /[0-9]/.test(pw) },
+    { key: "symbol", label: t("pw.symbol"), ok: /[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]/.test(pw) },
+  ];
+}
+
+export function passwordMeetsPolicy(pw: string, minLength: number): boolean {
+  return passwordChecks(pw, minLength).every((c) => c.ok);
+}
+
+export function PasswordChecklist({ password, minLength }: { password: string; minLength: number }) {
+  const checks = passwordChecks(password, minLength);
+  return (
+    <div className="rounded-xl bg-[var(--surface-2)] px-3.5 py-3" aria-live="polite">
+      <p className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("pw.title")}</p>
+      <ul className="mt-2 grid gap-1.5 sm:grid-cols-2">
+        {checks.map((c) => (
+          <li
+            key={c.key}
+            className={`flex items-center gap-2 text-xs font-bold transition-colors duration-300 ${c.ok ? "text-[var(--green)]" : "text-[var(--dim)]"}`}
+          >
+            {c.ok
+              ? <Check size={14} className="shrink-0" aria-hidden="true" />
+              : <CircleDashed size={14} className="shrink-0 opacity-60" aria-hidden="true" />}
+            {c.label}
+            <span className="sr-only">{c.ok ? "✓" : ""}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * Password input with the eye toggle: the user can reveal what they
+ * typed to verify it is right before submitting. Used by every
+ * password field in the app (sign-in, register, password change,
+ * admin activation, secret keys).
+ */
+export function PasswordField({
+  id,
+  value,
+  onChange,
+  autoComplete,
+  className = "",
+  placeholder,
+  fieldProps,
+}: {
+  id: string;
+  value: string;
+  onChange: (v: string) => void;
+  autoComplete?: string;
+  className?: string;
+  placeholder?: string;
+  fieldProps?: Record<string, unknown>;
+}) {
+  const [show, setShow] = useState(false);
+  return (
+    <div className="relative">
+      <input
+        id={id}
+        {...fieldProps}
+        type={show ? "text" : "password"}
+        autoComplete={autoComplete}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className={`${className} pr-11`}
+      />
+      <button
+        type="button"
+        onClick={() => setShow((s) => !s)}
+        aria-label={show ? t("auth.hidePw") : t("auth.showPw")}
+        aria-pressed={show}
+        className="absolute right-1.5 top-1/2 grid h-8 w-8 -translate-y-1/2 place-items-center rounded-full text-[var(--faint)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)] active:scale-90"
+      >
+        {show ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
+      </button>
+    </div>
   );
 }
 

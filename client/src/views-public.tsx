@@ -10,8 +10,8 @@ MapPin, Megaphone, MessageCircle, PlusCircle, Scale, Search, ShieldCheck, Slider
 import { api } from "./api";
 import type { Shell } from "./types";
 import {
-Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, Logo, availabilityInfo, modalityLabel,
-ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel,
+Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, Logo, PasswordChecklist, PasswordField, availabilityInfo, modalityLabel,
+ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel, passwordMeetsPolicy,
 VerifiedBadges, fmtDate, money, moneyShort, useParallax, type Profile
 } from "./ui";
 import { categoryImage, heroPros, kubiPoster, phone3d, shield3d } from "./catimg";
@@ -1029,7 +1029,7 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
           <p className="mt-1 max-w-2xl text-sm leading-relaxed text-[var(--dim)]">{t("explore.prosSub")}</p>
         </div>
       )}
-      <div className="sticky top-[var(--kyva-header-h,57px)] z-30 -mx-4 px-4 pb-3 pt-4">
+      <div className="explore-sticky sticky top-[var(--kyva-header-h,57px)] z-30 -mx-4 px-4 pb-4 pt-4">
         <div className="relative">
           <div className="glass-strong shine flex items-center gap-2 rounded-full p-2 pl-5">
             <Search className="shrink-0 text-[var(--accent)]" size={20} aria-hidden="true" />
@@ -1064,7 +1064,7 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
           )}
         </div>
 
-        <DragRail group label={t("explore.categories")} className="rail-pad-sm mt-3.5 gap-2">
+        <DragRail group label={t("explore.categories")} className="rail-chips mt-2 gap-2">
           <button
             type="button"
             onClick={() => setCategory("")}
@@ -1727,7 +1727,7 @@ export function RequestsBoard({ shell, initialCategory = "" }: { shell: Shell; i
         <label htmlFor="req-search" className="sr-only">Buscar solicitudes</label>
         <input id="req-search" {...FIELDS.listRequests.query} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar solicitudes por palabra clave…" className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold text-[var(--text)] outline-none placeholder:font-medium placeholder:text-[var(--faint)]" />
       </div>
-      <DragRail group label="Filtrar por categoría" className="rail-pad-sm mt-4 gap-2">
+      <DragRail group label="Filtrar por categoría" className="rail-chips mt-2 gap-2">
         <button type="button" onClick={() => setCategory("")} aria-pressed={category === ""} className={`shrink-0 rounded-full px-4 py-2 text-sm font-bold transition active:scale-95 ${category === "" ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}>Todas</button>
         {boot.data?.categories.map((c) => (
           <button key={c.id} type="button" onClick={() => setCategory(category === c.name ? "" : c.name)} aria-pressed={category === c.name} className={`inline-flex shrink-0 items-center gap-2 rounded-full py-1.5 pl-1.5 pr-4 text-sm font-bold transition active:scale-95 ${category === c.name ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}>
@@ -2506,7 +2506,7 @@ export function Login({ shell }: { shell: Shell }) {
         </div>
         <div>
           <label htmlFor="login-pass" className="text-sm font-bold text-[var(--text)]">{t("auth.password")}</label>
-          <input id="login-pass" {...FIELDS.login.password} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+          <PasswordField id="login-pass" fieldProps={FIELDS.login.password} autoComplete="current-password" value={password} onChange={setPassword} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
         </div>
         {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
         <button type="submit" disabled={login.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90">
@@ -2559,6 +2559,7 @@ export function AdminLogin({ shell }: { shell: Shell }) {
           onSubmit={(e) => {
             e.preventDefault();
             if (newPw.length < 12) { setError(t("adminlogin.pwShort")); return; }
+            if (!passwordMeetsPolicy(newPw, 12)) { setError(t("pw.notMet")); return; }
             if (newPw !== newPw2) { setError(t("adminlogin.pwMismatch")); return; }
             setError("");
             activate.mutate();
@@ -2573,11 +2574,12 @@ export function AdminLogin({ shell }: { shell: Shell }) {
           </div>
           <div>
             <label htmlFor="admin-newpw" className={labelCls}>{t("adminlogin.newPw")}</label>
-            <input id="admin-newpw" {...FIELDS.adminActivate.newPassword} type="password" autoComplete="new-password" value={newPw} onChange={(e) => setNewPw(e.target.value)} className={inputCls} />
+            <PasswordField id="admin-newpw" fieldProps={FIELDS.adminActivate.newPassword} autoComplete="new-password" value={newPw} onChange={setNewPw} className={inputCls} />
           </div>
+          <PasswordChecklist password={newPw} minLength={12} />
           <div>
             <label htmlFor="admin-newpw2" className={labelCls}>{t("adminlogin.newPw2")}</label>
-            <input id="admin-newpw2" type="password" autoComplete="new-password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)} className={inputCls} />
+            <PasswordField id="admin-newpw2" autoComplete="new-password" value={newPw2} onChange={setNewPw2} className={inputCls} />
           </div>
           {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
           <button type="submit" disabled={activate.isPending} className="rounded-xl bg-[var(--navy)] py-3 text-sm font-bold text-white transition hover:opacity-90">
@@ -2595,7 +2597,7 @@ export function AdminLogin({ shell }: { shell: Shell }) {
           </div>
           <div>
             <label htmlFor="admin-password" className={labelCls}>{t("auth.password")}</label>
-            <input id="admin-password" {...FIELDS.adminLogin.password} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className={inputCls} />
+            <PasswordField id="admin-password" fieldProps={FIELDS.adminLogin.password} autoComplete="current-password" value={password} onChange={setPassword} className={inputCls} />
           </div>
           {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
           <button type="submit" disabled={signIn.isPending} className="rounded-xl bg-[var(--navy)] py-3 text-sm font-bold text-white transition hover:opacity-90">
@@ -2658,8 +2660,12 @@ export function Register({ shell }: { shell: Shell }) {
         onSubmit={(e) => {
           e.preventDefault();
           if (!accepted) { setError("Para continuar acepta los términos y el aviso de privacidad."); return; }
-          if (form.name.trim().length < 2 || !form.email.includes("@") || form.password.length < 8) {
-            setError("Revisa tus datos: nombre, un correo válido y una contraseña de al menos 8 caracteres.");
+          if (form.name.trim().length < 2 || !form.email.includes("@")) {
+            setError("Revisa tus datos: nombre y un correo válido.");
+            return;
+          }
+          if (!passwordMeetsPolicy(form.password, 8)) {
+            setError(t("pw.notMet"));
             return;
           }
           register.mutate();
@@ -2680,8 +2686,9 @@ export function Register({ shell }: { shell: Shell }) {
         </div>
         <div>
           <label htmlFor="reg-pass" className="text-sm font-bold text-[var(--text)]">Contraseña</label>
-          <input id="reg-pass" {...FIELDS.register.password} type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} className={inputCls} autoComplete="new-password" />
+          <PasswordField id="reg-pass" fieldProps={FIELDS.register.password} value={form.password} onChange={(v) => setForm({ ...form, password: v })} className={inputCls} autoComplete="new-password" />
         </div>
+        <PasswordChecklist password={form.password} minLength={8} />
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
             <label htmlFor="reg-phone" className="text-sm font-bold text-[var(--text)]">Teléfono (opcional)</label>

@@ -35,9 +35,17 @@ export const users = sqliteTable("users", {
     .notNull()
     .default(false),
   // Appearance + language preferences (synced across devices when signed in).
+  // New accounts start in LIGHT mode: the site's default for a first-time
+  // visitor is light; "auto" only applies when the user picks it.
   themePref: text("theme_pref", { enum: ["auto", "light", "dark"] })
     .notNull()
-    .default("auto"),
+    .default("light"),
+  // KYVA CONNECT end-to-end encryption: the account's PUBLIC key (ECDH
+  // P-256, JWK JSON). The matching private key never leaves the user's
+  // device — it is generated and kept in the browser — so the server
+  // only ever stores ciphertext plus this public key and cannot read
+  // message bodies.
+  chatPublicKey: text("chat_public_key").notNull().default(""),
   langPref: text("lang_pref", { enum: ["es", "en"] })
     .notNull()
     .default("es"),

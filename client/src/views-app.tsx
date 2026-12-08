@@ -6,16 +6,17 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Bell, Briefcase, CalendarClock, Camera, Check, CreditCard, Crown, FileCheck2,
-HandHeart, Heart, ImagePlus, Landmark, MessageCircle, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
+HandHeart, Heart, ImagePlus, Landmark, Lock, MessageCircle, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import type { Shell } from "./types";
 import {
-Avatar, Chip, EmptyState, FIELDS, RatingSummary, Stars, VerifiedBadges,
+Avatar, Chip, EmptyState, FIELDS, PasswordChecklist, PasswordField, RatingSummary, Stars, VerifiedBadges,
 contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort,
-proposalStatus, urgencyLabel,
+passwordMeetsPolicy, proposalStatus, urgencyLabel,
 } from "./ui";
+import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody } from "./e2ee";
 import { t } from "./i18n";
 import { LanguageToggle, ThemeToggle } from "./appearance";
 
@@ -1032,23 +1033,79 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     }
   }, [conversationId]);
 
+  // ---- End-to-end encryption state ----
+  // The conversation key is derived on THIS device from my private key
+  // (browser-only) and the other participant's published public key.
+  // Without a derived key nothing can be sent: no message ever leaves
+  // this device unencrypted.
+  const [convKey, setConvKey] = useState<CryptoKey | null>(null);
+  const [keyReady, setKeyReady] = useState(false);
+  const peerPublicKey = thread.data?.peerPublicKey ?? "";
+  useEffect(() => {
+    let cancelled = false;
+    setConvKey(null);
+    setKeyReady(false);
+    if (active === null) return;
+    (async () => {
+      await ensureChatKeys(userId).catch(() => { /* retried later */ });
+      if (!peerPublicKey) {
+        if (!cancelled) setKeyReady(true);
+        return;
+      }
+      const k = await deriveConversationKey(userId, peerPublicKey, active).catch(() => null);
+      if (!cancelled) {
+        setConvKey(k);
+        setKeyReady(true);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [active, peerPublicKey, userId]);
+
+  // Display messages: ciphertext bodies are decrypted locally; legacy
+  // pre-encryption messages (stored as plain text) render as-is; a
+  // body this device cannot decrypt shows an explicit placeholder.
+  type DisplayMsg = { id: number; senderId: number; body: string; mine: boolean; read: boolean; createdAt: string; undecryptable: boolean };
+  const [displayMessages, setDisplayMessages] = useState<DisplayMsg[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    const msgs = thread.data?.messages ?? [];
+    (async () => {
+      const out: DisplayMsg[] = [];
+      for (const m of msgs) {
+        if (isEncryptedBody(m.body)) {
+          const plain = convKey ? await decryptBody(convKey, m.body) : null;
+          out.push({ id: m.id, senderId: m.senderId, body: plain ?? "", mine: m.mine, read: m.read, createdAt: m.createdAt, undecryptable: plain === null });
+        } else {
+          out.push({ id: m.id, senderId: m.senderId, body: m.body, mine: m.mine, read: m.read, createdAt: m.createdAt, undecryptable: false });
+        }
+      }
+      if (!cancelled) setDisplayMessages(out);
+    })();
+    return () => { cancelled = true; };
+  }, [thread.data, convKey]);
+
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [thread.data?.messages.length, threadOpen]);
+  }, [displayMessages.length, threadOpen]);
 
   type ThreadData = ApiResponse<typeof api, "getMessages">;
   const send = useMutation({
-    mutationFn: async () => await api.sendMessage({ conversationId: active!, senderId: userId, body: draft }),
+    mutationFn: async (text: string) => {
+      // Encrypt BEFORE anything leaves the device: the server only
+      // ever receives and stores the AES-GCM ciphertext.
+      const cipher = await encryptBody(convKey!, text);
+      return await api.sendMessage({ conversationId: active!, senderId: userId, body: cipher });
+    },
     // Optimistic send: the bubble appears the instant the user hits
     // send (marked "Enviado"), the composer clears immediately, and if
     // the server rejects it the thread rolls back and the text returns
     // to the composer — the conversation feels live, never laggy.
-    onMutate: async () => {
+    onMutate: async (text: string) => {
       const key = ["messages", active, userId];
       await qc.cancelQueries({ queryKey: key });
       const prev = qc.getQueryData<ThreadData>(key);
-      const body = draft;
+      const body = text;
       setDraft("");
       if (prev && active !== null) {
         qc.setQueryData<ThreadData>(key, {
@@ -1074,9 +1131,9 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!draft.trim() || active === null) return;
+    if (!draft.trim() || active === null || !convKey) return;
     setNotice("");
-    send.mutate();
+    send.mutate(draft.trim());
   };
 
   const openThread = (id: number) => {
@@ -1089,7 +1146,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   return (
     <div className="mx-auto max-w-6xl px-0 sm:px-4 sm:py-8">
       <div className={`px-4 pt-5 sm:px-0 sm:pt-0 ${threadOpen ? "hidden lg:block" : ""}`}>
-        <PageTitle title="KYVA CONNECT" sub="Mensajería privada entre clientes y profesionales. Los mensajes nuevos llegan en vivo y también como notificación." />
+        <PageTitle title="KYVA CONNECT" sub="Mensajería privada entre clientes y profesionales, con cifrado de extremo a extremo: solo los dos participantes pueden leer los mensajes. Los mensajes nuevos llegan en vivo y también como notificación." />
       </div>
       {convs.data && convs.data.conversations.length === 0 && (
         <div className="mt-6 px-4 sm:px-0"><EmptyState title="Sin conversaciones todavía" body="Abre un perfil y toca «Iniciar conversación», o acepta una propuesta: la conversación se crea automáticamente con la contratación.">
@@ -1120,7 +1177,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       <span className="truncate text-sm font-extrabold text-[var(--text)]">{c.otherName}</span>
                       <span className="shrink-0 text-[10px] font-semibold text-[var(--faint)]">{new Date(c.lastAt).toLocaleDateString("es-MX", { day: "numeric", month: "short" })}</span>
                     </span>
-                    <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>{c.lastMessage || c.otherHeadline || "Conversación iniciada"}</span>
+                    <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>{c.lastEncrypted ? (<span className="inline-flex items-center gap-1"><Lock size={11} aria-hidden="true" /> {t("chat.encryptedPreview")}</span>) : (c.lastMessage || c.otherHeadline || "Conversación iniciada")}</span>
                   </span>
                 </button>
               </li>
@@ -1148,6 +1205,9 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   </span>
                   {thread.data?.contractId ? "Conversación de una contratación" : "KYVA CONNECT"} · En vivo
                 </p>
+                <p className="mt-0.5 flex items-center gap-1 text-[11px] font-bold text-[#9fe8c9]">
+                  <Lock size={11} aria-hidden="true" /> {t("chat.e2ee")}
+                </p>
               </div>
               {thread.data?.contractId && (
                 <button type="button" onClick={() => shell.go({ name: "contracts" })} className="shrink-0 rounded-full bg-white/15 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-white/25">Ver contratación</button>
@@ -1159,13 +1219,17 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
               className="flex-1 space-y-2 overflow-y-auto px-3.5 py-4 sm:px-5"
               style={{ background: "radial-gradient(rgba(36,107,253,0.07) 1px, transparent 1.2px)", backgroundSize: "22px 22px", backgroundColor: "var(--bg)" }}
             >
+              <div className="mx-auto flex max-w-md items-start gap-2 rounded-2xl bg-[var(--accent-soft)] px-3.5 py-2.5" role="note">
+                <Lock size={14} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                <p className="text-[11px] font-semibold leading-relaxed text-[var(--accent-strong)]">{t("chat.e2eeNote")}</p>
+              </div>
               {thread.isPending && <p className="text-sm text-[var(--dim)]">Cargando mensajes…</p>}
-              {thread.data?.messages.length === 0 && (
+              {thread.data && displayMessages.length === 0 && (
                 <div className="grid h-full place-items-center">
                   <p className="max-w-[240px] text-center text-sm leading-relaxed text-[var(--faint)]">Todavía no hay mensajes. Escribe el primero y la otra parte recibirá una notificación al instante.</p>
                 </div>
               )}
-              {thread.data?.messages.map((m) => (
+              {displayMessages.map((m) => (
                 <div key={m.id} className={`msg-in flex ${m.mine ? "justify-end" : "justify-start"}`}>
                   <div
                     className={`max-w-[82%] px-3.5 py-2.5 shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
@@ -1175,7 +1239,13 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                     }`}
                     style={m.mine ? { background: "linear-gradient(135deg, var(--accent), #1d4e79)" } : undefined}
                   >
-                    <p className="whitespace-pre-line text-sm leading-relaxed">{m.body}</p>
+                    {m.undecryptable ? (
+                      <p className="flex items-center gap-1.5 text-sm italic leading-relaxed opacity-80">
+                        <Lock size={13} className="shrink-0" aria-hidden="true" /> {t("chat.undecryptable")}
+                      </p>
+                    ) : (
+                      <p className="whitespace-pre-line text-sm leading-relaxed">{m.body}</p>
+                    )}
                     <p className={`mt-1 text-right text-[10px] font-semibold ${m.mine ? "text-white/70" : "text-[var(--faint)]"}`}>
                       {new Date(m.createdAt).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" })}
                       {m.mine && (m.read ? " · Leído" : " · Enviado")}
@@ -1192,6 +1262,13 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   <p className="mt-0.5 text-sm text-[var(--dim)]">$50 MXN al mes. Leer la conversación siempre es gratis; la membresía desbloquea escribir y responder.</p>
                   <button type="button" onClick={() => shell.go({ name: "plans" })} className="mt-2.5 rounded-lg bg-[var(--navy)] px-4 py-2 text-sm font-bold text-white">Activar mi membresía</button>
                 </div>
+              ) : thread.data && keyReady && !convKey ? (
+                <div className="rounded-2xl bg-[var(--accent-soft)] px-4 py-3.5" role="status">
+                  <p className="flex items-center gap-1.5 text-sm font-bold text-[var(--text)]">
+                    <Lock size={14} className="shrink-0 text-[var(--accent)]" aria-hidden="true" /> {t("chat.e2ee")}
+                  </p>
+                  <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{t("chat.e2eePending")}</p>
+                </div>
               ) : (
                 <form onSubmit={submit} className="flex items-end gap-2">
                   <label htmlFor="chat-input" className="sr-only">Escribe un mensaje</label>
@@ -1203,7 +1280,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                     placeholder="Escribe un mensaje…"
                     className="min-w-0 flex-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-4.5 py-3 text-sm text-[var(--text)] shadow-inner outline-none transition focus:border-[var(--accent)]"
                   />
-                  <button type="submit" disabled={send.isPending || !draft.trim()} className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-white shadow-[0_10px_22px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-90 disabled:opacity-40" style={{ background: "linear-gradient(135deg, var(--accent), #1d4e79)" }} aria-label="Enviar mensaje">
+                  <button type="submit" disabled={send.isPending || !draft.trim() || !convKey} className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-white shadow-[0_10px_22px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-90 disabled:opacity-40" style={{ background: "linear-gradient(135deg, var(--accent), #1d4e79)" }} aria-label="Enviar mensaje">
                     <Send size={18} aria-hidden="true" />
                   </button>
                 </form>
@@ -2211,6 +2288,21 @@ export function Account({ shell }: { shell: Shell }) {
     onSuccess: () => { setNotice("Datos actualizados."); qc.invalidateQueries(); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar."),
   });
+  const [pw, setPw] = useState({ current: "", next: "", confirm: "" });
+  const [pwNotice, setPwNotice] = useState("");
+  const [pwError, setPwError] = useState("");
+  const changePw = useMutation({
+    mutationFn: async () => await api.changePassword({ userId, currentPassword: pw.current, newPassword: pw.next }),
+    onSuccess: () => {
+      setPw({ current: "", next: "", confirm: "" });
+      setPwError("");
+      setPwNotice(t("account.pwChanged"));
+    },
+    onError: (e) => {
+      setPwNotice("");
+      setPwError(e instanceof Error ? e.message : "No se pudo cambiar la contraseña.");
+    },
+  });
   return (
     <div className="mx-auto max-w-2xl px-4 py-8">
       <PageTitle title="Mi cuenta" sub="Tus datos de contacto y preferencias de la cuenta." />
@@ -2253,6 +2345,43 @@ export function Account({ shell }: { shell: Shell }) {
           <span className="text-sm font-bold text-[var(--text)]">{t("lang.label")}</span>
           <LanguageToggle value={shell.lang} onChange={shell.setLang} />
         </div>
+      </section>
+
+      <section aria-labelledby="changepw-h" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+        <h2 id="changepw-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+          <Lock size={18} className="text-[var(--accent)]" aria-hidden="true" /> {t("account.changePwTitle")}
+        </h2>
+        <p className="mt-1 text-sm text-[var(--dim)]">{t("account.changePwBody")}</p>
+        <form
+          className="mt-4 grid gap-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setPwNotice("");
+            if (!passwordMeetsPolicy(pw.next, 8)) { setPwError(t("pw.notMet")); return; }
+            if (pw.next !== pw.confirm) { setPwError(t("account.pwMismatch")); return; }
+            setPwError("");
+            changePw.mutate();
+          }}
+        >
+          <div>
+            <label htmlFor="acc-pw-current" className={labelCls}>{t("account.currentPw")}</label>
+            <PasswordField id="acc-pw-current" fieldProps={FIELDS.changePassword.currentPassword} autoComplete="current-password" value={pw.current} onChange={(v) => setPw({ ...pw, current: v })} className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="acc-pw-new" className={labelCls}>{t("account.newPw")}</label>
+            <PasswordField id="acc-pw-new" fieldProps={FIELDS.changePassword.newPassword} autoComplete="new-password" value={pw.next} onChange={(v) => setPw({ ...pw, next: v })} className={inputCls} />
+          </div>
+          <PasswordChecklist password={pw.next} minLength={8} />
+          <div>
+            <label htmlFor="acc-pw-confirm" className={labelCls}>{t("account.confirmPw")}</label>
+            <PasswordField id="acc-pw-confirm" autoComplete="new-password" value={pw.confirm} onChange={(v) => setPw({ ...pw, confirm: v })} className={inputCls} />
+          </div>
+          {pwError && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{pwError}</p>}
+          {pwNotice && <p className="rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--green)]" role="status">{pwNotice}</p>}
+          <button type="submit" disabled={changePw.isPending || !pw.current} className="justify-self-start rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50">
+            {changePw.isPending ? t("account.changePwSaving") : t("account.changePwBtn")}
+          </button>
+        </form>
       </section>
     </div>
   );
@@ -2363,13 +2492,12 @@ function AdminGooglePanel({ adminId }: { adminId: number }) {
         </div>
         <div>
           <label className={labelCls} htmlFor="google-client-secret">{t("google.clientSecret")}</label>
-          <input
+          <PasswordField
             id="google-client-secret"
             className={inputCls}
-            {...FIELDS.adminSetGoogleAuth.clientSecret}
-            type="password"
+            fieldProps={FIELDS.adminSetGoogleAuth.clientSecret}
             value={clientSecret}
-            onChange={(e) => setClientSecret(e.target.value)}
+            onChange={setClientSecret}
             placeholder="GOCSPX-…"
             autoComplete="off"
           />

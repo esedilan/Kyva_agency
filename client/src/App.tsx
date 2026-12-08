@@ -27,16 +27,58 @@ Membership, MyPayments, Notifications, ProfileEdit, PublishRequest,
 Verification, WalletView,
 } from "./views-app";
 import { AiMatch } from "./views-new";
-import { kubi } from "./catimg";
+import { kyvaLogo } from "./catimg";
+import { ensureChatKeys } from "./e2ee";
 
 const STORAGE_KEY = "kyva-user-id";
 const SPLASH_KEY = "kyva-splash-seen";
 
+// The page's REAL scroller is the SDK root element: the shell styles
+// make `[data-generated-space-root]` a fixed, `overflow: auto` box, so
+// the window itself never scrolls and `window.scrollTo` is a no-op —
+// that mismatch was the whole "click leaves me at the bottom" bug.
+// Every scroll-to-top in the app goes through these two helpers, which
+// jump the root scroller (and the window too, as a harmless fallback
+// for any host that renders the app in plain document flow).
+function scrollRootEl(): HTMLElement | null {
+  return document.querySelector<HTMLElement>("[data-generated-space-root]");
+}
+function scrollToTop() {
+  const el = scrollRootEl();
+  if (el) {
+    el.scrollTo({ top: 0, left: 0, behavior: "instant" as ScrollBehavior });
+    // Belt and braces: some engines ignore scrollTo on the fixed root
+    // while a frame is pending; assigning the property always lands.
+    el.scrollTop = 0;
+    el.scrollLeft = 0;
+  }
+  window.scrollTo({ top: 0, left: 0, behavior: "instant" as ScrollBehavior });
+  if (document.documentElement) document.documentElement.scrollTop = 0;
+  if (document.body) document.body.scrollTop = 0;
+}
+
 /**
- * First-visit splash: KUBI + the KYVA logotype assembling letter by letter
- * over a loading bar. Shows once per browser session (the first entry to
- * the site), dismisses itself, and can be tapped away. Reduced-motion
- * visitors get a near-instant fade.
+ * Forces the new screen to the very top, repeatedly: immediately, on
+ * the next frame, and on a short ladder of timers. Content that
+ * streams in after the swap (query results, images) can re-anchor or
+ * re-clamp the scroll in some engines; the ladder guarantees the LAST
+ * word is always "top", which is what the previous single-shot fixes
+ * lacked on the production deployment.
+ */
+function scheduleScrollTop() {
+  scrollToTop();
+  requestAnimationFrame(() => scrollToTop());
+  window.setTimeout(scrollToTop, 60);
+  window.setTimeout(scrollToTop, 180);
+  window.setTimeout(scrollToTop, 420);
+}
+
+/**
+ * First-visit splash: the official KYVA K logo staged with an orbiting
+ * light ring and a sweeping sheen, over the logotype assembling letter
+ * by letter and a loading bar. Shows once per browser session (the
+ * first entry to the site), dismisses itself, and can be tapped away.
+ * Reduced-motion visitors get a near-instant fade.
  */
 function Splash({ leaving, onDismiss }: { leaving: boolean; onDismiss: () => void }) {
   return (
@@ -51,14 +93,21 @@ function Splash({ leaving, onDismiss }: { leaving: boolean; onDismiss: () => voi
       onClick={onDismiss}
     >
       <div className="flex flex-col items-center px-6 text-center">
-        <div className="splash-kubi relative">
-          <span className="spin-slow absolute -inset-3 rounded-full border border-dashed border-[var(--accent)]/40" aria-hidden="true" />
-          <img
-            src={kubi}
-            alt=""
-            aria-hidden="true"
-            className="kyva-float h-28 w-28 rounded-full object-cover shadow-[0_24px_48px_rgba(22,59,92,0.35)] ring-4 ring-white/50"
-          />
+        {/* The brand mark stages the loader now (no mascot): the
+            official K logo tile settles out of a blur while a conic
+            light ring orbits it and a sheen sweeps the tile in a loop. */}
+        <div className="splash-logo relative">
+          <span className="splash-ring absolute -inset-3 rounded-full opacity-70" aria-hidden="true" />
+          <span className="spin-slow absolute -inset-3 rounded-full border border-dashed border-[var(--accent)]/35" aria-hidden="true" />
+          <span className="relative block h-28 w-28 overflow-hidden rounded-[26px] shadow-[0_24px_48px_rgba(22,59,92,0.4)] ring-4 ring-white/50">
+            <img
+              src={kyvaLogo}
+              alt=""
+              aria-hidden="true"
+              className="h-full w-full object-cover"
+            />
+            <span className="splash-tile-sheen absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/35 to-transparent" aria-hidden="true" />
+          </span>
         </div>
         <p className="mt-7 text-[42px] font-extrabold leading-none tracking-[0.06em] text-[var(--text)]" aria-hidden="true">
           {["K", "Y", "V", "Λ"].map((ch, i) => (
@@ -288,7 +337,9 @@ export function App() {
     const onScroll = () => {
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
-        const el = document.documentElement;
+        // Read the real scroller (the fixed SDK root), not the
+        // document: the window never scrolls in this shell.
+        const el = scrollRootEl() ?? document.documentElement;
         const max = el.scrollHeight - el.clientHeight;
         const pct = max > 0 ? Math.min(1, Math.max(0, el.scrollTop / max)) : 0;
         if (progressRef.current) {
@@ -298,6 +349,8 @@ export function App() {
       });
     };
     onScroll();
+    // Element scroll events bubble, so the window listener hears the
+    // root scroller too; the resize listener covers viewport changes.
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", onScroll);
     return () => {
@@ -385,6 +438,18 @@ export function App() {
     }
   }, [user]);
 
+  // KYVA CONNECT end-to-end encryption: as soon as a session exists,
+  // this device creates (once) its ECDH key pair and publishes the
+  // PUBLIC key, so any conversation partner can encrypt to this user.
+  // The private key never leaves this browser. Fire-and-forget: a
+  // failure is retried when the chat itself opens.
+  const e2eePublishedFor = useRef(0);
+  useEffect(() => {
+    if (!user || e2eePublishedFor.current === user.id) return;
+    e2eePublishedFor.current = user.id;
+    ensureChatKeys(user.id).catch(() => { /* retried on chat open */ });
+  }, [user]);
+
   // "Auto" appearance follows live OS changes.
   useEffect(() => {
     if (theme !== "auto") return;
@@ -422,32 +487,35 @@ export function App() {
   );
 
   const go = useCallback((r: Route) => {
-    const apply = () => {
+    // NO view transition on navigation anymore: Chrome's transition
+    // machinery restores the pre-transition scroll position when it
+    // finishes, which is exactly what kept landing readers mid-page
+    // on the production deployment even with a scroll inside the
+    // callback. Navigation is now a plain synchronous swap plus the
+    // forced scroll ladder — the new screen ALWAYS opens at its top,
+    // with its first information visible.
+    flushSync(() => {
       setRoute(r);
       setMenuOpen(false);
-      // Land at the TOP of the new screen, always: the scroll happens
-      // synchronously with the route change (not in a later frame the
-      // view transition could outrun), and the route effect below
-      // repeats it after the new screen has painted.
-      window.scrollTo({ top: 0, left: 0, behavior: "instant" as ScrollBehavior });
-    };
-    const doc = document as Document & {
-      startViewTransition?: (cb: () => void) => unknown;
-    };
-    if (
-      typeof doc.startViewTransition === "function" &&
-      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    ) {
-      doc.startViewTransition(() => flushSync(apply));
-    } else {
-      apply();
-    }
+      scrollToTop();
+    });
+    scheduleScrollTop();
+  }, []);
+
+  // The browser must never restore a previous scroll position for this
+  // app: every screen is reached through `go`, and `go` owns the top.
+  useEffect(() => {
+    try {
+      window.history.scrollRestoration = "manual";
+    } catch { /* older engines: the ladder below still applies */ }
   }, []);
 
   // Every route change starts at the top of the new screen — including
-  // the ones that bypass `go` (sign-out, admin door, Google return).
+  // the ones that bypass `go` (sign-out, admin door, Google return) —
+  // and the ladder repeats the jump while the new screen's content
+  // streams in, so nothing can leave the reader mid-page.
   useEffect(() => {
-    window.scrollTo({ top: 0, left: 0 });
+    scheduleScrollTop();
   }, [route]);
 
   // Role switching under the per-role membership rule: leaving a role
@@ -560,7 +628,7 @@ export function App() {
         (session.data?.subscriptions ?? []).some(
           (s) => s.plan === plan && s.status === "active" && new Date(s.currentPeriodEnd).getTime() > Date.now(),
         ),
-      top: () => window.scrollTo({ top: 0, left: 0, behavior: "instant" as ScrollBehavior }),
+      top: () => scrollToTop(),
       theme,
       setTheme,
       lang,
@@ -682,7 +750,7 @@ export function App() {
             purely visual (deeper glass, shadow, accent hairline): the
             height never changes, so nothing below it ever jumps. */}
         <div className="header-inner mx-auto flex max-w-7xl flex-nowrap items-center gap-2 px-4 py-2">
-          <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="shrink-0 rounded-lg px-1 py-1.5 transition hover:bg-[var(--surface-2)]">
+          <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="logo-live shrink-0 rounded-lg px-1 py-1.5 transition duration-300 hover:bg-[var(--surface-2)] hover:scale-[1.045] active:scale-95">
             <Logo horizontal />
           </button>
           <nav className="ml-1 hidden flex-nowrap items-center gap-0.5 lg:flex" aria-label={t("nav.main")}>

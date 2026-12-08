@@ -52,6 +52,9 @@
   --red: #c0392b;
   --red-soft: #fae9e7;
   --radius: 14px;
+  /* Brand wordmark ink: deep navy on light mode. */
+  --logo-main: #163b5c;
+  --logo-sub: #8b949e;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-2);
   --space-muted: var(--dim);
@@ -61,6 +64,9 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
+  /* In dark mode the brand wordmark turns white, per the brand rule. */
+  --logo-main: #ffffff;
+  --logo-sub: rgba(255, 255, 255, 0.62);
   --bg: #090b0f;
   --surface: #151820;
   --surface-2: #1d222c;
@@ -88,6 +94,17 @@ body, .glass, .glass-strong, header, footer, input, select, textarea, button {
 
 html {
   font-family: var(--font-sans);
+  /* Scroll anchoring OFF: Chrome's anchor adjustment was silently
+     undoing the scroll-to-top on route changes — as the new screen's
+     content streamed in, the browser kept "the same content" in view
+     and dragged the reader back down the page. Navigation always
+     lands at the top; nothing may re-anchor it afterwards. */
+  overflow-anchor: none;
+}
+/* Same rule on the shell's real scroll container (the fixed SDK root),
+   so streamed-in content can never drag the reader back down either. */
+[data-generated-space-root] {
+  overflow-anchor: none;
 }
 
 body {
@@ -662,6 +679,91 @@ body {
   transition: transform 0.8s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.5s ease;
 }
 
+/* ---- Living header logo ----
+   The wordmark is alive: a soft accent glow breathes behind the KYVΛ
+   mark and a light sheen sweeps across the letters in a slow loop,
+   while the whole mark settles with a barely-there float. Hovering (or
+   focusing) the header button lifts it a touch — it reacts. In dark
+   mode the ink itself is white (the --logo-main token), and the glow
+   reads as a halo on the dark glass. */
+@keyframes kyva-logo-glow {
+  0%, 100% { filter: drop-shadow(0 0 0 rgba(36, 107, 253, 0)); }
+  50% { filter: drop-shadow(0 0 7px rgba(36, 107, 253, 0.5)); }
+}
+@keyframes kyva-logo-sheen {
+  0%, 55% { transform: translateX(-130%) skewX(-18deg); }
+  85%, 100% { transform: translateX(240%) skewX(-18deg); }
+}
+.logo-live {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+.logo-live .logo-mark {
+  display: inline-block;
+  animation: kyva-logo-glow 3.8s ease-in-out infinite;
+  will-change: filter;
+}
+.logo-live::after {
+  content: "";
+  position: absolute;
+  top: -20%;
+  bottom: -20%;
+  left: 0;
+  width: 34%;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(120, 170, 255, 0.28), transparent);
+  animation: kyva-logo-sheen 4.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* ---- Splash loader: the K brand mark, staged ----
+   The loader no longer uses the mascot: the official K logo tile
+   arrives with a blur-settle, a conic light ring rotates around it in
+   a loop, and a sheen keeps sweeping the tile while the bar loads. */
+@keyframes kyva-splash-logo {
+  0% { opacity: 0; transform: translateY(26px) scale(0.86); filter: blur(10px); }
+  55% { opacity: 1; filter: blur(0); }
+  100% { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+.splash-logo {
+  animation: kyva-splash-logo 0.9s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes kyva-splash-ring {
+  to { transform: rotate(360deg); }
+}
+.splash-ring {
+  background: conic-gradient(from 0deg, transparent 0deg, var(--accent) 70deg, transparent 150deg, rgba(32, 164, 122, 0.7) 230deg, transparent 310deg);
+  animation: kyva-splash-ring 2.8s linear infinite;
+  will-change: transform;
+}
+@keyframes kyva-splash-tile-sheen {
+  0% { transform: translateX(-130%) skewX(-16deg); }
+  60%, 100% { transform: translateX(260%) skewX(-16deg); }
+}
+.splash-tile-sheen {
+  animation: kyva-splash-tile-sheen 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* ---- Explore sticky deck: search + categories, never overlapping ----
+   The sticky deck carries its own frosted backdrop so the page never
+   shows through the gap between the search pill and the category rail,
+   and the rail gets REAL vertical padding (room for the chips' full
+   shadows) with NO negative margins pulling it up under the pill —
+   that negative pull was the overlap in the owner's screenshot, and
+   the clipped shadows were the rail's missing shadow room. */
+.explore-sticky {
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  backdrop-filter: blur(18px) saturate(1.6);
+}
+.rail-chips {
+  padding-top: 12px;
+  padding-bottom: 18px;
+  padding-left: 2px;
+  padding-right: 2px;
+}
+
 /* ---- KYVA CONNECT immersive chat ---- */
 /* Message bubbles arrive with a small rise + settle. */
 @keyframes kyva-msg-in {
@@ -764,6 +866,7 @@ body {
   .spin-slow { animation: none; }
   .shimmer { animation: none; }
   .splash-letter, .splash-kubi, .splash-bar, .splash-fade, .cine-img, .blur-in, .price-pop, .panel-in, .dot-ring, .bar-in, .type-caret { animation: none; }
+  .splash-logo, .splash-ring, .splash-tile-sheen, .logo-live .logo-mark, .logo-live::after { animation: none; }
   .splash { transition: none; }
   .site-header, .header-inner, .header-logo, .header-accent { transition: none; }
   ::view-transition-old(root), ::view-transition-new(root), ::view-transition-group(*) { animation: none; }
