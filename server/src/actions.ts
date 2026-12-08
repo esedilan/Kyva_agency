@@ -8388,6 +8388,30 @@ export const Actions = {
     },
   }),
 
+  getSuccessStory: defineAction({
+    description: "One success case for its detail page (the mini landing page of the case): full text, topic, provider, document and live view/like counters. Published cases are public; a non-published case is only returned to its owner or to KYVA ADMIN.",
+    request: z.object({
+      storyId: z.number().int().positive(),
+      viewerId: z.number().int().min(0).default(0),
+    }),
+    response: z.object({ story: storyShape.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      await seedSuccessStories(db);
+      const row = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.storyId)).limit(1))[0];
+      if (!row) return { story: null };
+      if (row.status !== "published") {
+        const viewer = args.viewerId > 0
+          ? (await db.select().from(schema.users).where(eq(schema.users.id, args.viewerId)).limit(1))[0]
+          : undefined;
+        const canSee = row.userId === args.viewerId || viewer?.accountType === "admin";
+        if (!canSee) return { story: null };
+      }
+      return { story: await toStory(db, ctx, row, args.viewerId) };
+    },
+  }),
+
   createSuccessStory: defineAction({
     description: "Publishes a professional's success case (video, image, PDF or text) after the automatic moderation gate: file signature/size checks, an illegal-content blocklist and AI classification of the text (plus vision checks on images and video poster frames). Blocked content is rejected outright; doubtful content is stored hidden as 'flagged' for KYVA ADMIN review; clean content is published immediately.",
     request: z.object({

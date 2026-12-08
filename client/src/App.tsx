@@ -10,7 +10,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeftRight, ArrowRight, Bell, Briefcase, CalendarClock, ChevronDown, CreditCard, Heart, HelpCircle, Home,
 LayoutDashboard, LogOut, MessageCircle, Play, PlusCircle, Search, Settings,
-ShieldCheck, Trash2, TriangleAlert, User, Wallet, FileText, X,
+ShieldCheck, Sparkles, Trash2, TriangleAlert, User, Wallet, FileText, X,
 } from "lucide-react";
 import { api } from "./api";
 import type { Route, Shell } from "./types";
@@ -27,7 +27,7 @@ Membership, MyPayments, Notifications, ProfileEdit, PublishRequest, SuperAdmin,
 Verification, WalletView,
 } from "./views-app";
 import { AiMatch } from "./views-new";
-import { SuccessStories } from "./views-stories";
+import { StoryDetail, SuccessStories } from "./views-stories";
 import { GuidedTour } from "./tour";
 import { ensureChatKeys } from "./e2ee";
 
@@ -328,6 +328,11 @@ export function App() {
   // or oscillate around a single threshold while the user scrolls.
   const progressRef = useRef<HTMLDivElement | null>(null);
   const [scrolled, setScrolled] = useState(false);
+  // Past-the-hero flag for the AI MATCH floating button: on phones the
+  // home hero's own CTA row sits exactly where the button floats, so
+  // the button only docks in once the reader has scrolled past that
+  // zone (hysteresis, like the header) — it never covers an action.
+  const [pastHero, setPastHero] = useState(false);
   useEffect(() => {
     let raf = 0;
     const onScroll = () => {
@@ -342,6 +347,7 @@ export function App() {
           progressRef.current.style.transform = `scaleX(${pct})`;
         }
         setScrolled((prev) => (prev ? el.scrollTop > 12 : el.scrollTop > 56));
+        setPastHero((prev) => (prev ? el.scrollTop > 480 : el.scrollTop > 600));
       });
     };
     onScroll();
@@ -658,6 +664,7 @@ export function App() {
       requests: t("nav.requests"),
       aimatch: t("nav.aimatch"),
       stories: t("nav.stories"),
+      story: t("stories.title"),
       superadmin: t("superlogin.title"),
       plans: t("nav.plans"),
       support: t("nav.support"),
@@ -685,7 +692,7 @@ export function App() {
   const isAdmin = user?.accountType === "admin";
   // Immersive detail routes carry their own bottom action bar, so the app
   // navigation slides away instead of covering it (Fever-style detail).
-  const isDetailRoute = route.name === "professional" || route.name === "request" || route.name === "stories";
+  const isDetailRoute = route.name === "professional" || route.name === "request" || route.name === "stories" || route.name === "story";
   // The account hub sheet lives inside the header's stacking context, so
   // the root-level bottom navigation would paint over its lower rows
   // (language, logout). While the hub is open the nav slides away too —
@@ -785,7 +792,6 @@ export function App() {
             {navLink(t("nav.explore"), { name: "explore" }, route.name === "explore" && route.focus !== "professionals")}
             {navLink(t("nav.professionals"), { name: "explore", focus: "professionals" }, (route.name === "explore" && route.focus === "professionals") || route.name === "professional")}
             {navLink(t("nav.requests"), { name: "requests" }, route.name === "requests" || route.name === "request")}
-            {navLink(t("nav.aimatch"), { name: "aimatch" }, route.name === "aimatch")}
             {navLink(t("nav.stories"), { name: "stories" }, route.name === "stories")}
             {navLink(t("nav.plans"), { name: "plans" }, route.name === "plans")}
             {navLink(t("nav.help"), { name: "help" }, route.name === "help", "hidden xl:inline-flex")}
@@ -974,6 +980,7 @@ export function App() {
         {route.name === "home" && <Landing shell={shell} />}
         {route.name === "aimatch" && <AiMatch shell={shell} />}
         {route.name === "stories" && <SuccessStories shell={shell} />}
+        {route.name === "story" && <StoryDetail shell={shell} storyId={route.storyId} />}
         {route.name === "explore" && <Explore shell={shell} initialQuery={route.query ?? ""} initialCategory={route.category ?? ""} focus={route.focus} key={`${route.query ?? ""}|${route.category ?? ""}|${route.focus ?? ""}`} />}
         {route.name === "professional" && <ProfessionalPage shell={shell} profileId={route.profileId} />}
         {route.name === "requests" && <RequestsBoard shell={shell} initialCategory={route.category ?? ""} />}
@@ -1020,7 +1027,6 @@ export function App() {
               <li><button type="button" onClick={() => go({ name: "requests" })} className="py-1 text-white/80 hover:text-white">{t("footer.requests")}</button></li>
               <li><button type="button" onClick={() => go({ name: "publish" })} className="py-1 text-white/80 hover:text-white">{t("footer.publish")}</button></li>
               <li><button type="button" onClick={() => go({ name: "plans" })} className="py-1 text-white/80 hover:text-white">{t("footer.plans")}</button></li>
-              <li><button type="button" onClick={() => go({ name: "aimatch" })} className="py-1 text-white/80 hover:text-white">KYVA AI MATCH</button></li>
               <li><button type="button" onClick={() => go({ name: "stories" })} className="py-1 text-white/80 hover:text-white">{t("nav.stories")}</button></li>
             </ul>
           </nav>
@@ -1049,15 +1055,40 @@ export function App() {
         </div>
       </footer>
 
-      {/* Mobile floating glass navigation — slides away on detail routes,
+      {/* KYVA AI MATCH floating button — AI MATCH leaves the menus but
+          stays one tap away: a liquid-glass pill floating bottom-right,
+          above the raised mobile bar (never over it) and clear of the
+          immersive routes that own the bottom edge (feed, case detail,
+          chat composer, checkout). */}
+      {!menuOpen && !splash && !["aimatch", "stories", "story", "professional", "request", "chat", "checkout", "admin", "superadmin", "admin-login", "superadmin-login"].includes(route.name) && (
+        <button
+          type="button"
+          onClick={() => go({ name: "aimatch" })}
+          aria-label={t("fab.openAimatch")}
+          aria-hidden={!pastHero}
+          tabIndex={pastHero ? 0 : -1}
+          className={`fab-match fab-pulse glass-strong fixed z-40 flex items-center gap-2 rounded-full py-2 pl-2 pr-4 transition duration-500 hover:scale-[1.04] active:scale-95 lg:pointer-events-auto lg:translate-y-0 lg:opacity-100 ${pastHero ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-4 opacity-0"}`}
+        >
+          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[linear-gradient(135deg,var(--accent),#7fb0ff)] text-white shadow-[0_8px_18px_rgba(36,107,253,0.45)]">
+            <Sparkles size={17} aria-hidden="true" />
+          </span>
+          <span className="text-left leading-tight">
+            <span className="block text-[13px] font-extrabold tracking-tight text-[var(--text)]">AI MATCH</span>
+            <span className="block text-[10px] font-bold text-[var(--dim)]">{t("fab.aimatchSub")}</span>
+          </span>
+        </button>
+      )}
+
+      {/* Mobile floating glass navigation — raised 16px above the safe
+          area (pb-safe-offset-4) and slides away on detail routes,
           whose own action bar owns the bottom edge */}
       <nav
-        className={`fixed inset-x-0 bottom-0 z-40 px-3 pb-3 pb-safe transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden ? "pointer-events-none translate-y-[135%] opacity-0" : ""}`}
+        className={`fixed inset-x-0 bottom-0 z-40 px-4 pb-safe-offset-4 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden ? "pointer-events-none translate-y-[135%] opacity-0" : ""}`}
         aria-label={t("nav.mobile")}
         aria-hidden={navHidden}
         inert={navHidden}
       >
-        <div className="glass-strong mx-auto grid h-14 max-w-[26rem] grid-cols-5 items-center rounded-full px-1.5 shadow-[0_18px_40px_rgba(16,24,32,0.22)]">
+        <div className="glass-strong mx-auto grid h-14 max-w-[26rem] grid-cols-5 items-center rounded-full px-2 shadow-[0_18px_40px_rgba(16,24,32,0.22)]">
           {[
             { label: t("navm.home"), Icon: Home, r: { name: "home" } as Route, active: route.name === "home" },
             { label: t("navm.explore"), Icon: Search, r: { name: "explore" } as Route, active: route.name === "explore" },

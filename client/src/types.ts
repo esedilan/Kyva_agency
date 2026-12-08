@@ -7,6 +7,7 @@ export type Route =
   | { name: "home" }
   | { name: "aimatch" }
   | { name: "stories" }
+  | { name: "story"; storyId: number }
   | { name: "explore"; query?: string; category?: string; focus?: "professionals" }
   | { name: "professional"; profileId: number }
   | { name: "requests"; category?: string }

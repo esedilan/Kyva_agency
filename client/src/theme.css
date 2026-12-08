@@ -1007,8 +1007,42 @@ body {
   animation: kyva-scan-glow 1.6s ease-in-out infinite;
 }
 
+/* ---- AI MATCH floating button ----
+   Quick access to KYVA AI MATCH without a menu slot: it floats at the
+   bottom right, ABOVE the raised mobile bottom bar (16px bar padding
+   + 56px bar + 16px gap = 88px over the safe-area inset) and clear of
+   it on desktop (24px corner, on the 8pt grid). A soft blue pulse ring
+   keeps it discoverable without moving any layout. */
+.fab-match {
+  right: 16px;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 88px);
+}
+@media (min-width: 1024px) {
+  .fab-match { right: 24px; bottom: 24px; }
+}
+@keyframes kyva-fab-pulse {
+  0% { box-shadow: 0 14px 34px rgba(36, 107, 253, 0.38), 0 0 0 0 rgba(36, 107, 253, 0.35); }
+  70% { box-shadow: 0 14px 34px rgba(36, 107, 253, 0.38), 0 0 0 16px rgba(36, 107, 253, 0); }
+  100% { box-shadow: 0 14px 34px rgba(36, 107, 253, 0.38), 0 0 0 0 rgba(36, 107, 253, 0); }
+}
+.fab-pulse {
+  animation: kyva-fab-pulse 2.8s ease-out infinite;
+}
+/* Heart burst on a feed double-tap like */
+@keyframes kyva-heart-burst {
+  0% { opacity: 0; transform: scale(0.3) rotate(-10deg); }
+  18% { opacity: 1; transform: scale(1.25) rotate(3deg); }
+  38% { transform: scale(0.95); }
+  55% { opacity: 1; transform: scale(1.05); }
+  100% { opacity: 0; transform: scale(1.1) translateY(-14px); }
+}
+.heart-burst {
+  animation: kyva-heart-burst 0.85s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .kyva-rise, .kenburns, .kyva-float { animation: none; }
+  .fab-pulse, .heart-burst { animation: none; }
   .orbit-glow, .orbit-ring, .ticker-in { animation: none; }
   .menu-in, .backdrop-in, .msg-in, .thread-in, .scan-ring, .scan-ring-2, .scan-ring-3, .scan-step, .scan-glow, .beam-pulse, .beam-pulse-v, .plans-sheen { animation: none; }
   .tour-card, .tour-step { animation: none; }

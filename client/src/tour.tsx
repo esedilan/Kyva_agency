@@ -10,8 +10,8 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowLeft, ArrowRight, Briefcase, CreditCard, FilePlus2, MessageCircle,
-  Search, Sparkles, UserRound, X,
+ArrowLeft, ArrowRight, Briefcase, CreditCard, FilePlus2, MessageCircle,
+Search, Sparkles, UserRound, X,
 } from "lucide-react";
 import { api } from "./api";
 import type { Route, Shell } from "./types";
