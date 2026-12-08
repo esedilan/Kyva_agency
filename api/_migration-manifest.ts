@@ -102,7 +102,19 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0023_connect_calls_and_conferences.sql",
     "sha256": "ba978f3d87133bd9b990224f61a9b62c3bf2827a6eaa811e45da939805aef01c"
+  },
+  {
+    "name": "0024_chat_voice_messages_audio_blob.sql",
+    "sha256": "18248b1f8005b9cced8a7414c187eb0e75d2ae6f3d62da8e8480cadcfcff696b"
+  },
+  {
+    "name": "0025_contract_deliverables_and_delivery_date.sql",
+    "sha256": "0994de04a28903c068d53af5401f79a97591fd25e517970bf74bbe7c722fcf7c"
+  },
+  {
+    "name": "0026_push_subscriptions_pwa.sql",
+    "sha256": "36c547786bd4eb24bf6c354ffb39b3fed41885bad365d68fc7d540f1c4e12e1a"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 23;
+export const EXPECTED_MIGRATION_COUNT: number = 26;

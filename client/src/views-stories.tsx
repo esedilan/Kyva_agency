@@ -23,7 +23,7 @@ import { PdfViewer } from "@hatch/space-sdk/pdf";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import type { Shell } from "./types";
-import { Avatar, Chip, EmptyState, FIELDS, fmtDate } from "./ui";
+import { Avatar, Chip, EmptyState, FIELDS, ShareButtons, fmtDate } from "./ui";
 import { categoryImage } from "./catimg";
 import { t } from "./i18n";
 
@@ -39,6 +39,16 @@ function mediaKindIcon(type: string, size = 14) {
   if (type === "image") return <ImageIcon size={size} aria-hidden="true" />;
   if (type === "pdf") return <FileText size={size} aria-hidden="true" />;
   return <Type size={size} aria-hidden="true" />;
+}
+
+/** The text a success case travels with when its author (or any
+ * visitor) shares it to other social networks: what the case is,
+ * who achieved it, and its topic — the link itself is KYVA's public
+ * address, added by ShareButtons. */
+function storyShareText(s: Story): string {
+  const who = s.businessName || s.providerName;
+  const result = s.resultText ? ` · ${t("stories.result")}: ${s.resultText}` : "";
+  return `${t("share.storyText")}: “${s.title}” — ${who} · ${s.category}${result}`;
 }
 
 function mediaKindLabel(type: string) {
@@ -283,6 +293,10 @@ function StorySlide({
         >
           <Avatar name={story.providerName} size={48} src={story.avatarUrl} />
         </button>
+        <span className="flex flex-col items-center gap-1 text-white">
+          <ShareButtons text={storyShareText(story)} variant="icon" dropUp />
+          <span className="text-[11px] font-bold drop-shadow">{t("share.cta")}</span>
+        </span>
       </div>
 
       {/* Bottom info block */}
@@ -541,6 +555,7 @@ export function SuccessStories({ shell }: { shell: Shell }) {
                   >
                     <Heart size={15} fill={active.likedByMe ? "currentColor" : "none"} aria-hidden="true" /> {active.likesCount}
                   </button>
+                  <ShareButtons text={storyShareText(active)} />
                 </div>
                 <p className="mt-6 flex items-center gap-2 text-xs font-semibold text-[var(--faint)]">
                   <ShieldCheck size={13} className="text-[var(--green)]" aria-hidden="true" /> {t("stories.verifiedAuto")} · {active.viewsCount} {t("stories.views")}
@@ -744,6 +759,7 @@ export function StoryDetail({ shell, storyId }: { shell: Shell; storyId: number 
             <Heart size={16} fill={story.likedByMe ? "currentColor" : "none"} aria-hidden="true" /> {story.likesCount}
             <span className="font-semibold opacity-70">{t("stories.likes")}</span>
           </button>
+          <ShareButtons text={storyShareText(story)} />
           <span className="ml-auto inline-flex items-center gap-2 text-xs font-bold text-[var(--green)]">
             <span className="dot-ring h-2 w-2 rounded-full bg-[var(--green)]" aria-hidden="true" /> {t("stories.live")}
           </span>

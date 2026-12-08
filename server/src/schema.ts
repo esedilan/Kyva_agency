@@ -247,13 +247,18 @@ export const messages = sqliteTable("messages", {
   // Message kind: plain E2EE text, an image (blob below, body holds the
   // encrypted caption), a service offer card, a charge card (both
   // carry their public catalog/contract data in `payload` JSON — the
-  // body still travels E2EE-encrypted as the card's label) or a call
+  // body still travels E2EE-encrypted as the card's label), a call
   // card (payload JSON carries the call id, kind, outcome and duration;
-  // the body is the encrypted call label, like the other cards).
-  kind: text("kind", { enum: ["text", "image", "service", "charge", "call"] })
+  // the body is the encrypted call label, like the other cards) or a
+  // voice note (audio blob below; the body holds the E2EE-encrypted
+  // LIVE transcript the sender's device produced while recording —
+  // empty when the browser could not transcribe — and `payload` JSON
+  // carries the clip's duration in seconds).
+  kind: text("kind", { enum: ["text", "image", "service", "charge", "call", "voice"] })
     .notNull()
     .default("text"),
   imageBlobKey: text("image_blob_key").notNull().default(""),
+  audioBlobKey: text("audio_blob_key").notNull().default(""),
   payload: text("payload").notNull().default(""),
   // Set when the sender edits the message; the new body replaces the
   // old ciphertext and both sides converge on the next poll.
@@ -289,6 +294,12 @@ export const contracts = sqliteTable("contracts", {
     .references(() => users.id),
   title: text("title").notNull(),
   scope: text("scope").notNull().default(""),
+  // What the client will receive and the agreed delivery date
+  // (YYYY-MM-DD, empty when not set). A chat-sent project (sendChatCharge)
+  // fills these from its optional fields so the contract is born fully
+  // defined; other creation paths leave them empty.
+  deliverables: text("deliverables").notNull().default(""),
+  deliveryDate: text("delivery_date").notNull().default(""),
   amount: integer("amount").notNull(), // MXN agreed fees
   status: text("status", {
     enum: [
@@ -481,6 +492,27 @@ export const notifications = sqliteTable("notifications", {
   kind: text("kind").notNull(),
   text: text("text").notNull(),
   read: integer("read", { mode: "boolean" }).notNull().default(false),
+  createdAt: ts("created_at"),
+});
+
+// ---------- Web Push subscriptions (PWA) ----------
+// One row per browser/device a user enabled push on. The endpoint is
+// the push service URL issued by the browser (FCM / Mozilla / Apple);
+// p256dh + auth are the subscription's public encryption keys — the
+// private half never leaves the device. Every row of `notifications`
+// also fans out to these subscriptions (see sendPushToUser in
+// actions.ts), so messages, proposals, payments and contracts reach
+// the phone even while KYVA is closed. Dead endpoints (404/410 from
+// the push service) are deleted on the next send attempt.
+export const pushSubscriptions = sqliteTable("push_subscriptions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  endpoint: text("endpoint").notNull().unique(),
+  p256dh: text("p256dh").notNull(),
+  auth: text("auth").notNull(),
+  userAgent: text("user_agent").notNull().default(""),
   createdAt: ts("created_at"),
 });
 

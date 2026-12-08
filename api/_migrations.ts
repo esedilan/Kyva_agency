@@ -96,5 +96,17 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   {
     "name": "0023_connect_calls_and_conferences.sql",
     "sql": "CREATE TABLE `calls` (\n  `id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n  `conversation_id` integer NOT NULL REFERENCES `conversations`(`id`),\n  `contract_id` integer REFERENCES `contracts`(`id`),\n  `caller_id` integer NOT NULL REFERENCES `users`(`id`),\n  `callee_id` integer NOT NULL REFERENCES `users`(`id`),\n  `kind` text DEFAULT 'video' NOT NULL,\n  `status` text DEFAULT 'ringing' NOT NULL,\n  `message_id` integer,\n  `started_at` integer,\n  `ended_at` integer,\n  `duration_sec` integer DEFAULT 0 NOT NULL,\n  `created_at` integer NOT NULL,\n  `updated_at` integer NOT NULL\n);\n--> statement-breakpoint\nCREATE TABLE `call_signals` (\n  `id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n  `call_id` integer NOT NULL REFERENCES `calls`(`id`),\n  `sender_id` integer NOT NULL REFERENCES `users`(`id`),\n  `type` text NOT NULL,\n  `payload` text DEFAULT '' NOT NULL,\n  `created_at` integer NOT NULL\n);\n--> statement-breakpoint\nCREATE TABLE `conferences` (\n  `id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n  `call_id` integer NOT NULL REFERENCES `calls`(`id`),\n  `contract_id` integer REFERENCES `contracts`(`id`),\n  `conversation_id` integer NOT NULL REFERENCES `conversations`(`id`),\n  `created_by_id` integer NOT NULL REFERENCES `users`(`id`),\n  `other_id` integer NOT NULL REFERENCES `users`(`id`),\n  `kind` text DEFAULT 'video' NOT NULL,\n  `duration_sec` integer DEFAULT 0 NOT NULL,\n  `source_text` text DEFAULT '' NOT NULL,\n  `source_kind` text DEFAULT 'transcript' NOT NULL,\n  `summary` text DEFAULT '' NOT NULL,\n  `agreements` text DEFAULT '[]' NOT NULL,\n  `decisions` text DEFAULT '[]' NOT NULL,\n  `next_steps` text DEFAULT '[]' NOT NULL,\n  `topics` text DEFAULT '[]' NOT NULL,\n  `created_at` integer NOT NULL\n);\n--> statement-breakpoint\nCREATE INDEX `calls_callee_status_idx` ON `calls` (`callee_id`, `status`);\n--> statement-breakpoint\nCREATE INDEX `call_signals_call_idx` ON `call_signals` (`call_id`, `id`);\n--> statement-breakpoint\nCREATE INDEX `conferences_contract_idx` ON `conferences` (`contract_id`);\n"
+  },
+  {
+    "name": "0024_chat_voice_messages_audio_blob.sql",
+    "sql": "ALTER TABLE `messages` ADD COLUMN `audio_blob_key` text DEFAULT '' NOT NULL;\n"
+  },
+  {
+    "name": "0025_contract_deliverables_and_delivery_date.sql",
+    "sql": "ALTER TABLE `contracts` ADD COLUMN `deliverables` text DEFAULT '' NOT NULL;\n--> statement-breakpoint\nALTER TABLE `contracts` ADD COLUMN `delivery_date` text DEFAULT '' NOT NULL;\n"
+  },
+  {
+    "name": "0026_push_subscriptions_pwa.sql",
+    "sql": "CREATE TABLE IF NOT EXISTS `push_subscriptions` (\n\t`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n\t`user_id` integer NOT NULL REFERENCES `users`(`id`),\n\t`endpoint` text NOT NULL,\n\t`p256dh` text NOT NULL,\n\t`auth` text NOT NULL,\n\t`user_agent` text DEFAULT '' NOT NULL,\n\t`created_at` integer NOT NULL\n);\n--> statement-breakpoint\nCREATE UNIQUE INDEX IF NOT EXISTS `push_subscriptions_endpoint_unique` ON `push_subscriptions` (`endpoint`);\n"
   }
 ];

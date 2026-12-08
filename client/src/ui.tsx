@@ -861,10 +861,14 @@ const KYVA_PUBLIC_URL = "https://kyvaagency-eight.vercel.app/";
 export function ShareButtons({
   text,
   variant = "pill",
+  dropUp = false,
 }: {
   /** The publication's own description, e.g. "Asesoría legal — $450 MXN · Araceli Martínez en KYVA AGENCY". */
   text: string;
   variant?: "pill" | "icon";
+  /** Open the network menu ABOVE the button — for surfaces clipped
+   * from below, like the full-screen STORIES feed slides. */
+  dropUp?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLSpanElement>(null);
@@ -917,7 +921,7 @@ export function ShareButtons({
         </button>
       )}
       {open && (
-        <span className="menu-in absolute right-0 top-[calc(100%+8px)] z-40 block w-56 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 text-left shadow-[0_24px_60px_rgba(9,13,19,0.3)]">
+        <span className={`menu-in absolute right-0 z-40 block w-56 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 text-left shadow-[0_24px_60px_rgba(9,13,19,0.3)] ${dropUp ? "bottom-[calc(100%+8px)]" : "top-[calc(100%+8px)]"}`}>
           {canNativeShare && (
             <button
               type="button"

@@ -1037,6 +1037,42 @@ function decodeVideoUpload(dataBase64: string, mimeType: string): Uint8Array {
   return bytes;
 }
 
+// ---------- KYVA CONNECT voice notes ----------
+// A voice note is a short clip the sender's own browser recorded
+// (MediaRecorder): WebM/Opus in Chromium and Firefox, MP4/AAC in
+// Safari, Ogg on some Android browsers. Same anti-disguise rule as
+// every other upload: the declared MIME type must match the file's
+// own signature, and the ceiling keeps a "note" a note (5 minutes of
+// Opus is well under 4 MB).
+const AUDIO_MIMES = ["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav", "audio/x-wav"] as const;
+const MAX_AUDIO_BYTES = 4_000_000;
+
+function decodeAudioUpload(dataBase64: string, mimeType: string): Uint8Array {
+  if (!(AUDIO_MIMES as readonly string[]).includes(mimeType)) {
+    throw new Error("Formato de audio no compatible. Graba tu mensaje de voz de nuevo.");
+  }
+  const bytes = new Uint8Array(Buffer.from(dataBase64, "base64"));
+  if (bytes.length < 200) throw new Error("El mensaje de voz está vacío o dañado.");
+  if (bytes.length > MAX_AUDIO_BYTES) throw new Error("El mensaje de voz es demasiado largo (máximo 5 minutos).");
+  const isWebm = bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3; // EBML
+  const isOgg = bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53; // "OggS"
+  const isMp4Family = bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70; // "ftyp"
+  const isMp3 =
+    (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) || // "ID3"
+    (bytes[0] === 0xff && (bytes[1] === 0xfb || bytes[1] === 0xf3 || bytes[1] === 0xf2));
+  const isWav =
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && // "RIFF"
+    bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45; // "WAVE"
+  const matches =
+    (mimeType === "audio/webm" && isWebm) ||
+    (mimeType === "audio/ogg" && isOgg) ||
+    (mimeType === "audio/mp4" && isMp4Family) ||
+    (mimeType === "audio/mpeg" && isMp3) ||
+    ((mimeType === "audio/wav" || mimeType === "audio/x-wav") && isWav);
+  if (!matches) throw new Error("El archivo no es un audio válido del formato indicado.");
+  return bytes;
+}
+
 function decodePdfUpload(dataBase64: string, mimeType: string): Uint8Array {
   if (mimeType !== "application/pdf") {
     throw new Error("Formato no compatible. Sube un documento PDF.");
@@ -1402,8 +1438,183 @@ function ref(prefix: string): string {
   return `${prefix}-${Date.now().toString(36).toUpperCase()}-${rand}`;
 }
 
+// ---------- Web Push (PWA): VAPID + RFC 8291 payload encryption ----------
+// Every in-app notification also fans out to the user's push
+// subscriptions, so a message, proposal, payment or contract reaches
+// the phone even while KYVA is closed. Implemented directly on
+// WebCrypto (ECDSA P-256 VAPID JWT + ECDH/HKDF/AES-128-GCM payload
+// encryption) — no third-party push dependency. The VAPID key pair is
+// generated once, server-side, and kept in app_settings; the public
+// half is what browsers subscribe with.
+
+function b64urlEncode(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("base64url");
+}
+
+function b64urlDecode(s: string): Uint8Array {
+  return new Uint8Array(Buffer.from(s, "base64url"));
+}
+
+/** Copy into a fresh, exactly-sized array (WebCrypto's BufferSource). */
+function asBuf(u: Uint8Array): Uint8Array {
+  const out = new Uint8Array(u.byteLength);
+  out.set(u);
+  return out;
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((n, p) => n + p.byteLength, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+async function hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+  const k = await crypto.subtle.importKey("raw", asBuf(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, asBuf(data)));
+}
+
+interface VapidKeys {
+  publicKey: string;
+  privatePkcs8: string;
+}
+
+async function getVapidKeys(db: Db): Promise<VapidKeys> {
+  const pub = (await getSetting(db, "vapid_public_key")).trim();
+  const priv = (await getSetting(db, "vapid_private_key")).trim();
+  if (pub && priv) return { publicKey: pub, privatePkcs8: priv };
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+  const keys: VapidKeys = { publicKey: b64urlEncode(rawPub), privatePkcs8: b64urlEncode(pkcs8) };
+  await setSetting(db, "vapid_public_key", keys.publicKey);
+  await setSetting(db, "vapid_private_key", keys.privatePkcs8);
+  return keys;
+}
+
+async function vapidAuthHeader(endpoint: string, keys: VapidKeys): Promise<string> {
+  const aud = new URL(endpoint).origin;
+  const enc = new TextEncoder();
+  const header = b64urlEncode(enc.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+  const exp = Math.floor(Date.now() / 1000) + 12 * 3600;
+  const payload = b64urlEncode(enc.encode(JSON.stringify({ aud, exp, sub: "mailto:kyvaagency@gmail.com" })));
+  const signingInput = `${header}.${payload}`;
+  const key = await crypto.subtle.importKey("pkcs8", asBuf(b64urlDecode(keys.privatePkcs8)), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, asBuf(enc.encode(signingInput))));
+  return `vapid t=${signingInput}.${b64urlEncode(sig)}, k=${keys.publicKey}`;
+}
+
+/** RFC 8291 aes128gcm content encoding for one push subscription. */
+async function encryptPushPayload(p256dhB64: string, authB64: string, plaintext: string): Promise<Uint8Array> {
+  const uaPublic = b64urlDecode(p256dhB64);
+  const authSecret = b64urlDecode(authB64);
+  const uaKey = await crypto.subtle.importKey("raw", asBuf(uaPublic), { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const ephemeral = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const asPublic = new Uint8Array(await crypto.subtle.exportKey("raw", ephemeral.publicKey));
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: uaKey }, ephemeral.privateKey, 256));
+  const prkKey = await hmacSha256(authSecret, shared);
+  const keyInfo = concatBytes(new TextEncoder().encode("WebPush: info"), new Uint8Array([0]), uaPublic, asPublic);
+  const ikm = (await hmacSha256(prkKey, concatBytes(keyInfo, new Uint8Array([1])))).slice(0, 32);
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const prk = await hmacSha256(salt, ikm);
+  const cek = (await hmacSha256(prk, concatBytes(new TextEncoder().encode("Content-Encoding: aes128gcm"), new Uint8Array([0, 1])))).slice(0, 16);
+  const nonce = (await hmacSha256(prk, concatBytes(new TextEncoder().encode("Content-Encoding: nonce"), new Uint8Array([0, 1])))).slice(0, 12);
+  const record = concatBytes(new TextEncoder().encode(plaintext), new Uint8Array([2]));
+  const aesKey = await crypto.subtle.importKey("raw", asBuf(cek), { name: "AES-GCM" }, false, ["encrypt"]);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: asBuf(nonce), tagLength: 128 }, aesKey, asBuf(record)));
+  const header = new Uint8Array(16 + 4 + 1 + 65);
+  header.set(salt, 0);
+  new DataView(header.buffer).setUint32(16, 4096);
+  header[20] = 65;
+  header.set(asPublic, 21);
+  return concatBytes(header, cipher);
+}
+
+const PUSH_TITLES: Record<string, string> = {
+  message: "KYVA CONNECT",
+  proposal: "Nueva propuesta en KYVA",
+  payment: "KYVA PAY",
+  contract: "Nueva contratación en KYVA",
+  booking: "KYVA BOOKING",
+  review: "Nueva reseña en KYVA",
+  verification: "KYVA VERIFIED",
+  subscription: "Tu membresía KYVA",
+  invoice: "Facturación KYVA",
+  dispute: "KYVA RESOLVE",
+  workspace: "KYVA WORKSPACE",
+  request_match: "Nueva solicitud en KYVA",
+  search_alert: "Alerta de búsqueda KYVA",
+  referral: "KYVA WALLET",
+  test: "KYVA AGENCY",
+};
+
+const PUSH_ROUTES: Record<string, string> = {
+  message: "chat",
+  payment: "wallet",
+  contract: "contracts",
+  booking: "bookings",
+  verification: "verification",
+  subscription: "membership",
+  invoice: "billing",
+};
+
+/** Delivers one notification to every push subscription of the user.
+ * Returns how many push services accepted it. Best-effort by design:
+ * dead endpoints (404/410) are pruned, every other failure is ignored
+ * so push can never break the flow that raised the notification. */
+async function sendPushToUser(db: Db, userId: number, kind: string, text: string): Promise<number> {
+  const subs = await db.select().from(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, userId));
+  if (subs.length === 0) return 0;
+  const keys = await getVapidKeys(db);
+  const payload = JSON.stringify({
+    title: PUSH_TITLES[kind] ?? "KYVA AGENCY",
+    body: text.length > 180 ? `${text.slice(0, 177)}…` : text,
+    kind,
+    open: PUSH_ROUTES[kind] ?? "notifications",
+  });
+  let sent = 0;
+  await Promise.allSettled(
+    subs.map(async (sub) => {
+      const body = await encryptPushPayload(sub.p256dh, sub.auth, payload);
+      const authorization = await vapidAuthHeader(sub.endpoint, keys);
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 6000);
+      try {
+        const res = await fetch(sub.endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: authorization,
+            "Content-Encoding": "aes128gcm",
+            "Content-Type": "application/octet-stream",
+            TTL: "86400",
+          },
+          body: asBuf(body),
+          signal: ctrl.signal,
+        });
+        if (res.status === 404 || res.status === 410) {
+          await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, sub.id));
+        } else if (res.ok) {
+          sent++;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }),
+  );
+  return sent;
+}
+
 async function notify(db: Db, userId: number, kind: string, text: string) {
   await db.insert(schema.notifications).values({ userId, kind, text });
+  // Web Push fan-out: the same event reaches the user's phone as an
+  // app notification even with KYVA closed. Fire-and-forget — a push
+  // failure must never fail the action that raised the notification.
+  void sendPushToUser(db, userId, kind, text).catch(() => { /* best-effort */ });
 }
 
 // ---------- KYVA CONNECT calls (WebRTC) + Conferencias ----------
@@ -4798,11 +5009,12 @@ export const Actions = {
           otherName: other[0]?.name ?? "",
           otherAvatarUrl: other[0] ? await blobUrl(ctx, other[0].avatarBlobKey) : "",
           otherHeadline: prof[0]?.headline ?? "",
-          // Call cards render from their kind, never from the body:
-          // the preview shows "Llamada / Videollamada" instead of the
-          // encrypted label's lock placeholder.
-          lastMessage: last && last.kind !== "call" && !last.body.startsWith("e2ee1:") ? last.body : "",
-          lastEncrypted: !!last && last.kind !== "call" && last.body.startsWith("e2ee1:"),
+          // Call cards and voice notes render from their kind, never
+          // from the body: the preview shows "Llamada / Videollamada"
+          // or "Mensaje de voz" instead of the encrypted label's
+          // (or the encrypted transcript's) lock placeholder.
+          lastMessage: last && last.kind !== "call" && last.kind !== "voice" && !last.body.startsWith("e2ee1:") ? last.body : "",
+          lastEncrypted: !!last && last.kind !== "call" && last.kind !== "voice" && last.body.startsWith("e2ee1:"),
           lastKind: last?.kind ?? "text",
           lastAt: (last?.createdAt ?? c.createdAt).toISOString(),
           unread: msgs.filter((m) => m.senderId !== args.userId && m.readAt === null).length,
@@ -4835,6 +5047,11 @@ export const Actions = {
           // marks a message the sender changed after sending.
           kind: z.string(),
           imageUrl: z.string(),
+          // Voice-note media (kind "voice"): the clip's playback URL
+          // and its duration in seconds from the payload; the body
+          // stays the E2EE-encrypted live transcript.
+          audioUrl: z.string(),
+          voiceDurationSec: z.number(),
           edited: z.boolean(),
           serviceId: z.number(),
           serviceTitle: z.string(),
@@ -4842,6 +5059,12 @@ export const Actions = {
           contractId: z.number(),
           chargeAmount: z.number(),
           chargeStatus: z.string(),
+          // Project definition on a charge card (kind "charge"): the
+          // optional scope, deliverables and delivery date the
+          // professional sent with the project, from the payload.
+          chargeScope: z.string(),
+          chargeDeliverables: z.string(),
+          chargeDeliveryDate: z.string(),
           // Call-card metadata (kind "call"): the payload JSON carries
           // the call's id, kind, live outcome and duration, plus the
           // conference id once the post-call summary exists.
@@ -4950,6 +5173,8 @@ export const Actions = {
           createdAt: m.createdAt.toISOString(),
           kind: m.kind,
           imageUrl: m.kind === "image" ? await blobUrl(ctx, m.imageBlobKey) : "",
+          audioUrl: m.kind === "voice" ? await blobUrl(ctx, m.audioBlobKey) : "",
+          voiceDurationSec: typeof payload.durationSec === "number" ? payload.durationSec : 0,
           edited: m.editedAt !== null,
           serviceId: typeof payload.serviceId === "number" ? payload.serviceId : 0,
           serviceTitle: typeof payload.title === "string" ? payload.title : "",
@@ -4957,6 +5182,9 @@ export const Actions = {
           contractId: payloadContractId,
           chargeAmount: typeof payload.amount === "number" ? payload.amount : 0,
           chargeStatus,
+          chargeScope: typeof payload.scope === "string" ? payload.scope : "",
+          chargeDeliverables: typeof payload.deliverables === "string" ? payload.deliverables : "",
+          chargeDeliveryDate: typeof payload.deliveryDate === "string" ? payload.deliveryDate : "",
           callId: typeof payload.callId === "number" ? payload.callId : 0,
           callKind: typeof payload.callKind === "string" ? payload.callKind : "",
           callOutcome: typeof payload.outcome === "string" ? payload.outcome : "",
@@ -5065,6 +5293,35 @@ export const Actions = {
     },
   }),
 
+  sendChatVoice: defineAction({
+    description: "Sends a voice note inside a KYVA CONNECT conversation: the clip the sender's browser recorded is validated by magic bytes against its declared audio format and stored as an owned blob. The body carries the E2EE-encrypted LIVE transcript produced while recording — transcription is opt-in per note (the consent panel names the browser's own speech service, e.g. Google in Chrome, as the recipient of the audio before anything is sent there), so the body is empty when the sender records voice-only or their browser cannot transcribe; the resulting transcript is readable only by the two participants, exactly like a text message; the clip duration rides in the payload.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      senderId: z.number().int().positive(),
+      body: z.string().max(8000).default(""),
+      dataBase64: z.string().min(100).max(6_000_000),
+      mimeType: z.string().max(40),
+      durationSec: z.number().int().min(1).max(300),
+    }),
+    response: z.object({ id: z.number(), audioUrl: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = await assertCanSendMessage(db, args.conversationId, args.senderId);
+      const bytes = decodeAudioUpload(args.dataBase64, args.mimeType);
+      const key = `chat-voice/conversation-${conv.id}-${Date.now()}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      const payload = JSON.stringify({ durationSec: args.durationSec });
+      const [m] = await db
+        .insert(schema.messages)
+        .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "voice", audioBlobKey: key, payload })
+        .returning({ id: schema.messages.id });
+      const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
+      await notify(db, otherId, "message", "Te enviaron un mensaje de voz en KYVA CONNECT.");
+      ctx.invalidateQueries();
+      return { id: m!.id, audioUrl: await blobUrl(ctx, key) };
+    },
+  }),
+
   sendChatOffer: defineAction({
     description: "Sends one of the sender's own published services as an offer card inside a KYVA CONNECT conversation. The card's public data (title, price, delivery time) is stored as payload; the body carries the E2EE-encrypted label.",
     request: z.object({
@@ -5103,12 +5360,15 @@ export const Actions = {
   }),
 
   sendChatCharge: defineAction({
-    description: "The conversation's professional charges the client from inside the chat: creates a real pending-payment contract and a charge card message pointing at it. The client pays it through the normal KYVA PAY checkout (95/5 split applies); the card reads the contract's live status.",
+    description: "The conversation's professional sends a complete project from inside the chat: creates a real pending-payment contract and a charge card message pointing at it. Title and amount are required; scope/description, deliverables and delivery date (YYYY-MM-DD) are optional and, when given, are stored on the contract and shown on the card so the project arrives fully defined. The client pays it through the normal KYVA PAY checkout (95/5 split applies); the card reads the contract's live status.",
     request: z.object({
       conversationId: z.number().int().positive(),
       senderId: z.number().int().positive(),
       title: z.string().trim().min(3).max(120),
       amount: z.number().int().min(1).max(10000000),
+      scope: z.string().trim().max(1500).optional().default(""),
+      deliverables: z.string().trim().max(1500).optional().default(""),
+      deliveryDate: z.string().trim().max(10).optional().default(""),
       body: z.string().trim().min(1).max(4000),
     }),
     response: z.object({ id: z.number(), contractId: z.number() }),
@@ -5119,23 +5379,35 @@ export const Actions = {
         throw new Error("Solo el profesional de esta conversación puede enviar un cobro.");
       }
       await enforceRateLimit(db, `user:${args.senderId}`, "chat_charge", 20, 60);
+      // The delivery date is only kept when it is a real YYYY-MM-DD
+      // calendar date; anything else is dropped rather than stored.
+      const deliveryDate = /^\d{4}-\d{2}-\d{2}$/.test(args.deliveryDate) && !Number.isNaN(new Date(`${args.deliveryDate}T00:00:00`).getTime()) ? args.deliveryDate : "";
       const [contract] = await db
         .insert(schema.contracts)
         .values({
           clientId: conv.clientId,
           professionalId: conv.professionalId,
           title: args.title,
-          scope: "Cobro enviado desde KYVA CONNECT.",
+          scope: args.scope || "Cobro enviado desde KYVA CONNECT.",
+          deliverables: args.deliverables,
+          deliveryDate,
           amount: args.amount,
           status: "pending_payment",
         })
         .returning({ id: schema.contracts.id });
-      const payload = JSON.stringify({ contractId: contract!.id, title: args.title, amount: args.amount });
+      const payload = JSON.stringify({
+        contractId: contract!.id,
+        title: args.title,
+        amount: args.amount,
+        scope: args.scope,
+        deliverables: args.deliverables,
+        deliveryDate,
+      });
       const [m] = await db
         .insert(schema.messages)
         .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "charge", payload })
         .returning({ id: schema.messages.id });
-      await notify(db, conv.clientId, "contract", `Tienes un cobro en KYVA CONNECT: “${args.title}” por $${args.amount.toLocaleString("es-MX")} MXN.`);
+      await notify(db, conv.clientId, "contract", `Tienes un proyecto en KYVA CONNECT: “${args.title}” por $${args.amount.toLocaleString("es-MX")} MXN${deliveryDate ? `, con entrega el ${deliveryDate}` : ""}.`);
       ctx.invalidateQueries();
       return { id: m!.id, contractId: contract!.id };
     },
@@ -5197,6 +5469,8 @@ export const Actions = {
           id: z.number(),
           title: z.string(),
           scope: z.string(),
+          deliverables: z.string(),
+          deliveryDate: z.string(),
           amount: z.number(),
           status: z.string(),
           clientId: z.number(),
@@ -5242,6 +5516,8 @@ export const Actions = {
           id: c.id,
           title: c.title,
           scope: c.scope,
+          deliverables: c.deliverables,
+          deliveryDate: c.deliveryDate,
           amount: c.amount,
           status: c.status,
           clientId: c.clientId,
@@ -6720,6 +6996,99 @@ export const Actions = {
       await db.update(schema.notifications).set({ read: true }).where(eq(schema.notifications.userId, args.userId));
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // ---------- Web Push subscriptions (PWA) ----------
+
+  getPushConfig: defineAction({
+    description: "Returns the server's VAPID public key the browser needs to create a Web Push subscription (the key pair is generated once and stored server-side).",
+    request: z.object({}),
+    response: z.object({ publicKey: z.string() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const keys = await getVapidKeys(db);
+      return { publicKey: keys.publicKey };
+    },
+  }),
+
+  subscribePush: defineAction({
+    description: "Registers (or refreshes) one device's Web Push subscription for the user, so notifications reach that phone even with KYVA closed.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      endpoint: z.string().url().max(1000),
+      p256dh: z.string().min(10).max(200),
+      auth: z.string().min(8).max(100),
+      userAgent: z.string().max(300).default(""),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "subscribe_push", 30, 1440);
+      if (!args.endpoint.startsWith("https://")) throw new Error("El endpoint de notificaciones no es válido.");
+      const existing = await db.select().from(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.endpoint, args.endpoint)).limit(1);
+      if (existing[0]) {
+        await db
+          .update(schema.pushSubscriptions)
+          .set({ userId: args.userId, p256dh: args.p256dh, auth: args.auth, userAgent: args.userAgent })
+          .where(eq(schema.pushSubscriptions.id, existing[0].id));
+      } else {
+        await db.insert(schema.pushSubscriptions).values({
+          userId: args.userId,
+          endpoint: args.endpoint,
+          p256dh: args.p256dh,
+          auth: args.auth,
+          userAgent: args.userAgent,
+        });
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  unsubscribePush: defineAction({
+    description: "Removes one device's Web Push subscription for the user.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      endpoint: z.string().url().max(1000),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.pushSubscriptions)
+        .where(and(eq(schema.pushSubscriptions.endpoint, args.endpoint), eq(schema.pushSubscriptions.userId, args.userId)));
+      return { ok: true as const };
+    },
+  }),
+
+  getPushStatus: defineAction({
+    description: "Counts the devices where the user has Web Push notifications active.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({ devices: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, args.userId));
+      return { devices: rows.length };
+    },
+  }),
+
+  sendTestPush: defineAction({
+    description: "Sends a real test Web Push to every device the user subscribed, reporting how many push services accepted it.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({ sent: z.number(), devices: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "test_push", 10, 60);
+      const rows = await db.select().from(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, args.userId));
+      const sent = await sendPushToUser(
+        db,
+        args.userId,
+        "test",
+        "Aviso de prueba de KYVA: así te llegarán al momento los mensajes, las propuestas, los pagos y los contratos, aunque no tengas la app abierta.",
+      );
+      return { sent, devices: rows.length };
     },
   }),
 

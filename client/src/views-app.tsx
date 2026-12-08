@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Barcode, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, FileCheck2,
-GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Pencil, Phone, PhoneMissed, PhoneOff, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, TrendingUp, TriangleAlert, Video, Wallet, X,
+GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Mic, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -19,8 +19,9 @@ passwordMeetsPolicy, proposalStatus, urgencyLabel,
 import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody, rewrapChatKeyBackup } from "./e2ee";
 import { ImageCropper } from "./cropper";
 import { CallOverlay, fmtCallDuration, type CallKind, type CallSession } from "./call";
-import { t } from "./i18n";
+import { locale, t } from "./i18n";
 import { LanguageToggle, ThemeToggle } from "./appearance";
+import { AppInstallCard } from "./pwa-card";
 
 const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
 const labelCls = "text-sm font-bold text-[var(--text)]";
@@ -1246,6 +1247,18 @@ export function Contracts({ shell }: { shell: Shell }) {
                 <p className="mt-1.5 whitespace-pre-line text-sm leading-relaxed text-[var(--dim)]">{selected.scope}</p>
               </>
             )}
+            {selected.deliverables && (
+              <>
+                <h3 className="mt-5 text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">Entregables</h3>
+                <p className="mt-1.5 whitespace-pre-line text-sm leading-relaxed text-[var(--dim)]">{selected.deliverables}</p>
+              </>
+            )}
+            {selected.deliveryDate && (
+              <p className="mt-4 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
+                <CalendarClock size={15} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                Fecha de entrega acordada: {fmtDate(`${selected.deliveryDate}T00:00:00`)}
+              </p>
+            )}
             <ConferencesPanel userId={userId} contractId={selected.id} />
             <div className="mt-6 flex flex-wrap gap-2">
               {selected.status === "pending_payment" && selected.role === "client" && (
@@ -1425,6 +1438,124 @@ export function Bookings({ shell }: { shell: Shell }) {
 }
 
 // ---------------- KYVA CONNECT ----------------
+
+// ---------------- KYVA CONNECT voice notes ----------------
+// A voice note renders as a living waveform player: play/pause, a bar
+// wave that fills with the playback position, the clip's duration —
+// and underneath, the LIVE transcript the sender's device produced
+// while recording, decrypted locally like every other message body.
+// Bar heights are deterministic (derived from the message id), so the
+// same note draws the same wave on every device and every render.
+
+function voiceWave(seed: number, n: number): number[] {
+  return Array.from({ length: n }, (_, i) => {
+    const x = Math.sin(seed * 127.1 + i * 311.7) * 43758.5453;
+    return 0.22 + (x - Math.floor(x)) * 0.78;
+  });
+}
+
+function fmtVoiceTime(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function VoiceBubble({
+  id, url, durationSec, transcript, undecryptable, timeLabel,
+}: {
+  id: number;
+  url: string;
+  durationSec: number;
+  transcript: string;
+  undecryptable: boolean;
+  timeLabel: string;
+}) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const bars = voiceWave(id, 30);
+  const shownSec = playing || progress > 0 ? progress * (durationSec || 0) : durationSec;
+
+  // One voice note plays at a time across the whole thread: starting
+  // one broadcasts its id, and every other bubble pauses itself.
+  useEffect(() => {
+    const onOther = (e: Event) => {
+      if ((e as CustomEvent<number>).detail !== id) audioRef.current?.pause();
+    };
+    window.addEventListener("kyva-voice-play", onOther);
+    return () => window.removeEventListener("kyva-voice-play", onOther);
+  }, [id]);
+
+  const toggle = () => {
+    const a = audioRef.current;
+    if (!a || !url) return;
+    if (a.paused) {
+      window.dispatchEvent(new CustomEvent("kyva-voice-play", { detail: id }));
+      void a.play().catch(() => { /* autoplay policies: a tap is a gesture, so this is a no-op guard */ });
+    } else {
+      a.pause();
+    }
+  };
+
+  return (
+    <div className="w-[min(72vw,320px)] px-3.5 py-3">
+      <div className="flex items-center gap-2.5">
+        <button
+          type="button"
+          onClick={toggle}
+          disabled={!url}
+          aria-label={playing ? t("chat.voicePause") : t("chat.voicePlay")}
+          className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-white shadow-[0_8px_20px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-90 disabled:opacity-40"
+        >
+          {playing ? <Pause size={16} aria-hidden="true" /> : <Play size={16} className="ml-0.5" aria-hidden="true" />}
+        </button>
+        <div className="flex h-8 min-w-0 flex-1 items-center gap-[2.5px]" aria-hidden="true">
+          {bars.map((h, i) => (
+            <span
+              key={i}
+              className="w-[3px] shrink-0 rounded-full transition-colors duration-150"
+              style={{
+                height: `${Math.round(h * 26)}px`,
+                background: i / bars.length <= progress ? "var(--accent)" : "var(--border)",
+              }}
+            />
+          ))}
+        </div>
+        <span className="shrink-0 text-[11px] font-extrabold tabular-nums text-[var(--dim)]">{fmtVoiceTime(shownSec)}</span>
+      </div>
+      {url && (
+        <audio
+          ref={audioRef}
+          src={url}
+          preload="metadata"
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onEnded={() => { setPlaying(false); setProgress(0); }}
+          onTimeUpdate={(e) => {
+            const a = e.currentTarget;
+            if (a.duration > 0) setProgress(a.currentTime / a.duration);
+          }}
+        />
+      )}
+      <div className="mt-2.5 border-t border-[var(--border)] pt-2">
+        {undecryptable ? (
+          <p className="flex items-center gap-1.5 text-xs italic leading-relaxed text-[var(--dim)]">
+            <Lock size={12} className="shrink-0" aria-hidden="true" /> {t("chat.undecryptable")}
+          </p>
+        ) : transcript ? (
+          <>
+            <p className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-wide text-[var(--accent)]">
+              <Mic size={11} aria-hidden="true" /> {t("chat.voiceTranscript")}
+            </p>
+            <p className="mt-1 whitespace-pre-line text-[13px] leading-relaxed text-[var(--text)]">{transcript}</p>
+          </>
+        ) : (
+          <p className="text-xs italic leading-relaxed text-[var(--faint)]">{t("chat.voiceNoTranscript")}</p>
+        )}
+        <p className="mt-1.5 text-right text-[10px] font-semibold text-[var(--faint)]">{timeLabel}</p>
+      </div>
+    </div>
+  );
+}
 
 export function Chat({ shell, conversationId }: { shell: Shell; conversationId?: number }) {
   const userId = shell.user!.id;
@@ -1643,8 +1774,9 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
             ...prev.messages,
             {
               id: -Date.now(), senderId: userId, body, mine: true, read: false,
-              createdAt: new Date().toISOString(), kind: "text", imageUrl: "", edited: false,
+              createdAt: new Date().toISOString(), kind: "text", imageUrl: "", audioUrl: "", voiceDurationSec: 0, edited: false,
               serviceId: 0, serviceTitle: "", servicePrice: 0, contractId: 0, chargeAmount: 0, chargeStatus: "",
+              chargeScope: "", chargeDeliverables: "", chargeDeliveryDate: "",
               callId: 0, callKind: "", callOutcome: "", callDurationSec: 0, conferenceId: 0,
             },
           ],
@@ -1702,6 +1834,292 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     },
   });
 
+  // ---- Voice notes: record → live transcript → send ----
+  // The CLIP is recorded entirely on this device (MediaRecorder) and
+  // only ever reaches the two participants, as an owned blob. The
+  // LIVE TRANSCRIPT is different: SpeechRecognition is the BROWSER's
+  // speech service (in Chrome, Google's cloud recognizer), so the
+  // sender's audio would leave the device before any E2EE applies.
+  // It is therefore OPT-IN PER NOTE: tapping the mic first opens a
+  // consent panel that names the browser's speech service as the
+  // recipient of the audio, and recognition only starts when the
+  // sender explicitly picks "Record with transcription". Without
+  // that choice the note records voice-only. When the sender does
+  // opt in, they watch their words appear live in the recorder
+  // panel; on send, the transcript is E2EE-encrypted as the message
+  // body and the other side decrypts it locally, exactly like a
+  // text message. Max 2 minutes per note.
+  const MAX_VOICE_SEC = 120;
+  type RecPhase = "idle" | "recording" | "sending";
+  const [recPhase, setRecPhase] = useState<RecPhase>("idle");
+  const [voiceAsk, setVoiceAsk] = useState(false);
+  const [recTranscriptOn, setRecTranscriptOn] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const [recFinal, setRecFinal] = useState("");
+  const [recInterim, setRecInterim] = useState("");
+  const [recLevel, setRecLevel] = useState(0);
+  const [recogUnsupported, setRecogUnsupported] = useState(false);
+  const recStreamRef = useRef<MediaStream | null>(null);
+  const recRecorderRef = useRef<MediaRecorder | null>(null);
+  const recChunksRef = useRef<Blob[]>([]);
+  const recMimeRef = useRef("audio/webm");
+  const recStartedRef = useRef(0);
+  const recDiscardRef = useRef(false);
+  const recTimerRef = useRef<number | undefined>(undefined);
+  const recRafRef = useRef<number | undefined>(undefined);
+  const recAudioCtxRef = useRef<AudioContext | null>(null);
+  const recogRef = useRef<{ stop: () => void } | null>(null);
+  const recogWantedRef = useRef(false);
+  const recFinalRef = useRef("");
+  const recSecondsRef = useRef(0);
+
+  const resetRecording = () => {
+    recogWantedRef.current = false;
+    try { recogRef.current?.stop(); } catch { /* noop */ }
+    recogRef.current = null;
+    window.clearInterval(recTimerRef.current);
+    if (recRafRef.current) cancelAnimationFrame(recRafRef.current);
+    recStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+    recStreamRef.current = null;
+    void recAudioCtxRef.current?.close().catch(() => { /* already closed */ });
+    recAudioCtxRef.current = null;
+    recRecorderRef.current = null;
+    setRecPhase("idle");
+    setVoiceAsk(false);
+    setRecTranscriptOn(false);
+    setRecSeconds(0);
+    setRecFinal("");
+    setRecInterim("");
+    setRecLevel(0);
+    recFinalRef.current = "";
+    recSecondsRef.current = 0;
+  };
+
+  const voiceMut = useMutation({
+    mutationFn: async (args: { dataBase64: string; mimeType: string; durationSec: number; transcript: string }) => {
+      const cipher = args.transcript && convKey ? await encryptBody(convKey, args.transcript) : "";
+      return await api.sendChatVoice({
+        conversationId: active!, senderId: userId, body: cipher,
+        dataBase64: args.dataBase64, mimeType: args.mimeType, durationSec: args.durationSec,
+      });
+    },
+    onSuccess: () => {
+      resetRecording();
+      invalidateThread();
+    },
+    onError: (e) => {
+      resetRecording();
+      setNotice(e instanceof Error ? e.message : t("chat.sendError"));
+    },
+  });
+
+  const startVoiceRecognition = () => {
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string; continuous: boolean; interimResults: boolean;
+        onresult: ((ev: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void; stop: () => void;
+      };
+      webkitSpeechRecognition?: unknown;
+    };
+    const Ctor = w.SpeechRecognition ?? (w.webkitSpeechRecognition as typeof w.SpeechRecognition);
+    if (!Ctor) {
+      setRecogUnsupported(true);
+      return;
+    }
+    try {
+      const rec = new Ctor();
+      rec.lang = locale();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.onresult = (ev) => {
+        let interim = "";
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const r = ev.results[i];
+          if (!r) continue;
+          const text = r[0]?.transcript?.trim() ?? "";
+          if (!text) continue;
+          if (r.isFinal) {
+            recFinalRef.current = `${recFinalRef.current} ${text}`.trim();
+            setRecFinal(recFinalRef.current);
+          } else {
+            interim = `${interim} ${text}`.trim();
+          }
+        }
+        setRecInterim(interim);
+      };
+      rec.onerror = (ev) => {
+        if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+          recogWantedRef.current = false;
+          setRecogUnsupported(true);
+        }
+      };
+      rec.onend = () => {
+        if (recogWantedRef.current) {
+          try { rec.start(); } catch { /* restart race */ }
+        }
+      };
+      recogRef.current = rec;
+      recogWantedRef.current = true;
+      rec.start();
+    } catch {
+      setRecogUnsupported(true);
+    }
+  };
+
+  const speechRecogAvailable = () => {
+    const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
+    return !!(w.SpeechRecognition ?? w.webkitSpeechRecognition);
+  };
+
+  const startVoice = async (withTranscript: boolean) => {
+    if (active === null || recPhase !== "idle") return;
+    setVoiceAsk(false);
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setNotice(t("chat.voiceUnsupported"));
+      return;
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      setNotice(t("chat.voiceMicDenied"));
+      return;
+    }
+    setNotice("");
+    setPanel("none");
+    setRecTranscriptOn(withTranscript);
+    recStreamRef.current = stream;
+    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus", "audio/ogg"];
+    const mime = candidates.find((c) => MediaRecorder.isTypeSupported(c)) ?? "";
+    recMimeRef.current = (mime.split(";")[0] || "audio/webm") as string;
+    recChunksRef.current = [];
+    recDiscardRef.current = false;
+    recFinalRef.current = "";
+    recSecondsRef.current = 0;
+    setRecFinal("");
+    setRecInterim("");
+    setRecogUnsupported(false);
+    const recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    recRecorderRef.current = recorder;
+    recorder.ondataavailable = (e) => {
+      if (e.data.size > 0) recChunksRef.current.push(e.data);
+    };
+    recorder.onstop = () => {
+      const discard = recDiscardRef.current;
+      const chunks = recChunksRef.current;
+      const baseMime = recMimeRef.current;
+      const seconds = Math.max(1, recSecondsRef.current);
+      const transcript = recFinalRef.current.trim();
+      if (discard) {
+        resetRecording();
+        return;
+      }
+      const blob = new Blob(chunks, { type: baseMime });
+      if (blob.size < 400) {
+        resetRecording();
+        setNotice(t("chat.sendError"));
+        return;
+      }
+      setRecPhase("sending");
+      recogWantedRef.current = false;
+      try { recogRef.current?.stop(); } catch { /* noop */ }
+      recogRef.current = null;
+      window.clearInterval(recTimerRef.current);
+      if (recRafRef.current) cancelAnimationFrame(recRafRef.current);
+      stream.getTracks().forEach((tr) => tr.stop());
+      recStreamRef.current = null;
+      void recAudioCtxRef.current?.close().catch(() => { /* already closed */ });
+      recAudioCtxRef.current = null;
+      void (async () => {
+        try {
+          const file = new File([blob], "voice-note", { type: baseMime });
+          const encoded = await fileToBase64(file);
+          voiceMut.mutate({ dataBase64: encoded.dataBase64, mimeType: baseMime, durationSec: seconds, transcript });
+        } catch {
+          resetRecording();
+          setNotice(t("chat.sendError"));
+        }
+      })();
+    };
+    recStartedRef.current = Date.now();
+    recorder.start(250);
+    setRecPhase("recording");
+    setRecSeconds(0);
+    // Live mic level for the wave: an analyser feeds a throttled
+    // state update (~12 fps) so the bars dance without re-rendering
+    // the whole thread on every audio frame.
+    try {
+      const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (Ctx) {
+        const actx = new Ctx();
+        recAudioCtxRef.current = actx;
+        const analyser = actx.createAnalyser();
+        analyser.fftSize = 256;
+        actx.createMediaStreamSource(stream).connect(analyser);
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        let last = 0;
+        const loop = (ts: number) => {
+          analyser.getByteTimeDomainData(data);
+          if (ts - last > 80) {
+            last = ts;
+            let sum = 0;
+            for (let i = 0; i < data.length; i++) {
+              const v = ((data[i] ?? 128) - 128) / 128;
+              sum += v * v;
+            }
+            setRecLevel(Math.min(1, Math.sqrt(sum / data.length) * 3.2));
+          }
+          recRafRef.current = requestAnimationFrame(loop);
+        };
+        recRafRef.current = requestAnimationFrame(loop);
+      }
+    } catch { /* the wave is decorative; recording continues without it */ }
+    // Recognition starts ONLY on the sender's explicit opt-in from
+    // the consent panel: it is the one path where voice audio leaves
+    // this device (to the browser's own speech service).
+    if (withTranscript) startVoiceRecognition();
+    recTimerRef.current = window.setInterval(() => {
+      const s = Math.floor((Date.now() - recStartedRef.current) / 1000);
+      recSecondsRef.current = s;
+      setRecSeconds(s);
+      if (s >= MAX_VOICE_SEC) stopVoice(true);
+    }, 250);
+  };
+
+  const stopVoice = (sendIt: boolean) => {
+    if (recPhase !== "recording") return;
+    recDiscardRef.current = !sendIt;
+    recogWantedRef.current = false;
+    try { recogRef.current?.stop(); } catch { /* noop */ }
+    try { recRecorderRef.current?.stop(); } catch { resetRecording(); }
+  };
+
+  // Leaving the thread (or the screen) mid-recording discards the
+  // take and releases the mic — a recording never outlives its thread.
+  useEffect(() => {
+    return () => {
+      // Marked as a discard FIRST: the recorder's onstop fires after
+      // this cleanup and must never send a half-take into whichever
+      // conversation is open by then.
+      recDiscardRef.current = true;
+      recogWantedRef.current = false;
+      try { recogRef.current?.stop(); } catch { /* noop */ }
+      try { recRecorderRef.current?.stop(); } catch { /* noop */ }
+      window.clearInterval(recTimerRef.current);
+      if (recRafRef.current) cancelAnimationFrame(recRafRef.current);
+      recStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+      void recAudioCtxRef.current?.close().catch(() => { /* already closed */ });
+      setRecPhase("idle");
+      setRecSeconds(0);
+      setRecFinal("");
+      setRecInterim("");
+      setRecLevel(0);
+    };
+  }, [active]);
+
   // ---- In-chat panels: offer a service / charge the client ----
   const [panel, setPanel] = useState<"none" | "offer" | "charge">("none");
   const myServices = useQuery({
@@ -1720,7 +2138,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
   });
-  const [chargeForm, setChargeForm] = useState({ title: "", amount: "" });
+  const [chargeForm, setChargeForm] = useState({ title: "", amount: "", scope: "", deliverables: "", deliveryDate: "" });
   const chargeMut = useMutation({
     mutationFn: async () => {
       const label = `${t("chat.chargeCard")}: ${chargeForm.title} — ${money(Number(chargeForm.amount))}`;
@@ -1730,12 +2148,15 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
         senderId: userId,
         title: chargeForm.title.trim(),
         amount: Number(chargeForm.amount),
+        scope: chargeForm.scope.trim(),
+        deliverables: chargeForm.deliverables.trim(),
+        deliveryDate: chargeForm.deliveryDate,
         body: cipher,
       });
     },
     onSuccess: () => {
       setPanel("none");
-      setChargeForm({ title: "", amount: "" });
+      setChargeForm({ title: "", amount: "", scope: "", deliverables: "", deliveryDate: "" });
       invalidateThread();
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
@@ -1827,7 +2248,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   return (
     <div className="mx-auto max-w-6xl px-0 sm:px-4 sm:py-8">
       <div className={`px-4 pt-5 sm:px-0 sm:pt-0 ${threadOpen ? "hidden lg:block" : ""}`}>
-        <PageTitle title="KYVA CONNECT" sub="Mensajería privada entre clientes y profesionales, con cifrado de extremo a extremo: solo los dos participantes pueden leer los mensajes. Desde aquí también llaman y hacen videollamadas en vivo, y al colgar KYVA guarda el resumen de lo hablado en el contrato, en su sección Conferencias." />
+        <PageTitle title="KYVA CONNECT" sub="Mensajería privada entre clientes y profesionales, con cifrado de extremo a extremo: solo los dos participantes pueden leer los mensajes. Desde aquí también llaman y hacen videollamadas en vivo, y al colgar KYVA guarda el resumen de lo hablado en el contrato, en su sección Conferencias. Y pueden enviarse mensajes de voz que se transcriben en vivo, palabra por palabra, mientras se graban." />
       </div>
       {convs.data && convs.data.conversations.length === 0 && (
         <div className="mt-6 px-4 sm:px-0"><EmptyState title="Sin conversaciones todavía" body="Abre un perfil y toca «Iniciar conversación», o acepta una propuesta: la conversación se crea automáticamente con la contratación.">
@@ -1861,6 +2282,8 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                     <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>
                       {c.lastKind === "call" ? (
                         <span className="inline-flex items-center gap-1"><Phone size={11} aria-hidden="true" /> {t("call.label")}</span>
+                      ) : c.lastKind === "voice" ? (
+                        <span className="inline-flex items-center gap-1"><Mic size={11} aria-hidden="true" /> {t("chat.voiceNote")}</span>
                       ) : c.lastKind === "image" && !c.lastMessage ? (
                         <span className="inline-flex items-center gap-1"><Camera size={11} aria-hidden="true" /> {t("chat.photoPreview")}</span>
                       ) : c.lastEncrypted ? (
@@ -1945,7 +2368,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   <div key={m.id} className={`msg-in msg-row flex items-end gap-1.5 ${m.mine ? "flex-row-reverse" : "flex-row"}`}>
                     <div
                       className={`max-w-[82%] shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
-                        m.kind === "image" || m.kind === "service" || m.kind === "charge" || m.kind === "call"
+                        m.kind === "image" || m.kind === "service" || m.kind === "charge" || m.kind === "call" || m.kind === "voice"
                           ? "overflow-hidden rounded-[20px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
                           : m.mine
                             ? "rounded-[20px] rounded-br-md bg-[var(--accent)] px-3.5 py-2.5 text-white"
@@ -2027,6 +2450,28 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                           <div className="px-3.5 py-3">
                             <p className="text-sm font-extrabold leading-snug text-[var(--text)]">{m.serviceTitle}</p>
                             <p className="mt-1 text-lg font-extrabold text-[var(--text)]">{money(m.chargeAmount)}</p>
+                            {(m.chargeScope || m.chargeDeliverables || m.chargeDeliveryDate) && (
+                              <dl className="mt-2 space-y-1.5 border-t border-[var(--border)] pt-2 text-left">
+                                {m.chargeScope && (
+                                  <div>
+                                    <dt className="text-[10px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("chat.chargeScopeLabel")}</dt>
+                                    <dd className="whitespace-pre-line text-[13px] leading-snug text-[var(--dim)]">{m.chargeScope}</dd>
+                                  </div>
+                                )}
+                                {m.chargeDeliverables && (
+                                  <div>
+                                    <dt className="text-[10px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("chat.chargeDeliverablesLabel")}</dt>
+                                    <dd className="whitespace-pre-line text-[13px] leading-snug text-[var(--dim)]">{m.chargeDeliverables}</dd>
+                                  </div>
+                                )}
+                                {m.chargeDeliveryDate && (
+                                  <div className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--text)]">
+                                    <CalendarClock size={13} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                                    {t("chat.chargeDeliveryLabel")}: {fmtDate(`${m.chargeDeliveryDate}T00:00:00`)}
+                                  </div>
+                                )}
+                              </dl>
+                            )}
                             <p className="mt-1 flex items-center justify-between gap-2">
                               <span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-extrabold ${m.chargeStatus === "pending_payment" ? "bg-[var(--amber-soft)] text-[var(--amber)]" : "bg-[var(--green-soft)] text-[var(--green)]"}`}>
                                 {m.chargeStatus === "pending_payment" ? t("chat.pendingPay") : m.chargeStatus ? contractStatus(m.chargeStatus).label : ""}
@@ -2089,6 +2534,15 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                             )}
                           </div>
                         </div>
+                      ) : m.kind === "voice" ? (
+                        <VoiceBubble
+                          id={m.id}
+                          url={m.audioUrl}
+                          durationSec={m.voiceDurationSec}
+                          transcript={m.plain}
+                          undecryptable={m.undecryptable}
+                          timeLabel={`${timeOf(m.createdAt)}${m.mine ? (m.read ? " · Leído" : " · Enviado") : ""}`}
+                        />
                       ) : m.undecryptable ? (
                         <p className="flex items-center gap-1.5 text-sm italic leading-relaxed opacity-80">
                           <Lock size={13} className="shrink-0" aria-hidden="true" /> {t("chat.undecryptable")}
@@ -2104,7 +2558,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         </>
                       )}
                     </div>
-                    {m.mine && editingId !== m.id && m.kind !== "image" && m.kind !== "call" && m.id > 0 && (
+                    {m.mine && editingId !== m.id && m.kind !== "image" && m.kind !== "call" && m.kind !== "voice" && m.id > 0 && (
                       <button
                         type="button"
                         onClick={() => { setEditingId(m.id); setEditDraft(m.plain); setNotice(""); }}
@@ -2221,8 +2675,9 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       }}
                     >
                       <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
-                        <CircleDollarSign size={13} aria-hidden="true" /> {t("chat.chargeCard")}
+                        <CircleDollarSign size={13} aria-hidden="true" /> {t("chat.chargeProject")}
                       </p>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">{t("chat.chargeOptionalHint")}</p>
                       <div className="mt-2.5 grid gap-2 sm:grid-cols-[1fr_130px]">
                         <div>
                           <label htmlFor="charge-title" className="sr-only">{t("chat.chargeTitlePh")}</label>
@@ -2249,6 +2704,41 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                           />
                         </div>
                       </div>
+                      <div className="mt-2">
+                        <label htmlFor="charge-scope" className="sr-only">{t("chat.chargeScopePh")}</label>
+                        <textarea
+                          id="charge-scope"
+                          {...FIELDS.sendChatCharge.scope}
+                          value={chargeForm.scope}
+                          onChange={(e) => setChargeForm({ ...chargeForm, scope: e.target.value })}
+                          placeholder={t("chat.chargeScopePh")}
+                          rows={2}
+                          className="w-full resize-none rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                        />
+                      </div>
+                      <div className="mt-2">
+                        <label htmlFor="charge-deliverables" className="sr-only">{t("chat.chargeDeliverablesPh")}</label>
+                        <textarea
+                          id="charge-deliverables"
+                          {...FIELDS.sendChatCharge.deliverables}
+                          value={chargeForm.deliverables}
+                          onChange={(e) => setChargeForm({ ...chargeForm, deliverables: e.target.value })}
+                          placeholder={t("chat.chargeDeliverablesPh")}
+                          rows={2}
+                          className="w-full resize-none rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                        />
+                      </div>
+                      <div className="mt-2">
+                        <label htmlFor="charge-delivery-date" className="block text-xs font-bold text-[var(--dim)]">{t("chat.chargeDeliveryDate")}</label>
+                        <input
+                          id="charge-delivery-date"
+                          {...FIELDS.sendChatCharge.deliveryDate}
+                          type="date"
+                          value={chargeForm.deliveryDate}
+                          onChange={(e) => setChargeForm({ ...chargeForm, deliveryDate: e.target.value })}
+                          className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                        />
+                      </div>
                       <button
                         type="submit"
                         disabled={chargeMut.isPending || !convKey || chargeForm.title.trim().length < 3 || !(Number(chargeForm.amount) > 0)}
@@ -2265,7 +2755,117 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       When sending is blocked the whole card stays
                       visible in a disabled state and the reason is
                       explained in a strip INSIDE the composer. */}
-                  <form onSubmit={submit} aria-disabled={composerBlocked || undefined} className={`rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition ${composerBlocked ? "" : "focus-within:border-[var(--accent)]"}`}>
+                  {/* VOICE CONSENT — tapping the mic opens this panel
+                      BEFORE anything records: live transcription is
+                      done by the browser's own speech service (in
+                      Chrome, Google), so the sender chooses, with the
+                      recipient named, whether this note's audio goes
+                      there or the note records voice-only. Nothing is
+                      captured while this panel is up. */}
+                  {voiceAsk && recPhase === "idle" && (
+                    <div className="menu-in rounded-[26px] border border-[var(--accent)] bg-[var(--bg)] p-4 shadow-[0_14px_36px_rgba(36,107,253,0.16)]" role="dialog" aria-label={t("chat.voiceConsentTitle")}>
+                      <p className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+                        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-white">
+                          <Mic size={16} aria-hidden="true" />
+                        </span>
+                        {t("chat.voiceConsentTitle")}
+                      </p>
+                      <p className="mt-2 text-[13px] leading-relaxed text-[var(--dim)]">{t("chat.voiceConsentBody")}</p>
+                      <div className="mt-3 grid gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void startVoice(true)}
+                          className="w-full rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99]"
+                        >
+                          {t("chat.voiceWithTranscript")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void startVoice(false)}
+                          className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-extrabold text-[var(--text)] transition hover:border-[var(--accent)] active:scale-[0.99]"
+                        >
+                          {t("chat.voiceWithoutTranscript")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVoiceAsk(false)}
+                          className="w-full rounded-xl px-4 py-2 text-sm font-bold text-[var(--dim)] transition hover:text-[var(--text)] active:scale-[0.99]"
+                        >
+                          {t("chat.voiceCancel")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {/* VOICE RECORDER — while a note is being recorded
+                      (or sent) this panel takes the composer's place:
+                      a live mic wave that dances with the sender's
+                      voice, the running timer, and the LIVE transcript
+                      writing itself word by word under a green live
+                      dot. Discard throws the take away; send uploads
+                      the clip with its transcript encrypted. */}
+                  {recPhase !== "idle" && (
+                    <div className="menu-in rounded-[26px] border border-[var(--accent)] bg-[var(--bg)] p-3 shadow-[0_14px_36px_rgba(36,107,253,0.16)]" role="status" aria-label={t("chat.recording")}>
+                      <div className="flex items-center gap-3">
+                        <span className="voice-ring relative grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--red)] text-white">
+                          <Mic size={19} aria-hidden="true" />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+                            <span className="rec-dot h-2 w-2 shrink-0 rounded-full bg-[var(--red)]" aria-hidden="true" />
+                            {recPhase === "sending" ? t("chat.voiceSending") : t("chat.recording")}
+                            <span className="tabular-nums text-[var(--accent)]">{fmtVoiceTime(recSeconds)} / {fmtVoiceTime(MAX_VOICE_SEC)}</span>
+                          </p>
+                          <div className="mt-1 flex h-6 items-center gap-[3px]" aria-hidden="true">
+                            {voiceWave(7, 28).map((p, i) => (
+                              <span
+                                key={i}
+                                className="voice-live-bar w-[3px] rounded-full bg-[var(--accent)]"
+                                style={{ height: "22px", transform: `scaleY(${Math.max(0.08, Math.min(1, recLevel * (0.35 + p)))}` }}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => stopVoice(false)}
+                          disabled={recPhase === "sending"}
+                          aria-label={t("chat.voiceDiscard")}
+                          className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--red)] transition hover:bg-[var(--red-soft)] active:scale-90 disabled:opacity-40"
+                        >
+                          <Trash2 size={17} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => stopVoice(true)}
+                          disabled={recPhase === "sending"}
+                          aria-label={t("chat.voiceSend")}
+                          className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-white shadow-[0_10px_22px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-90 disabled:opacity-40"
+                        >
+                          <Send size={18} aria-hidden="true" />
+                        </button>
+                      </div>
+                      <div className="mt-3 rounded-2xl bg-[var(--surface)] px-3.5 py-2.5">
+                        <p className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-wide text-[var(--accent)]">
+                          {recTranscriptOn && <span className="dot-ring h-1.5 w-1.5 rounded-full bg-[var(--green)]" aria-hidden="true" />}
+                          {recTranscriptOn ? t("chat.liveTranscript") : t("chat.voiceTranscript")}
+                        </p>
+                        {!recTranscriptOn ? (
+                          <p className="mt-1 text-[13px] italic leading-relaxed text-[var(--faint)]">{t("chat.voiceTranscriptOff")}</p>
+                        ) : recogUnsupported ? (
+                          <p className="mt-1 text-[13px] italic leading-relaxed text-[var(--faint)]">{t("chat.voiceNoTranscript")}</p>
+                        ) : recFinal || recInterim ? (
+                          <p className="mt-1 text-sm leading-relaxed text-[var(--text)]" aria-live="polite">
+                            {recFinal}
+                            {recInterim && <span className="italic text-[var(--faint)]">{recFinal ? " " : ""}{recInterim}</span>}
+                            <span className="type-caret ml-0.5 inline-block h-3.5 w-[2px] translate-y-0.5 bg-[var(--accent)]" aria-hidden="true" />
+                          </p>
+                        ) : (
+                          <p className="mt-1 text-[13px] leading-relaxed text-[var(--faint)]">{t("chat.voiceHint")}</p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  <form onSubmit={submit} aria-disabled={composerBlocked || undefined} className={`${recPhase !== "idle" || voiceAsk ? "hidden" : ""} rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition ${composerBlocked ? "" : "focus-within:border-[var(--accent)]"}`}>
                     {composerBlocked && (
                       <div className={`mb-1.5 flex items-start gap-2.5 rounded-[20px] px-3.5 py-3 ${planBlocked || purchaseBlocked ? "bg-[var(--amber-soft)]" : "bg-[var(--accent-soft)]"}`} role="status">
                         <Lock size={16} className={`mt-0.5 shrink-0 ${planBlocked || purchaseBlocked ? "text-[var(--amber)]" : "text-[var(--accent)]"}`} aria-hidden="true" />
@@ -2357,6 +2957,28 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                           <CircleDollarSign size={19} aria-hidden="true" />
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          // With a speech service available, the tap
+                          // only OPENS the consent choice — recording
+                          // (and any audio leaving the device) waits
+                          // for the sender's explicit pick. Without
+                          // one, the note simply records voice-only.
+                          if (speechRecogAvailable()) {
+                            setNotice("");
+                            setPanel("none");
+                            setVoiceAsk(true);
+                          } else {
+                            void startVoice(false);
+                          }
+                        }}
+                        disabled={composerBlocked || recPhase !== "idle"}
+                        aria-label={t("chat.recordVoice")}
+                        className="grid h-10 w-10 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--accent)] active:scale-90 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-[var(--dim)]"
+                      >
+                        <Mic size={19} aria-hidden="true" />
+                      </button>
                       <span className="flex-1" />
                       <button
                         type="submit"
@@ -3196,6 +3818,7 @@ export function Notifications({ shell }: { shell: Shell }) {
         <PageTitle title="Notificaciones" sub="Propuestas, mensajes, pagos, verificaciones y tu membresía." />
         <button type="button" disabled={mark.isPending} onClick={() => mark.mutate()} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Marcar todo como leído</button>
       </div>
+      <AppInstallCard userId={userId} compact />
       {notifs.data && notifs.data.notifications.length === 0 && (
         <div className="mt-6"><EmptyState title="Sin notificaciones" body="Aquí verás nuevas propuestas, mensajes, pagos confirmados y avisos de tu membresía." /></div>
       )}
@@ -4459,6 +5082,8 @@ export function Account({ shell }: { shell: Shell }) {
           <LanguageToggle value={shell.lang} onChange={shell.setLang} />
         </div>
       </section>
+
+      <AppInstallCard userId={userId} />
 
       <section aria-labelledby="changepw-h" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
         <h2 id="changepw-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">

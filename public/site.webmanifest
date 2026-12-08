@@ -3,6 +3,7 @@
   "short_name": "KYVA",
   "description": "KYVA AGENCY — El lugar donde la oferta encuentra su demanda. Marketplace de servicios profesionales en México.",
   "lang": "es-MX",
+  "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

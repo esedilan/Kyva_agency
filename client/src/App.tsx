@@ -31,6 +31,7 @@ import { AiMatch } from "./views-new";
 import { StoryDetail, SuccessStories } from "./views-stories";
 import { GuidedTour } from "./tour";
 import { ensureChatKeys } from "./e2ee";
+import { ensurePushSubscription, routeForOpen } from "./pwa";
 
 const STORAGE_KEY = "kyva-user-id";
 const SPLASH_KEY = "kyva-splash-seen";
@@ -313,6 +314,18 @@ export function App() {
   });
   const [menuOpen, setMenuOpen] = useState(false);
   const [googleError, setGoogleError] = useState("");
+  // Web Push deep link: a tapped phone notification lands on
+  // ?open=<screen>; the value is kept until the session is live and
+  // then turned into a real route (see the effect below `go`).
+  const [initialOpen] = useState<string>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get("open") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const pendingOpen = useRef<string>(initialOpen);
+  const pushSyncedFor = useRef(0);
   // New-user AI tour: offered once, only to accounts whose server-side
   // tour flag is still open (genuinely new accounts — see migration
   // 0014), after the splash has left.
@@ -357,26 +370,43 @@ export function App() {
   const [kubiDocked, setKubiDocked] = useState(false);
   useEffect(() => {
     let raf = 0;
+    // THE REAL SCROLLER: the page never scrolls the window — it
+    // scrolls inside the fixed SDK root element
+    // ([data-generated-space-root]). The previous version listened
+    // for "scroll" on the WINDOW and trusted the event to bubble up
+    // from that container; on mobile Safari (and the production
+    // shell) element scroll events do NOT reliably bubble, so the
+    // listener never fired and KUBI's dock-in at 160px never
+    // happened. Now the listener is attached DIRECTLY to the
+    // container element itself, with a capture-phase window listener
+    // as a second net (capture descends through every scroller, so
+    // inner containers like the STORIES feed are heard too), and the
+    // offset is always read back from the container element.
+    const scroller = scrollRootEl();
     const onScroll = (e?: Event) => {
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         // Read the real scroller (the fixed SDK root), not the
-        // document: the window never scrolls in this shell.
-        const el = scrollRootEl() ?? document.documentElement;
+        // document: the window never scrolls in this shell. In a
+        // plain document-flow host the scrolling element (and
+        // window.scrollY) is the fallback, so the same thresholds
+        // work in both shells.
+        const el = scrollRootEl() ?? document.scrollingElement ?? document.documentElement;
         const max = el.scrollHeight - el.clientHeight;
-        const pct = max > 0 ? Math.min(1, Math.max(0, el.scrollTop / max)) : 0;
+        const rootTop = Math.max(el.scrollTop, window.scrollY || 0);
+        const pct = max > 0 ? Math.min(1, Math.max(0, rootTop / max)) : 0;
         if (progressRef.current) {
           progressRef.current.style.transform = `scaleX(${pct})`;
         }
         // The STORIES feed scrolls inside its own snap container
-        // without moving the root — but its scroll events bubble up
-        // to this same listener, so on that route the container's
+        // without moving the root — the capture-phase listener hears
+        // it on its way down, so on that route the container's
         // offset also counts toward the header's condense thresholds.
         // Scoped to STORIES so no other screen's inner scroller
         // (chat, panels) changes behavior.
         const target = e?.target;
         const innerTop = route.name === "stories" && target instanceof HTMLElement ? target.scrollTop : 0;
-        const top = Math.max(el.scrollTop, innerTop);
+        const top = Math.max(rootTop, innerTop);
         setScrolled((prev) => (prev ? top > 12 : top > 56));
         // Same combined offset drives the STORIES mobile AI MATCH
         // dock: the feed's snap container scrolls without moving the
@@ -389,11 +419,20 @@ export function App() {
       });
     };
     onScroll();
-    // Element scroll events bubble, so the window listener hears the
-    // root scroller too; the resize listener covers viewport changes.
+    // Listen on the container ITSELF (element scroll events do not
+    // reliably bubble to the window on mobile browsers — that was
+    // the bug), plus a capture-phase window listener that hears every
+    // descendant scroller on its way down, plus the plain window
+    // listener for document-flow hosts. The resize listener covers
+    // viewport changes. All three feed the same rAF-throttled
+    // handler, so duplicates cost nothing.
+    if (scroller) scroller.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("scroll", onScroll, { passive: true, capture: true });
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", onScroll);
     return () => {
+      if (scroller) scroller.removeEventListener("scroll", onScroll);
+      window.removeEventListener("scroll", onScroll, { capture: true });
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("resize", onScroll);
       cancelAnimationFrame(raf);
@@ -561,6 +600,50 @@ export function App() {
       window.history.scrollRestoration = "manual";
     } catch { /* older engines: the ladder below still applies */ }
   }, []);
+
+  // Web Push: honor the notification's destination once the session
+  // is live (a cold start from a tapped notification carries it in
+  // ?open=; without a session, sign-in comes first and the
+  // destination right after). The parameter is cleaned so a reload
+  // never re-navigates.
+  useEffect(() => {
+    if (!user || !pendingOpen.current) return;
+    const target = routeForOpen(pendingOpen.current);
+    pendingOpen.current = "";
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has("open")) {
+        url.searchParams.delete("open");
+        window.history.replaceState(null, "", url.toString());
+      }
+    } catch { /* noop */ }
+    if (target) go(target);
+  }, [user, go]);
+
+  // A notification tapped while KYVA is already open arrives as a
+  // service-worker message instead of a fresh load.
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const onMessage = (e: MessageEvent) => {
+      const data = e.data as { type?: string; open?: string } | null;
+      if (!data || data.type !== "kyva-open" || !data.open) return;
+      const target = routeForOpen(data.open);
+      if (!target) return;
+      if (user) go(target);
+      else pendingOpen.current = data.open;
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, [user, go]);
+
+  // Push subscription housekeeping: on each sign-in, if the user
+  // already granted notification permission on this device, silently
+  // refresh the server-side subscription so it never goes stale.
+  useEffect(() => {
+    if (!user || pushSyncedFor.current === user.id) return;
+    pushSyncedFor.current = user.id;
+    void ensurePushSubscription(user.id);
+  }, [user]);
 
   // Every route change starts at the top of the new screen — including
   // the ones that bypass `go` (sign-out, admin door, Google return) —

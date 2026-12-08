@@ -36,3 +36,16 @@ for (const name of [
   const src = join(here, "..", "public", name);
   if (existsSync(src)) copyFileSync(src, join(here, "dist", name));
 }
+
+// The service worker ships ONLY with the public deployment build
+// (vercel.json sets KYVA_PUBLIC_DEPLOY=1): the Muse artifact pipeline
+// bundles the client into a single JS file and cannot carry a second
+// .js in dist, and inside the Muse shell a service worker could not
+// control the app anyway. On the public site /sw.js is a real file at
+// the root, so Vercel serves it directly (ahead of the SPA rewrite)
+// and KYVA becomes installable with Web Push there — which is where
+// people actually install it on their phones.
+if (process.env.KYVA_PUBLIC_DEPLOY === "1") {
+  const src = join(here, "..", "public", "sw.js");
+  if (existsSync(src)) copyFileSync(src, join(here, "dist", "sw.js"));
+}

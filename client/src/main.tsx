@@ -3,7 +3,12 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { registerServiceWorker } from "./pwa";
 import "./theme.css";
+
+// PWA: the service worker (offline shell + Web Push receiver) is
+// registered once the page loads; the app works unchanged without it.
+registerServiceWorker();
 
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {

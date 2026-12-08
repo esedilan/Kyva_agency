@@ -162,6 +162,27 @@
       "when": 1796720078500,
       "tag": "0023_connect_calls_and_conferences",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1796747713598,
+      "tag": "0024_chat_voice_messages_audio_blob",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1796748964289,
+      "tag": "0025_contract_deliverables_and_delivery_date",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1796749463626,
+      "tag": "0026_push_subscriptions_pwa",
+      "breakpoints": true
     }
   ]
 }
