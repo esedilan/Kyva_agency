@@ -323,9 +323,9 @@ const DEPLOYMENT = {
   host: "kyvaagency.vercel.app",
   platform: "Vercel",
   ssl: "Automático y gratuito en Vercel (HTTPS, renovación automática)",
-  buildCommand: "bun run build",
+  buildCommand: "HATCH_SPACES_BUILD_DRIVER=1 bun run build",
   outputDirectory: "client/dist",
-  database: "Base de datos de la plataforma (usuarios, perfiles, solicitudes, propuestas, conversaciones, mensajes, contratos, pagos, reseñas y notificaciones)",
+  database: "Persistente en producción: base libSQL (Turso) del propietario vía DATABASE_URL — las funciones de Vercel (api/actions.ts) corren las mismas acciones contra ella, aplican las migraciones al primer uso y el catálogo con los perfiles se siembra solo; las imágenes (avatares, portadas, cédulas) viven en la misma base y se sirven con api/blob.ts",
   realtime: "KYVA CONNECT y notificaciones con actualización en vivo por sondeo (mensajes 2.5 s, bandeja 4 s, notificaciones 8 s, contadores 10 s)",
 } as const;
 
@@ -1801,6 +1801,12 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
       const rows = await db.select().from(schema.profiles);
+      // The owner's name is part of the searchable text: people look
+      // professionals up by name ("Araceli", "Néstor"), and a profile
+      // whose business name differs from the person's name must still
+      // be found.
+      const userRows = await db.select().from(schema.users);
+      const nameOfUser = new Map(userRows.map((u) => [u.id, u.name]));
       const q = args.query.trim();
       const loc = normalizeText(args.location);
       const filtered = rows.filter((p) => {
@@ -1811,7 +1817,7 @@ export const Actions = {
         if (args.verifiedOnly && !p.identityVerified) return false;
         if (loc && !normalizeText(p.location).includes(loc)) return false;
         if (q) {
-          const hay = `${p.businessName} ${p.headline} ${p.category} ${p.specialties} ${p.location}`;
+          const hay = `${nameOfUser.get(p.userId) ?? ""} ${p.businessName} ${p.headline} ${p.category} ${p.specialties} ${p.location}`;
           if (!textMatches(hay, q)) return false;
         }
         return true;
