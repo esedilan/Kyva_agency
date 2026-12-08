@@ -80,5 +80,13 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   {
     "name": "0019_contact_us_inbox_and_captcha_challenges.sql",
     "sql": "CREATE TABLE `contact_messages` (\n\t`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n\t`name` text NOT NULL,\n\t`email` text NOT NULL,\n\t`subject` text DEFAULT 'general' NOT NULL,\n\t`message` text NOT NULL,\n\t`delivery_status` text DEFAULT 'queued' NOT NULL,\n\t`created_at` integer NOT NULL\n);\n--> statement-breakpoint\nCREATE TABLE `contact_challenges` (\n\t`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n\t`token_hash` text NOT NULL,\n\t`answer_hash` text NOT NULL,\n\t`expires_at` integer NOT NULL,\n\t`used_at` integer,\n\t`created_at` integer NOT NULL\n);\n"
+  },
+  {
+    "name": "0020_story_attached_pdf_document.sql",
+    "sql": "ALTER TABLE `success_stories` ADD COLUMN `doc_blob_key` text DEFAULT '' NOT NULL;\n"
+  },
+  {
+    "name": "0021_review_photos_and_contract_service_link.sql",
+    "sql": "ALTER TABLE `reviews` ADD COLUMN `image_keys` text DEFAULT '' NOT NULL;\n--> statement-breakpoint\nALTER TABLE `contracts` ADD COLUMN `service_id` integer REFERENCES `services`(`id`);\n"
   }
 ];

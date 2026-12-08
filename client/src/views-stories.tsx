@@ -765,15 +765,18 @@ export function StoryDetail({ shell, storyId }: { shell: Shell; storyId: number 
           <p className="mt-4 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-xs font-medium leading-relaxed text-[var(--dim)]">{t("stories.exampleNote")}</p>
         )}
 
-        {/* El documento del caso, incrustado en la página */}
-        {story.mediaType === "pdf" && story.mediaUrl && (
+        {/* El documento del caso, incrustado en la página. Aparece
+            SIEMPRE que el caso tenga un PDF: cuando el caso ES un
+            documento (su media principal) o cuando trae un PDF
+            adjunto, sea video, imagen o texto. */}
+        {((story.mediaType === "pdf" && story.mediaUrl) || story.docUrl) && (
           <section className="mt-8" aria-label={t("stories.documentTitle")}>
             <h2 className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
               <FileText size={18} className="text-[var(--accent)]" aria-hidden="true" /> {t("stories.documentTitle")}
             </h2>
             <div className="mt-4 overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-4">
               <PdfViewer
-                src={story.mediaUrl}
+                src={story.mediaType === "pdf" && story.mediaUrl ? story.mediaUrl : story.docUrl}
                 ariaLabel={story.title}
                 labels={{
                   loading: "Cargando documento…",
@@ -932,6 +935,7 @@ function UploadStory({ shell, onDone }: { shell: Shell; onDone: (msg: string) =>
   const [contractId, setContractId] = useState(0);
   const [media, setMedia] = useState<{ dataBase64: string; mimeType: string; fileName: string } | null>(null);
   const [thumb, setThumb] = useState<{ dataBase64: string; mimeType: string } | null>(null);
+  const [doc, setDoc] = useState<{ dataBase64: string; mimeType: string; fileName: string } | null>(null);
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
 
@@ -945,10 +949,10 @@ function UploadStory({ shell, onDone }: { shell: Shell; onDone: (msg: string) =>
   const create = useMutation({
     mutationFn: async () => await api.createSuccessStory({
       userId: user!.id, title, description, category, clientLabel, resultText, contractId, mediaType,
-      media: media ?? undefined, thumb: thumb ?? undefined,
+      media: media ?? undefined, thumb: thumb ?? undefined, document: doc ?? undefined,
     }),
     onSuccess: (r) => {
-      setTitle(""); setDescription(""); setClientLabel(""); setResultText(""); setMedia(null); setThumb(null); setContractId(0);
+      setTitle(""); setDescription(""); setClientLabel(""); setResultText(""); setMedia(null); setThumb(null); setDoc(null); setContractId(0);
       onDone(r.status === "flagged" ? t("stories.flaggedOk") : t("stories.publishedOk"));
     },
     onError: (e) => setError(e instanceof Error ? e.message : "No se pudo publicar el caso."),
@@ -1001,6 +1005,19 @@ function UploadStory({ shell, onDone }: { shell: Shell; onDone: (msg: string) =>
       setThumb({ dataBase64: f.dataBase64, mimeType: file.type || f.mimeType });
     } catch { setError("No se pudo leer la portada."); }
   };
+  const pickDoc = async (file: File | undefined) => {
+    if (!file) return;
+    setError("");
+    setReading(true);
+    try {
+      const f = await fileToBase64(file);
+      setDoc({ dataBase64: f.dataBase64, mimeType: file.type || f.mimeType, fileName: file.name });
+    } catch {
+      setError("No se pudo leer el documento. Inténtalo de nuevo.");
+    } finally {
+      setReading(false);
+    }
+  };
 
   const accept = mediaType === "video" ? "video/mp4,video/webm,video/quicktime" : mediaType === "pdf" ? "application/pdf" : "image/jpeg,image/png,image/webp";
   const pickLabel = mediaType === "video" ? t("stories.pickVideo") : mediaType === "pdf" ? t("stories.pickPdf") : t("stories.pickImage");
@@ -1021,7 +1038,7 @@ function UploadStory({ shell, onDone }: { shell: Shell; onDone: (msg: string) =>
           <button
             key={k}
             type="button"
-            onClick={() => { setMediaType(k); setMedia(null); setThumb(null); }}
+            onClick={() => { setMediaType(k); setMedia(null); setThumb(null); setDoc(null); }}
             aria-pressed={mediaType === k}
             className={`flex flex-col items-center gap-2 rounded-2xl px-2 py-3 text-[11px] font-bold transition active:scale-95 ${mediaType === k ? "bg-[var(--navy)] text-white" : "bg-[var(--surface-2)] text-[var(--dim)]"}`}
           >
@@ -1073,6 +1090,21 @@ function UploadStory({ shell, onDone }: { shell: Shell; onDone: (msg: string) =>
               <span className="min-w-0 flex-1 truncate">{media ? media.fileName : pickLabel}</span>
               <input type="file" accept={accept} className="sr-only" aria-label={pickLabel} onChange={(e) => { void pickFile(e.target.files?.[0]); e.target.value = ""; }} />
             </label>
+          </div>
+        )}
+        {mediaType !== "pdf" && (
+          <div>
+            <span className={labelCls}>{t("stories.fDoc")}</span>
+            <label className="mt-1 flex cursor-pointer items-center gap-4 rounded-xl border border-dashed border-[var(--border)] bg-[var(--bg)] px-4 py-4 text-sm font-semibold text-[var(--dim)] transition hover:border-[var(--accent)]">
+              <FileText size={17} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">{doc ? doc.fileName : t("stories.fDocPick")}</span>
+              <input type="file" accept="application/pdf" className="sr-only" aria-label={t("stories.fDoc")} onChange={(e) => { void pickDoc(e.target.files?.[0]); e.target.value = ""; }} />
+            </label>
+            {doc && (
+              <button type="button" onClick={() => setDoc(null)} className="mt-2 text-xs font-bold text-[var(--red)] transition active:scale-95">
+                {t("stories.fDocRemove")}
+              </button>
+            )}
           </div>
         )}
         {(mediaType === "video" || mediaType === "pdf") && (

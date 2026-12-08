@@ -4,8 +4,8 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, BellRing, Bookmark, Building2, CalendarClock, Check, Clock, CreditCard, Crown, FileCheck2, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
-Mail, MapPin, Megaphone, MessageCircle, PlusCircle, RefreshCw, Repeat, Scale, Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Wallet, X, Zap,
+ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, BellRing, Bookmark, Building2, CalendarClock, Check, Clock, CreditCard, Crown, Eye, FileCheck2, FileText, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
+Mail, MapPin, Megaphone, MessageCircle, Play, PlusCircle, RefreshCw, Repeat, Scale, Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Wallet, X, Zap,
 } from "lucide-react";
 import { api } from "./api";
 import type { Shell } from "./types";
@@ -1140,6 +1140,9 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
   const results = useQuery({
     queryKey: ["search", { query, category, location, modality, maxPrice, availableOnly, verifiedOnly, sort }],
     queryFn: () => api.searchProfessionals({ query, category, location, modality, maxPrice, availableOnly, verifiedOnly, sort }),
+    // Calificaciones y conteos de reseñas EN VIVO en las tarjetas:
+    // la búsqueda se refresca sola cada 15 s sin perder los filtros.
+    refetchInterval: 15000,
   });
 
   const suggestions = useMemo(() => {
@@ -1479,6 +1482,17 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   const data = useQuery({
     queryKey: ["professional", profileId, shell.user?.id ?? 0],
     queryFn: () => api.getProfessional({ profileId, viewerId: shell.user?.id ?? 0 }),
+    // Calificaciones y reseñas EN VIVO: el perfil se refresca solo
+    // cada 10 s, así una reseña recién publicada aparece sin recargar.
+    refetchInterval: 10000,
+  });
+  // Casos de éxito del creador de este perfil (KYVA STORIES), también
+  // con contadores en vivo (vistas y likes por sondeo).
+  const proStories = useQuery({
+    queryKey: ["proStories", data.data?.profile.userId ?? 0, shell.user?.id ?? 0],
+    queryFn: () => api.listSuccessStories({ viewerId: shell.user?.id ?? 0, authorUserId: data.data!.profile.userId }),
+    enabled: !!data.data,
+    refetchInterval: 10000,
   });
   const [reportReason, setReportReason] = useState("");
   const [showReport, setShowReport] = useState(false);
@@ -1578,7 +1592,8 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   }
   if (data.error || !data.data) return <div className="mx-auto max-w-5xl px-4 py-10"><EmptyState title="Perfil no disponible" body="Este perfil ya no está publicado en KYVA." /></div>;
 
-  const { profile, services, reviews, viewerHasPaidContract } = data.data;
+  const { profile, services, reviews, serviceStats, viewerHasPaidContract } = data.data;
+  const statsByService = new Map(serviceStats.map((s) => [s.serviceId, s]));
   const isOwn = shell.user?.id === profile.userId;
   // Direct chat door: unlocked only when the viewer already paid this
   // professional (the server enforces the same rule in
@@ -1789,6 +1804,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
           <div className="mt-4 space-y-3.5" role="radiogroup" aria-label={t("detail.chooseService")}>
             {services.map((s, i) => {
               const selected = selectedService?.id === s.id;
+              const st = statsByService.get(s.id);
               const inner = (
                 <>
                   <span className="min-w-0 flex-1">
@@ -1797,6 +1813,19 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                       <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">{t("detail.fixedPrice")}</span>
                     </span>
                     {s.description && <span className="mt-1 line-clamp-2 block text-sm leading-relaxed text-[var(--dim)]">{s.description}</span>}
+                    {/* Calificación EN VIVO de ESTE servicio: nace solo
+                        de las reseñas de contrataciones que contrataron
+                        este servicio exacto. */}
+                    {st ? (
+                      <span className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+                        <Stars value={st.rating} size={12} />
+                        <span className="font-extrabold text-[var(--text)]">{st.rating.toFixed(1)}</span>
+                        <span className="font-semibold text-[var(--faint)]">· {st.reviewCount} {st.reviewCount === 1 ? "reseña" : "reseñas"} de este servicio</span>
+                        <span className="inline-flex items-center gap-1 font-bold text-[var(--green)]"><span className="dot-ring h-1.5 w-1.5 rounded-full bg-[var(--green)]" aria-hidden="true" /> En vivo</span>
+                      </span>
+                    ) : (
+                      <span className="mt-2 block text-xs font-semibold text-[var(--faint)]">Sin reseñas de este servicio todavía</span>
+                    )}
                     {s.deliveryTime && (
                       <span className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[var(--faint)]">
                         <Clock size={12} aria-hidden="true" /> {s.deliveryTime}
@@ -1853,8 +1882,70 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
             </p>
           )}
 
+          {/* CASOS DE ÉXITO DEL CREADOR — los casos que este profesional
+              publicó en KYVA STORIES, con vistas y likes en vivo. Cada
+              tarjeta abre la mini landing completa del caso. */}
+          {(proStories.data?.stories.length ?? 0) > 0 && (
+            <>
+              <Reveal>
+                <h2 className="mt-10 flex flex-wrap items-center gap-2.5 text-lg font-extrabold text-[var(--text)]">
+                  Casos de éxito de {displayName}
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wide text-[#14704f]">
+                    <span className="dot-ring h-1.5 w-1.5 rounded-full bg-[var(--green)]" aria-hidden="true" /> En vivo
+                  </span>
+                </h2>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">Trabajo real publicado por {displayName} en KYVA STORIES: el resultado, su documento y cuántas personas lo han visto, actualizado en tiempo real.</p>
+              </Reveal>
+              <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                {proStories.data!.stories.map((s, i) => {
+                  const cover = s.thumbUrl || (s.mediaType === "image" ? s.mediaUrl : "") || categoryImage(s.category);
+                  return (
+                    <Reveal key={s.id} delay={i * 60}>
+                      <button
+                        type="button"
+                        onClick={() => shell.go({ name: "story", storyId: s.id })}
+                        className="glass lift block w-full overflow-hidden rounded-[24px] text-left"
+                        aria-label={`Ver caso de éxito: ${s.title}`}
+                      >
+                        <span className="relative block">
+                          <img src={cover} alt="" className="h-36 w-full object-cover" loading="lazy" />
+                          <span className="absolute left-3 top-3 inline-flex items-center gap-1 rounded-full bg-black/50 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wide text-white backdrop-blur-md">
+                            {s.mediaType === "video" ? <Play size={11} aria-hidden="true" /> : s.mediaType === "pdf" ? <FileText size={11} aria-hidden="true" /> : null}
+                            {s.category}
+                          </span>
+                          {s.isExample && <span className="absolute right-3 top-3 rounded-full bg-[var(--amber)] px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wide text-[#231a00]">{t("stories.example")}</span>}
+                          {s.docUrl && s.mediaType !== "pdf" && (
+                            <span className="absolute bottom-3 left-3 inline-flex items-center gap-1 rounded-full bg-black/50 px-2.5 py-1 text-[10px] font-bold text-white backdrop-blur-md">
+                              <FileText size={11} aria-hidden="true" /> PDF adjunto
+                            </span>
+                          )}
+                        </span>
+                        <span className="block p-4">
+                          <span className="block truncate text-sm font-extrabold text-[var(--text)]">{s.title}</span>
+                          {s.resultText && <span className="mt-1 line-clamp-2 block text-[13px] font-semibold leading-snug text-[#14704f]">{s.resultText}</span>}
+                          <span className="mt-3 flex items-center gap-4 text-xs font-bold text-[var(--dim)]">
+                            <span className="inline-flex items-center gap-1.5"><Eye size={14} className="text-[var(--accent)]" aria-hidden="true" /> {s.viewsCount} {t("stories.views")}</span>
+                            <span className="inline-flex items-center gap-1.5"><Heart size={14} className="text-[var(--red)]" aria-hidden="true" /> {s.likesCount} {t("stories.likes")}</span>
+                            <span className="ml-auto font-extrabold text-[var(--accent)]">{t("stories.viewCase")}</span>
+                          </span>
+                        </span>
+                      </button>
+                    </Reveal>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
           <Reveal>
-            <h2 className="mt-10 text-lg font-extrabold text-[var(--text)]">Reseñas de contrataciones verificadas</h2>
+            <h2 className="mt-10 flex flex-wrap items-center gap-2.5 text-lg font-extrabold text-[var(--text)]">
+              Reseñas de contrataciones verificadas
+              {reviews.length > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wide text-[#14704f]">
+                  <span className="dot-ring h-1.5 w-1.5 rounded-full bg-[var(--green)]" aria-hidden="true" /> En vivo · {reviews.length} {reviews.length === 1 ? "reseña" : "reseñas"}
+                </span>
+              )}
+            </h2>
             {reviews.length === 0 && (
               <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">Todavía no hay reseñas. En KYVA las reseñas solo pueden dejarse después de una contratación completada y pagada en la plataforma.</p>
             )}
@@ -1874,6 +1965,17 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                     Calidad {r.quality} · Comunicación {r.communication} · Profesionalismo {r.professionalism} · Puntualidad {r.punctuality} · {fmtDate(r.createdAt)}
                   </p>
                   {r.comment && <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{r.comment}</p>}
+                  {/* Fotos que el cliente adjuntó a su reseña: la
+                      evidencia visual de lo que recibió. */}
+                  {r.imageUrls.length > 0 && (
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {r.imageUrls.map((u, j) => (
+                        <a key={u} href={u} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-xl ring-1 ring-[var(--border)] transition hover:opacity-90" aria-label={`Foto ${j + 1} de la reseña de ${r.clientName} (abrir en grande)`}>
+                          <img src={u} alt={`Foto ${j + 1} adjunta a la reseña de ${r.clientName}`} className="h-20 w-20 object-cover" loading="lazy" />
+                        </a>
+                      ))}
+                    </div>
+                  )}
                   {r.response && <p className="mt-3 rounded-2xl bg-[var(--surface-2)] px-3.5 py-2.5 text-sm text-[var(--dim)]"><span className="font-bold text-[var(--text)]">Respuesta del profesional: </span>{r.response}</p>}
                 </li>
               </Reveal>
@@ -3104,6 +3206,27 @@ export function Help({ shell }: { shell: Shell }) {
     <div className="mx-auto max-w-5xl px-4 py-10">
       <h1 className="text-3xl font-extrabold text-[var(--text)]">Centro de ayuda</h1>
       <p className="mt-1 text-sm text-[var(--dim)]">Guías rápidas para sacar el máximo de KYVA como cliente o profesional.</p>
+
+      {/* CENTRO DE CONTACTO — la puerta directa al equipo KYVA: el
+          formulario escribe al correo dedicado de contacto y cada
+          mensaje queda guardado y atendido desde KYVA ADMIN. */}
+      <div className="glass-strong mt-7 flex flex-col items-start gap-4 rounded-[24px] p-6 sm:flex-row sm:items-center">
+        <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-[var(--accent)] text-white shadow-[0_10px_24px_rgba(36,107,253,0.35)]">
+          <Mail size={22} aria-hidden="true" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h2 className="font-extrabold text-[var(--text)]">¿No encuentras tu respuesta? Habla con el equipo KYVA</h2>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">El centro de contacto es la vía directa: tu mensaje llega al correo dedicado de KYVA y queda registrado para darte seguimiento. Sin intermediarios y sin perder tu mensaje.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => shell.go({ name: "contact" })}
+          className="shine inline-flex shrink-0 items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white shadow-[0_12px_26px_rgba(36,107,253,0.35)] transition hover:opacity-95 active:scale-[0.98]"
+        >
+          <Send size={15} aria-hidden="true" /> Ir al centro de contacto
+        </button>
+      </div>
+
       <div className="mt-7 grid gap-4 sm:grid-cols-2">
         {topics.map((x) => (
           <div key={x.t} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
@@ -3116,7 +3239,7 @@ export function Help({ shell }: { shell: Shell }) {
         ))}
       </div>
       <div className="mt-8 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6">
-        <h2 className="font-extrabold text-[var(--text)]">Términos y privacidad (resumen)</h2>
+        <h2 className="font-extrabold text-[var(--text)]">Términos y Condiciones y Aviso de Privacidad</h2>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
           KYVA AGENCY es una plataforma de intermediación: conecta clientes con profesionales independientes y empresas,
           quienes son responsables de la prestación de sus servicios. Los pagos se procesan mediante proveedores
@@ -3125,8 +3248,245 @@ export function Help({ shell }: { shell: Shell }) {
           cuenta. Las conversaciones y comprobantes de contratación permanecen accesibles para las partes aunque una
           membresía se cancele.
         </p>
-        <p className="mt-3 flex items-center gap-2 text-sm font-semibold text-[var(--dim)]">
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+          Esto es solo un resumen. El documento completo —cuentas, membresías, comisión del 5%, KYVA PAY y KYVA WALLET,
+          reembolsos, disputas, reseñas, verificación, propiedad intelectual, limitación de responsabilidad y
+          jurisdicción— está en la sección íntegra de Términos y Condiciones:
+        </p>
+        <button
+          type="button"
+          onClick={() => shell.go({ name: "terms" })}
+          className="mt-4 inline-flex items-center gap-2 rounded-full bg-[var(--navy)] px-5 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98]"
+        >
+          <Scale size={15} aria-hidden="true" /> Leer los Términos y Condiciones completos
+        </button>
+        <p className="mt-4 flex items-center gap-2 text-sm font-semibold text-[var(--dim)]">
           <Landmark size={16} aria-hidden="true" /> KYVA AGENCY · El lugar donde la oferta encuentra su demanda.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * TÉRMINOS Y CONDICIONES — the platform's complete legal section.
+ * Every clause restates a rule the platform actually enforces in code
+ * (5% commission kept only on completed contracts, $50 MXN memberships
+ * per role, 2% KYVA WALLET deposit fee, verified = cédula profesional
+ * comprobada, reviews only from completed paid contracts, KYVA PAY in
+ * test mode until live charging is expressly activated, sponsorship
+ * never buys ranking/reviews/verification). Nothing here promises a
+ * service, price or protection the product does not implement.
+ */
+export function TermsPage({ shell }: { shell: Shell }) {
+  const sections: Array<{ title: string; body: string[] }> = [
+    {
+      title: "1. Objeto y naturaleza de KYVA AGENCY",
+      body: [
+        "KYVA AGENCY (en adelante, «KYVA») es una plataforma tecnológica de intermediación que pone en contacto a personas que necesitan servicios profesionales («Clientes») con profesionales independientes y empresas que los ofrecen («Profesionales»). KYVA facilita el descubrimiento, la comunicación, la contratación, el pago y el seguimiento dentro de la plataforma.",
+        "KYVA no es empleador, socio, agente ni representante de los Profesionales, y no presta por sí misma los servicios publicados. El contrato de prestación de servicios se celebra directamente entre el Cliente y el Profesional; KYVA es parte únicamente de los servicios de intermediación, procesamiento de pago y protección descritos en estos Términos.",
+        "Al crear una cuenta, publicar contenido o utilizar cualquier función de KYVA, aceptas estos Términos y Condiciones y el Aviso de Privacidad (sección 17). Si no estás de acuerdo, no utilices la plataforma.",
+      ],
+    },
+    {
+      title: "2. Definiciones",
+      body: [
+        "«Plataforma»: el sitio y las aplicaciones de KYVA AGENCY. «Cuenta»: el registro personal e intransferible de cada usuario. «Membresía»: la suscripción mensual KYVA CLIENT o KYVA PROFESSIONAL. «Contratación»: el acuerdo entre un Cliente y un Profesional creado dentro de la plataforma. «KYVA PAY»: el sistema de cobro de la plataforma. «KYVA WALLET»: el saldo interno del Cliente. «KYVA ESCROW»: la retención temporal del pago en contrataciones nuevas. «KYVA VERIFIED»: el distintivo de verificación definido en la sección 13. «KYVA STORIES»: la sección de casos de éxito. «Contenido»: todo texto, imagen, video, documento o dato que un usuario publica en la plataforma.",
+      ],
+    },
+    {
+      title: "3. Registro, elegibilidad y seguridad de la cuenta",
+      body: [
+        "Para registrarte debes tener al menos 18 años, capacidad legal para contratar y proporcionar información veraz, exacta y actualizada. Las empresas deben registrarse a nombre de quien tenga facultades para representarlas.",
+        "Tu cuenta es personal e intransferible. Eres responsable de la confidencialidad de tu contraseña y de toda actividad realizada desde tu cuenta. KYVA protege las contraseñas con técnicas criptográficas de hash con sal y múltiples iteraciones, y bloquea temporalmente el acceso tras intentos fallidos repetidos; aun así, debes avisarnos de inmediato por el centro de contacto si sospechas un acceso no autorizado.",
+        "KYVA podrá rechazar registros, o suspender o cancelar cuentas, cuando detecte información falsa, suplantación, fraude, abuso de la plataforma o incumplimiento de estos Términos, conforme a la sección 16.",
+      ],
+    },
+    {
+      title: "4. Membresías y suscripciones",
+      body: [
+        "Explorar, registrarse y publicar es gratuito. Las membresías KYVA CLIENT y KYVA PROFESSIONAL cuestan $50.00 MXN mensuales cada una, por rol: la membresía de un rol no cubre el otro. El precio vigente es siempre el publicado en la sección de Planes antes de confirmar el pago.",
+        "La membresía se renueva mensualmente mientras no la canceles. Puedes cancelarla en cualquier momento desde tu panel, en un solo paso y sin penalización; la cancelación detiene renovaciones futuras y no genera reembolso del periodo ya pagado, salvo lo dispuesto en la sección 10.",
+        "Cambiar de rol: si cambias de un rol con membresía pagada a un rol sin membresía, la plataforma te ofrece antes (a) activar también la membresía del nuevo rol y conservar todo, o (b) cambiar gratis aceptando que se cancelará la suscripción del rol anterior y se eliminarán de forma permanente los datos propios de ese rol (perfil y servicios de profesional, o solicitudes abiertas de cliente). Los contratos y comprobantes de pago nunca se eliminan, porque también son registros de la contraparte. La regla se muestra siempre antes de confirmar el cambio.",
+      ],
+    },
+    {
+      title: "5. Publicación de servicios, solicitudes y contenido",
+      body: [
+        "Los Profesionales pueden publicar su perfil y servicios aunque no cuenten con verificación (sección 13). Quien publica es el único responsable de la veracidad de su oferta: precios, alcance, tiempos de entrega, experiencia y credenciales declaradas.",
+        "Está prohibido publicar contenido falso, engañoso, ilícito, discriminatorio, que infrinja derechos de terceros (incluida propiedad intelectual e imagen), que contenga datos personales de terceros sin su consentimiento, o que ofrezca servicios cuya prestación sea ilegal o requiera autorizaciones que el Profesional no posee.",
+        "KYVA podrá retirar o dejar en revisión cualquier contenido que incumpla estos Términos o la ley, y moderar el contenido de KYVA STORIES conforme a la sección 14.",
+      ],
+    },
+    {
+      title: "6. Contrataciones entre usuarios",
+      body: [
+        "La contratación se perfecciona dentro de la plataforma cuando el Cliente acepta una propuesta o contrata un servicio publicado y el pago queda registrado en KYVA PAY. El alcance, precio y condiciones son los visibles en la contratación y en KYVA WORKSPACE.",
+        "El Profesional se obliga a prestar el servicio con la calidad, alcance y tiempos acordados; el Cliente se obliga a pagar el precio acordado y a proporcionar la información necesaria para la prestación. Los acuerdos, pagos o entregas realizados fuera de la plataforma no están cubiertos por la Garantía KYVA ni por estos mecanismos de protección, y KYVA no responde por ellos.",
+        "El chat directo entre Cliente y Profesional se habilita cuando existe una contratación pagada entre ambos, para mantener la comunicación vinculada a operaciones reales de la plataforma.",
+      ],
+    },
+    {
+      title: "7. Precios y comisión de la plataforma",
+      body: [
+        "Por cada contratación pagada, KYVA cobra una comisión del 5% sobre el importe, que se descuenta del pago: el Profesional recibe el 95% y KYVA el 5%. El desglose completo (precio, importe del Profesional y comisión) se muestra antes de pagar y en el comprobante de ambas partes. No existen cargos ocultos por publicar propuestas ni por contactar: KYVA no vende créditos por propuesta o contacto.",
+        "Las membresías ($50 MXN mensuales) se cobran íntegras a favor de KYVA. Los precios se expresan en pesos mexicanos (MXN) e incluyen los impuestos que les correspondan conforme a la legislación fiscal aplicable; los comprobantes y registros de cada operación permanecen disponibles en tu cuenta.",
+      ],
+    },
+    {
+      title: "8. KYVA PAY y procesamiento de pagos",
+      body: [
+        "Los pagos se procesan a través de proveedores de pago autorizados (actualmente Stripe Connect). KYVA nunca solicita ni almacena los números completos de tu tarjeta ni tus credenciales bancarias: esos datos los captura y custodia directamente el procesador de pagos en sus páginas seguras.",
+        "KYVA PAY opera actualmente en entorno de pruebas: ningún cargo es real ni se mueve dinero real. Cuando el cobro en vivo se active expresamente, la plataforma lo indicará de forma visible en cada pantalla de pago antes de cualquier cargo, y estos Términos se actualizarán conforme a la sección 19.",
+        "La liquidación del Profesional (95%) se registra con folio propio en el momento del pago en las contrataciones con historial verificado, o queda retenida bajo KYVA ESCROW en contrataciones nuevas, conforme a la sección 9.",
+      ],
+    },
+    {
+      title: "9. KYVA ESCROW y Garantía KYVA",
+      body: [
+        "En una relación nueva entre Cliente y Profesional, el pago queda retenido por KYVA (KYVA ESCROW) y se libera cuando el Cliente aprueba la entrega o automáticamente 48 horas después de registrada la entrega si el Cliente no responde. Si antes de la liberación se abre una disputa, la liberación se detiene hasta que KYVA RESOLVE emita resolución (sección 11).",
+        "Los Profesionales con historial verificado (cédula profesional comprobada y contrataciones completadas en la plataforma) reciben su liquidación del 95% de forma inmediata y garantizada al confirmarse el pago.",
+        "La Garantía KYVA cubre únicamente contrataciones pagadas dentro de la plataforma con KYVA PAY. No cubre acuerdos externos, pagos por fuera de KYVA PAY ni servicios distintos del alcance contratado. Las reglas completas y los plazos de reclamación están publicados en la página de la Garantía KYVA, que forma parte de estos Términos.",
+      ],
+    },
+    {
+      title: "10. Reembolsos y cancelaciones",
+      body: [
+        "Si una contratación no se completa y KYVA aprueba el reembolso, el Cliente recibe el 100% del importe pagado: KYVA también devuelve su comisión del 5%, porque la comisión solo se conserva en contrataciones completadas.",
+        "Puedes solicitar reembolso desde el detalle de tu contratación hasta 14 días naturales después de la entrega. KYVA revisará el caso con el alcance contratado, el historial de la conversación, los entregables y los comprobantes; la resolución y su desglose se notifican a ambas partes y quedan registrados en sus cuentas.",
+        "Las cancelaciones de membresía detienen renovaciones futuras y no reembolsan el periodo en curso. Los planes recurrentes pueden cancelarse en cualquier momento, sin penalización, y el mes ya pagado se mantiene vigente.",
+      ],
+    },
+    {
+      title: "11. Disputas: KYVA RESOLVE",
+      body: [
+        "Cualquiera de las partes puede abrir una disputa desde el detalle de la contratación. Al abrirse, la contratación pasa a estado «en disputa» y cualquier liberación de fondos retenidos se detiene.",
+        "Ambas partes podrán aportar evidencia (mensajes, entregables, documentos) dentro del caso. KYVA resolverá por escrito, con el desglose de lo que se libera, se reembolsa o se devuelve de comisión. La resolución de KYVA RESOLVE es el mecanismo interno de solución de controversias de la plataforma y no impide a ninguna parte acudir a las instancias legales que le correspondan conforme a la sección 20.",
+      ],
+    },
+    {
+      title: "12. KYVA WALLET",
+      body: [
+        "El Cliente puede depositar saldo en su KYVA WALLET para pagar contrataciones. Cada depósito tiene un cargo del 2% a favor de KYVA, que se muestra con desglose completo (importe, cargo y saldo acreditado) antes de confirmar; el 98% restante se acredita a tu saldo.",
+        "El saldo de KYVA WALLET solo puede utilizarse dentro de la plataforma y no constituye una cuenta bancaria, depósito a la vista ni instrumento de inversión; no genera rendimientos. Los movimientos y su historial permanecen visibles en tu cuenta.",
+      ],
+    },
+    {
+      title: "13. Verificación y cédula profesional (KYVA VERIFIED)",
+      body: [
+        "En KYVA, una cuenta de Profesional verificada (KYVA VERIFIED) significa una sola cosa: su cédula profesional fue comprobada por el equipo de KYVA a partir del documento oficial que el propio Profesional cargó. Sin cédula cargada, la solicitud de verificación de credenciales se rechaza automáticamente; ningún administrador puede aprobarla sin el documento.",
+        "La verificación de correo, teléfono e identidad son comprobaciones distintas y no equivalen a la verificación de credenciales. KYVA VIP y cualquier patrocinio tampoco modifican el estado de verificación.",
+        "Los Profesionales sin cédula verificada pueden publicar y prestar sus servicios. En su perfil se muestra la leyenda «Sin cédula verificada» y, al abrir su detalle, una alerta visible: contratar a un Profesional sin cédula comprobada es decisión y responsabilidad del Cliente. KYVA recomienda verificar las credenciales por los canales oficiales (por ejemplo, el registro público de cédulas profesionales) antes de contratar servicios regulados.",
+      ],
+    },
+    {
+      title: "14. Reseñas, calificaciones y casos de éxito",
+      body: [
+        "Solo puede dejar una reseña quien completó y pagó una contratación dentro de la plataforma, una sola vez por contratación. Las reseñas incluyen calificaciones de 1 a 5 en calidad, comunicación, profesionalismo y puntualidad, un comentario y, opcionalmente, hasta tres fotografías del trabajo recibido. Las calificaciones de cada servicio y de cada Profesional se calculan exclusivamente de esas reseñas reales y se actualizan en tiempo real.",
+        "Al publicar una reseña o un caso de éxito, otorgas a KYVA una licencia no exclusiva, gratuita y revocable al eliminar el contenido, para mostrarlo dentro de la plataforma con fines de transparencia y promoción del servicio contratado. Eres responsable de tener derecho a publicar cada imagen o documento que subas y de no incluir datos personales de terceros sin su consentimiento.",
+        "El Profesional puede responder públicamente a sus reseñas. KYVA podrá retirar reseñas o casos que contengan contenido ilícito, datos personales de terceros, lenguaje que incite al odio o que no correspondan a la contratación vinculada. Ningún pago, membresía, patrocinio o nivel VIP puede comprar, alterar u ocultar reseñas.",
+        "Los casos de éxito (KYVA STORIES) pasan por moderación automática y, cuando el sistema lo marca, por revisión del equipo KYVA antes de publicarse. Los casos marcados como «Ejemplo» son demostraciones del formato y no resultados de clientes reales.",
+      ],
+    },
+    {
+      title: "15. Patrocinios, colaboraciones y donaciones",
+      body: [
+        "Los patrocinios son presencia de marca conforme a los niveles publicados en la página de Patrocinios. El patrocinio nunca compra posición en resultados de búsqueda, reseñas favorables ni la verificación KYVA VERIFIED.",
+        "Las colaboraciones son acuerdos de ayuda mutua que se formalizan caso por caso. Las donaciones son voluntarias, únicas y no generan contraprestación; los totales públicos de donaciones y la pared de donantes (solo con autorización del donante) se alimentan de los registros reales de la plataforma.",
+      ],
+    },
+    {
+      title: "16. Conducta prohibida y medidas",
+      body: [
+        "Está prohibido: suplantar a otra persona; publicar información falsa; acosar, amenazar o discriminar a otros usuarios; intentar cobrar o pagar fuera de la plataforma para evadir la comisión o las protecciones; manipular reseñas o contadores; extraer datos de la plataforma por medios automatizados no autorizados; introducir código malicioso; y cualquier uso contrario a la ley.",
+        "KYVA podrá advertir, limitar funciones, dejar contenido en revisión, suspender o cancelar cuentas que incumplan estos Términos, conservando los registros necesarios para la seguridad, la prevención de fraude y el cumplimiento legal. Las cuentas de administración no pueden ser suspendidas por otros administradores.",
+      ],
+    },
+    {
+      title: "17. Aviso de Privacidad y datos personales",
+      body: [
+        "KYVA trata tus datos personales conforme a la Ley Federal de Protección de Datos Personales en Posesión de los Particulares (México). Recabamos los datos que nos proporcionas al registrarte y usar la plataforma (identificación, contacto, perfil profesional, documentos de verificación y registros de operaciones) con las finalidades de operar la plataforma, procesar pagos, prevenir fraude, dar cumplimiento a obligaciones legales y comunicarnos contigo sobre tu cuenta.",
+        "KYVA no vende tus datos personales. Solo se comparten con los proveedores necesarios para operar (procesador de pagos, envío de correo y alojamiento), con la contraparte de tus contrataciones en la medida necesaria para prestar el servicio, y con autoridades cuando una obligación legal lo exija.",
+        "Puedes ejercer tus derechos de acceso, rectificación, cancelación y oposición (ARCO), así como revocar tu consentimiento, desde tu cuenta o a través del centro de contacto. Las conversaciones y comprobantes de contratación permanecen accesibles para las partes aunque una membresía se cancele, por su naturaleza de registro de la operación.",
+        "Las comunicaciones dentro de KYVA CONNECT están protegidas con cifrado; conserva tus credenciales y no compartas códigos de recuperación con nadie: KYVA nunca te los pedirá por chat o correo.",
+      ],
+    },
+    {
+      title: "18. Propiedad intelectual",
+      body: [
+        "La plataforma, su diseño, marcas (incluidos KYVA AGENCY y KUBI) y software son propiedad de KYVA o de sus licenciantes. No adquieres ningún derecho sobre ellos por usar la plataforma.",
+        "El contenido que publicas sigue siendo tuyo. Cuando una contratación incluye la cláusula de cesión de propiedad intelectual y el pago se confirma, la propiedad intelectual del trabajo entregado se cede al Cliente en los términos de esa cláusula; sin esa cláusula, los derechos se rigen por lo acordado entre las partes y la legislación aplicable.",
+      ],
+    },
+    {
+      title: "19. Responsabilidad y límites",
+      body: [
+        "Los Profesionales son los únicos responsables de la prestación, calidad, licitud y resultados de los servicios que ofrecen, así como de contar con los permisos, licencias y cédulas que su actividad requiera. KYVA responde por la operación de la plataforma de intermediación, el procesamiento de pagos a través de KYVA PAY y los mecanismos de protección descritos en estos Términos.",
+        "En la máxima medida permitida por la ley aplicable, KYVA no será responsable por daños indirectos, lucro cesante o pérdidas derivadas de acuerdos realizados fuera de la plataforma. Nada en estos Términos limita la responsabilidad que no pueda limitarse conforme a la legislación mexicana de protección al consumidor.",
+        "La plataforma se ofrece «tal cual» en cuanto a disponibilidad técnica: KYVA trabaja para mantenerla disponible y segura, pero no garantiza operación ininterrumpida ni libre de errores. Los indicadores «en vivo» (calificaciones, contadores, disponibilidad) se alimentan de los registros reales de la plataforma y pueden reflejar retrasos breves de actualización.",
+      ],
+    },
+    {
+      title: "20. Modificaciones, ley aplicable y jurisdicción",
+      body: [
+        "KYVA podrá actualizar estos Términos cuando cambien las funciones o la ley. Los cambios se publicarán en esta página con su fecha de vigencia y, cuando sean sustanciales, se avisarán dentro de la plataforma. El uso continuado de la plataforma tras la publicación implica la aceptación de la versión vigente.",
+        "Estos Términos se rigen por las leyes de los Estados Unidos Mexicanos. Para cualquier controversia, las partes se someten a los tribunales competentes de la Ciudad de México, sin perjuicio de los derechos que la Ley Federal de Protección al Consumidor otorga al consumidor para acudir a la PROFECO o a los tribunales de su domicilio.",
+        "Si alguna cláusula se declara inválida, las demás conservarán su vigencia. La falta de ejercicio de un derecho no implica su renuncia.",
+      ],
+    },
+    {
+      title: "21. Contacto",
+      body: [
+        "Para cualquier duda sobre estos Términos, tu cuenta o tus datos personales, escríbenos desde el centro de contacto de la plataforma: es la vía oficial y cada mensaje queda registrado para su atención.",
+      ],
+    },
+  ];
+  return (
+    <div className="mx-auto max-w-4xl px-4 py-10">
+      <p className="inline-flex items-center gap-2 rounded-full bg-[var(--accent-soft)] px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.16em] text-[var(--accent-strong)]">
+        <Scale size={13} aria-hidden="true" /> Documento legal de la plataforma
+      </p>
+      <h1 className="mt-4 text-3xl font-extrabold tracking-tight text-[var(--text)] sm:text-4xl">Términos y Condiciones</h1>
+      <p className="mt-3 max-w-3xl text-[15px] leading-relaxed text-[var(--dim)]">
+        Estas son las reglas completas de KYVA AGENCY: qué es la plataforma, cómo funcionan las membresías, la
+        contratación, los pagos, los reembolsos, las reseñas, la verificación y tus datos personales. Cada cláusula
+        describe una regla que la plataforma aplica de verdad; si algo no está aquí, no lo prometemos.
+      </p>
+      <div className="mt-6 flex flex-wrap gap-3">
+        <button type="button" onClick={() => shell.go({ name: "contact" })} className="inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white shadow-[0_12px_26px_rgba(36,107,253,0.35)] transition hover:opacity-95 active:scale-[0.98]">
+          <Send size={15} aria-hidden="true" /> Ir al centro de contacto
+        </button>
+        <button type="button" onClick={() => shell.go({ name: "guarantee" })} className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-extrabold text-[var(--text)] transition hover:bg-[var(--surface-2)]">Leer la Garantía KYVA</button>
+        <button type="button" onClick={() => shell.go({ name: "help" })} className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-extrabold text-[var(--text)] transition hover:bg-[var(--surface-2)]">Centro de ayuda</button>
+      </div>
+
+      <nav aria-label="Índice de los Términos y Condiciones" className="mt-10 rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h2 className="text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">Índice</h2>
+        <ol className="mt-3 grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
+          {sections.map((s, i) => (
+            <li key={s.title}>
+              <a href={`#terminos-${i + 1}`} className="text-sm font-semibold text-[var(--accent)] hover:underline">{s.title}</a>
+            </li>
+          ))}
+        </ol>
+      </nav>
+
+      <div className="mt-8 space-y-8">
+        {sections.map((s, i) => (
+          <section key={s.title} id={`terminos-${i + 1}`} aria-labelledby={`terminos-h-${i + 1}`} className="scroll-mt-24">
+            <h2 id={`terminos-h-${i + 1}`} className="text-xl font-extrabold text-[var(--text)]">{s.title}</h2>
+            {s.body.map((p) => (
+              <p key={p.slice(0, 48)} className="mt-3 text-[15px] leading-relaxed text-[var(--dim)]">{p}</p>
+            ))}
+          </section>
+        ))}
+      </div>
+
+      <div className="mt-10 flex flex-wrap items-start gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)] p-5">
+        <Landmark size={19} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+        <p className="min-w-0 flex-1 text-sm leading-relaxed text-[var(--dim)]">
+          <span className="font-extrabold text-[var(--text)]">KYVA AGENCY</span> · El lugar donde la oferta encuentra su demanda.
+          Este documento se publica dentro de la plataforma y su versión vigente es la que aparece en esta página.
         </p>
       </div>
     </div>

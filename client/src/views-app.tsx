@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, CreditCard, Crown, FileCheck2,
-GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Pencil, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
+GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Pencil, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -840,6 +840,21 @@ export function Contracts({ shell }: { shell: Shell }) {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [notice, setNotice] = useState("");
   const [review, setReview] = useState({ quality: 5, communication: 5, professionalism: 5, punctuality: 5, comment: "" });
+  // Fotos que el cliente adjunta a su reseña (máx. 3): la evidencia
+  // visual de lo que recibió, visible en el perfil del profesional.
+  const [reviewImages, setReviewImages] = useState<Array<{ dataBase64: string; mimeType: string; preview: string }>>([]);
+  const [reviewImageError, setReviewImageError] = useState("");
+  const pickReviewImage = async (file: File | undefined) => {
+    if (!file) return;
+    setReviewImageError("");
+    if (reviewImages.length >= 3) { setReviewImageError("Puedes adjuntar hasta 3 fotos por reseña."); return; }
+    try {
+      const f = await fileToBase64(file);
+      setReviewImages((prev) => [...prev, { dataBase64: f.dataBase64, mimeType: file.type || f.mimeType, preview: URL.createObjectURL(file) }]);
+    } catch {
+      setReviewImageError("No se pudo leer la foto. Inténtalo de nuevo.");
+    }
+  };
 
   const act = useMutation({
     mutationFn: async (args: { contractId: number; action: "start" | "deliver" | "complete" | "cancel" | "refund" | "dispute" }) =>
@@ -854,8 +869,16 @@ export function Contracts({ shell }: { shell: Shell }) {
   });
   const sendReview = useMutation({
     mutationFn: async (contractId: number) =>
-      await api.createReview({ contractId, clientId: userId, ...review }),
-    onSuccess: () => { setNotice("¡Gracias! Tu reseña ya aparece en el perfil del profesional."); qc.invalidateQueries({ queryKey: ["contracts", userId] }); },
+      await api.createReview({
+        contractId, clientId: userId, ...review,
+        images: reviewImages.map((i) => ({ dataBase64: i.dataBase64, mimeType: i.mimeType })),
+      }),
+    onSuccess: () => {
+      setNotice("¡Gracias! Tu reseña ya aparece en el perfil del profesional.");
+      setReviewImages([]);
+      setReview({ quality: 5, communication: 5, professionalism: 5, punctuality: 5, comment: "" });
+      qc.invalidateQueries({ queryKey: ["contracts", userId] });
+    },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo enviar la reseña."),
   });
 
@@ -1039,6 +1062,33 @@ export function Contracts({ shell }: { shell: Shell }) {
                 </div>
                 <label htmlFor="review-comment" className="mt-4 block text-sm font-bold text-[var(--text)]">Comentario</label>
                 <textarea id="review-comment" {...FIELDS.createReview.comment} value={review.comment} onChange={(e) => setReview({ ...review, comment: e.target.value })} rows={3} className={inputCls} placeholder="Cuenta cómo fue tu experiencia…" />
+                <div className="mt-4">
+                  <span className="block text-sm font-bold text-[var(--text)]">Fotos de lo que recibiste <span className="font-semibold text-[var(--faint)]">(opcional, hasta 3)</span></span>
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">Muestra el resultado tal como te llegó — bueno o malo — para que otros clientes sepan qué van a comprar. Las fotos se publican junto a tu reseña.</p>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    {reviewImages.map((img, i) => (
+                      <span key={img.preview} className="relative block overflow-hidden rounded-xl ring-1 ring-[var(--border)]">
+                        <img src={img.preview} alt={`Foto ${i + 1} lista para adjuntar a la reseña`} className="h-20 w-20 object-cover" />
+                        <button
+                          type="button"
+                          onClick={() => setReviewImages((prev) => prev.filter((_, j) => j !== i))}
+                          aria-label={`Quitar foto ${i + 1}`}
+                          className="absolute right-1 top-1 grid h-6 w-6 place-items-center rounded-full bg-black/60 text-white transition active:scale-90"
+                        >
+                          <X size={12} aria-hidden="true" />
+                        </button>
+                      </span>
+                    ))}
+                    {reviewImages.length < 3 && (
+                      <label className="flex h-20 w-20 cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-[var(--border)] bg-[var(--bg)] text-[var(--dim)] transition hover:border-[var(--accent)]">
+                        <ImagePlus size={18} className="text-[var(--accent)]" aria-hidden="true" />
+                        <span className="text-[10px] font-bold">Agregar foto</span>
+                        <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" aria-label="Agregar foto a la reseña" onChange={(e) => { void pickReviewImage(e.target.files?.[0]); e.target.value = ""; }} />
+                      </label>
+                    )}
+                  </div>
+                  {reviewImageError && <p className="mt-2 text-xs font-semibold text-[var(--red)]" role="alert">{reviewImageError}</p>}
+                </div>
                 <button type="submit" disabled={sendReview.isPending} className="mt-4 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white">Publicar reseña</button>
               </form>
             )}
@@ -3079,6 +3129,15 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                     <Stars value={r.average} />
                   </div>
                   {r.comment && <p className="mt-1.5 text-sm text-[var(--dim)]">{r.comment}</p>}
+                  {r.imageUrls.length > 0 && (
+                    <div className="mt-2.5 flex flex-wrap gap-2">
+                      {r.imageUrls.map((u, j) => (
+                        <a key={u} href={u} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-xl ring-1 ring-[var(--border)] transition hover:opacity-90" aria-label={`Foto ${j + 1} de la reseña de ${r.clientName} (abrir en grande)`}>
+                          <img src={u} alt={`Foto ${j + 1} adjunta a la reseña de ${r.clientName}`} className="h-20 w-20 object-cover" loading="lazy" />
+                        </a>
+                      ))}
+                    </div>
+                  )}
                   {r.response ? (
                     <p className="mt-2 rounded-lg bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--dim)]"><span className="font-bold text-[var(--text)]">Tu respuesta: </span>{r.response}</p>
                   ) : (

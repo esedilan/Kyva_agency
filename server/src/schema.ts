@@ -274,6 +274,11 @@ export const favorites = sqliteTable("favorites", {
 export const contracts = sqliteTable("contracts", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   proposalId: integer("proposal_id").references(() => proposals.id),
+  // The published service this contract hired, when it came from a
+  // direct service hire (hireService). Proposal-based contracts leave
+  // it null. Reviews join through this column so every service shows
+  // its own live rating and review count.
+  serviceId: integer("service_id").references(() => services.id),
   clientId: integer("client_id")
     .notNull()
     .references(() => users.id),
@@ -454,6 +459,11 @@ export const reviews = sqliteTable("reviews", {
   punctuality: integer("punctuality").notNull(),
   comment: text("comment").notNull().default(""),
   response: text("response").notNull().default(""),
+  // Photos the client attached to the review (owned blob keys, JSON
+  // array, max 3): visual evidence of the delivered work — good or
+  // bad — shown publicly with the review so future clients see what
+  // they are buying. Empty string = no photos.
+  imageKeys: text("image_keys").notNull().default(""),
   createdAt: ts("created_at"),
 });
 
@@ -846,6 +856,11 @@ export const successStories = sqliteTable("success_stories", {
     .default("text"),
   mediaBlobKey: text("media_blob_key").notNull().default(""),
   mediaMime: text("media_mime").notNull().default(""),
+  // Optional PDF document ATTACHED to the case, independent of the
+  // main media: a video (or image/text) case can carry its supporting
+  // document, and the case's mini landing embeds it whenever it
+  // exists. Empty for document-type cases — there the media IS the PDF.
+  docBlobKey: text("doc_blob_key").notNull().default(""),
   // Poster/cover image for videos and PDFs (owned blob).
   thumbBlobKey: text("thumb_blob_key").notNull().default(""),
   status: text("status", { enum: ["published", "flagged", "rejected"] })

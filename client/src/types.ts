@@ -17,6 +17,7 @@ export type Route =
   | { name: "support" }
   | { name: "contact" }
   | { name: "guarantee" }
+  | { name: "terms" }
   | { name: "help" }
   | { name: "login" }
   | { name: "forgot" }

@@ -19,7 +19,7 @@ import { getLang, setLang as setLangModule, t, type Lang, type ThemePref } from 
 import { LanguageToggle, ThemeToggle, applyTheme, loadThemePref } from "./appearance";
 import {
 AdminLogin, ContactPage, Explore, ForgotPassword, GuaranteePage, Help, Landing, Login, Plans, ProfessionalPage, Register,
-RequestDetail, RequestsBoard, SuperAdminLogin, SupportPage,
+RequestDetail, RequestsBoard, SuperAdminLogin, SupportPage, TermsPage,
 } from "./views-public";
 import {
 Account, Accounting, Admin, Bookings, Chat, Checkout, Contracts, Dashboard, Favorites,
@@ -44,6 +44,13 @@ const SPLASH_KEY = "kyva-splash-seen";
 function scrollRootEl(): HTMLElement | null {
   return document.querySelector<HTMLElement>("[data-generated-space-root]");
 }
+
+// Routes where the AI MATCH shortcut (desktop floating pill + mobile
+// header medallion) steps aside: AI MATCH itself (you are already
+// there) and the routes whose own bottom action bar or focused task
+// owns the screen (case and professional detail, chat, checkout, the
+// admin surfaces and their login gates).
+const AI_MATCH_HIDDEN_ROUTES: readonly string[] = ["aimatch", "story", "professional", "request", "chat", "checkout", "admin", "superadmin", "admin-login", "superadmin-login"];
 function scrollToTop() {
   const el = scrollRootEl();
   if (el) {
@@ -328,14 +335,15 @@ export function App() {
   // or oscillate around a single threshold while the user scrolls.
   const progressRef = useRef<HTMLDivElement | null>(null);
   const [scrolled, setScrolled] = useState(false);
-  // Past-the-hero flag for the AI MATCH floating button: on phones the
-  // home hero's own CTA row sits exactly where the button floats, so
-  // the button only docks in once the reader has scrolled past that
-  // zone (hysteresis, like the header) — it never covers an action.
-  const [pastHero, setPastHero] = useState(false);
+  // STORIES on phones: the floating AI MATCH button docks in only
+  // after the reader has scrolled 600px into the feed (and undocks
+  // above 520px, so it cannot flicker at the threshold). Desktop
+  // shows its pill always; every other phone route relies on the
+  // header medallion instead.
+  const [fabDocked, setFabDocked] = useState(false);
   useEffect(() => {
     let raf = 0;
-    const onScroll = () => {
+    const onScroll = (e?: Event) => {
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         // Read the real scroller (the fixed SDK root), not the
@@ -346,8 +354,20 @@ export function App() {
         if (progressRef.current) {
           progressRef.current.style.transform = `scaleX(${pct})`;
         }
-        setScrolled((prev) => (prev ? el.scrollTop > 12 : el.scrollTop > 56));
-        setPastHero((prev) => (prev ? el.scrollTop > 480 : el.scrollTop > 600));
+        // The STORIES feed scrolls inside its own snap container
+        // without moving the root — but its scroll events bubble up
+        // to this same listener, so on that route the container's
+        // offset also counts toward the header's condense thresholds.
+        // Scoped to STORIES so no other screen's inner scroller
+        // (chat, panels) changes behavior.
+        const target = e?.target;
+        const innerTop = route.name === "stories" && target instanceof HTMLElement ? target.scrollTop : 0;
+        const top = Math.max(el.scrollTop, innerTop);
+        setScrolled((prev) => (prev ? top > 12 : top > 56));
+        // Same combined offset drives the STORIES mobile AI MATCH
+        // dock: the feed's snap container scrolls without moving the
+        // root, so its offset is the one that crosses 600px there.
+        setFabDocked((prev) => (prev ? top > 520 : top >= 600));
       });
     };
     onScroll();
@@ -677,6 +697,7 @@ export function App() {
       wallet: t("menu.wallet"),
       accounting: t("menu.accounting"),
       guarantee: t("nav.guarantee"),
+      terms: t("nav.terms"),
       favorites: t("menu.favorites"),
       payments: t("menu.payments"),
       membership: t("menu.membership"),
@@ -798,6 +819,28 @@ export function App() {
             {navLink(t("nav.contact"), { name: "contact" }, route.name === "contact", "hidden xl:inline-flex")}
           </nav>
           <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
+            {/* AI MATCH in the header panel (phones and tablets): the
+                bottom-right floating pill is desktop-only, so on mobile
+                the shortcut lives up here — always visible, one tap to
+                AI MATCH, and because it sits INSIDE the bar it can
+                never cover page content (not the STORIES feed, not the
+                home hero's own calls to action). Icon medallion on
+                narrow phones; the label joins from 480px up, where the
+                row has room for it. Hidden on the same routes where
+                the desktop pill steps aside. */}
+            {!menuOpen && !splash && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
+              <button
+                type="button"
+                onClick={() => go({ name: "aimatch" })}
+                aria-label={t("fab.openAimatch")}
+                className="flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent-soft)] py-1 pl-1 pr-1 transition active:scale-95 min-[480px]:pr-3 lg:hidden"
+              >
+                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[linear-gradient(135deg,var(--accent),#7fb0ff)] text-white shadow-[0_6px_14px_rgba(36,107,253,0.4)]">
+                  <Sparkles size={15} aria-hidden="true" />
+                </span>
+                <span className="hidden text-[11px] font-extrabold tracking-tight text-[var(--accent-strong)] min-[480px]:block">AI MATCH</span>
+              </button>
+            )}
             <span className="hidden xl:inline-flex">
               <ThemeToggle value={theme} onChange={setTheme} />
             </span>
@@ -989,6 +1032,7 @@ export function App() {
         {route.name === "support" && <SupportPage shell={shell} />}
         {route.name === "contact" && <ContactPage shell={shell} />}
         {route.name === "guarantee" && <GuaranteePage shell={shell} />}
+        {route.name === "terms" && <TermsPage shell={shell} />}
         {route.name === "help" && <Help shell={shell} />}
         {route.name === "login" && <Login shell={shell} />}
         {route.name === "forgot" && <ForgotPassword shell={shell} />}
@@ -1039,6 +1083,7 @@ export function App() {
               <li><button type="button" onClick={() => go({ name: "verification" })} className="py-1 text-white/80 hover:text-white">{t("footer.verified")}</button></li>
               <li><button type="button" onClick={() => go({ name: "help" })} className="py-1 text-white/80 hover:text-white">{t("footer.payHelp")}</button></li>
               <li><button type="button" onClick={() => go({ name: "help" })} className="py-1 text-white/80 hover:text-white">{t("footer.helpCenter")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "terms" })} className="py-1 text-white/80 hover:text-white">{t("nav.terms")}</button></li>
             </ul>
           </nav>
           <div>
@@ -1055,19 +1100,22 @@ export function App() {
         </div>
       </footer>
 
-      {/* KYVA AI MATCH floating button — AI MATCH leaves the menus but
-          stays one tap away: a liquid-glass pill floating bottom-right,
-          above the raised mobile bar (never over it) and clear of the
-          immersive routes that own the bottom edge (feed, case detail,
-          chat composer, checkout). */}
-      {!menuOpen && !splash && !["aimatch", "stories", "story", "professional", "request", "chat", "checkout", "admin", "superadmin", "admin-login", "superadmin-login"].includes(route.name) && (
+      {/* KYVA AI MATCH floating button (DESKTOP) — AI MATCH leaves
+          the menus but stays one tap away: a liquid-glass pill
+          floating bottom-right, ALWAYS visible at lg widths on every
+          route that does not hide it (STORIES included), and clear of
+          the routes whose own bottom action bar owns the edge (case
+          and professional detail, chat composer, checkout). On phones
+          the pill itself never renders — the header panel carries the
+          always-visible shortcut (see the header's right cluster) —
+          EXCEPT on STORIES, where the compact dock below joins it
+          once the reader is 600px into the feed. */}
+      {!menuOpen && !splash && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
         <button
           type="button"
           onClick={() => go({ name: "aimatch" })}
           aria-label={t("fab.openAimatch")}
-          aria-hidden={!pastHero}
-          tabIndex={pastHero ? 0 : -1}
-          className={`fab-match fab-pulse glass-strong fixed z-40 flex items-center gap-2 rounded-full py-2 pl-2 pr-4 transition duration-500 hover:scale-[1.04] active:scale-95 lg:pointer-events-auto lg:translate-y-0 lg:opacity-100 ${pastHero ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-4 opacity-0"}`}
+          className="fab-match fab-pulse glass-strong fixed z-40 hidden items-center gap-2 rounded-full py-2 pl-2 pr-4 transition duration-500 hover:scale-[1.04] active:scale-95 lg:flex"
         >
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[linear-gradient(135deg,var(--accent),#7fb0ff)] text-white shadow-[0_8px_18px_rgba(36,107,253,0.45)]">
             <Sparkles size={17} aria-hidden="true" />
@@ -1075,6 +1123,31 @@ export function App() {
           <span className="text-left leading-tight">
             <span className="block text-[13px] font-extrabold tracking-tight text-[var(--text)]">AI MATCH</span>
             <span className="block text-[10px] font-bold text-[var(--dim)]">{t("fab.aimatchSub")}</span>
+          </span>
+        </button>
+      )}
+
+      {/* KYVA AI MATCH dock (PHONES, STORIES only) — the floating
+          button also lives on the STORIES feed: a compact liquid-glass
+          medallion that docks in at the bottom right once the reader
+          has scrolled 600px into the feed, and slips away again near
+          the top (the header medallion above stays the always-visible
+          shortcut). Its 48px footprint fits inside the slide's own
+          right-hand reserve — the caption keeps pr-24 clear and the
+          like/views rail rides higher (bottom-32) — so it covers
+          nothing in the feed, and the bottom nav is already slid away
+          on this route. */}
+      {!menuOpen && !splash && route.name === "stories" && (
+        <button
+          type="button"
+          onClick={() => go({ name: "aimatch" })}
+          aria-label={t("fab.openAimatch")}
+          aria-hidden={!fabDocked}
+          tabIndex={fabDocked ? 0 : -1}
+          className={`fab-pulse glass-strong fixed bottom-safe-offset-4 right-4 z-40 grid h-12 w-12 place-items-center rounded-full transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-90 lg:hidden ${fabDocked ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-6 opacity-0"}`}
+        >
+          <span className="grid h-9 w-9 place-items-center rounded-full bg-[linear-gradient(135deg,var(--accent),#7fb0ff)] text-white shadow-[0_8px_18px_rgba(36,107,253,0.45)]">
+            <Sparkles size={17} aria-hidden="true" />
           </span>
         </button>
       )}

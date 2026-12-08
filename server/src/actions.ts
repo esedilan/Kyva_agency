@@ -1183,6 +1183,10 @@ const storyShape = z.object({
   mediaType: z.string(),
   mediaUrl: z.string(),
   mediaMime: z.string(),
+  // URL of the optional PDF attached to the case ("" when the case
+  // carries none). The mini landing embeds it whenever it exists,
+  // whatever the main media type is.
+  docUrl: z.string(),
   thumbUrl: z.string(),
   status: z.string(),
   moderationStatus: z.string(),
@@ -1224,6 +1228,7 @@ async function toStory(db: Db, ctx: Ctx, s: StoryRow, viewerId = 0): Promise<z.i
     mediaType: s.mediaType,
     mediaUrl: await blobUrl(ctx, s.mediaBlobKey),
     mediaMime: s.mediaMime,
+    docUrl: await blobUrl(ctx, s.docBlobKey),
     thumbUrl: await blobUrl(ctx, s.thumbBlobKey),
     status: s.status,
     moderationStatus: s.moderationStatus,
@@ -1582,6 +1587,49 @@ async function ratingFor(db: Db, professionalUserId: number) {
       0,
     ) / rows.length;
   return { rating: Math.round(avg * 10) / 10, reviewCount: rows.length };
+}
+
+/** Blob keys stored on a review row (JSON array) → public URLs.
+ * Corrupt or legacy values degrade to no photos instead of breaking. */
+async function reviewImageUrls(ctx: Ctx, raw: string): Promise<string[]> {
+  let keys: unknown;
+  try {
+    keys = JSON.parse(raw || "[]");
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(keys)) return [];
+  const urls: string[] = [];
+  for (const k of keys.slice(0, 3)) {
+    if (typeof k === "string" && k) urls.push(await blobUrl(ctx, k));
+  }
+  return urls.filter(Boolean);
+}
+
+/** Per-service review stats for one professional: reviews joined
+ * through their contract's service link, so each published service
+ * carries its own live rating and review count. Contracts without a
+ * service link (proposal-based or pre-link hires) count only toward
+ * the professional's overall rating, never invented per service. */
+async function serviceReviewStats(db: Db, professionalUserId: number) {
+  const revs = await db
+    .select()
+    .from(schema.reviews)
+    .where(eq(schema.reviews.professionalId, professionalUserId));
+  const byService = new Map<number, { sum: number; count: number }>();
+  for (const r of revs) {
+    const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, r.contractId)).limit(1))[0];
+    if (!c?.serviceId) continue;
+    const cur = byService.get(c.serviceId) ?? { sum: 0, count: 0 };
+    cur.sum += (r.quality + r.communication + r.professionalism + r.punctuality) / 4;
+    cur.count += 1;
+    byService.set(c.serviceId, cur);
+  }
+  return [...byService.entries()].map(([serviceId, v]) => ({
+    serviceId,
+    rating: Math.round((v.sum / v.count) * 10) / 10,
+    reviewCount: v.count,
+  }));
 }
 
 const userShape = z.object({
@@ -3758,7 +3806,19 @@ export const Actions = {
           punctuality: z.number(),
           comment: z.string(),
           response: z.string(),
+          // Photos the client attached to this review (public URLs).
+          imageUrls: z.array(z.string()),
           createdAt: z.string(),
+        }),
+      ),
+      // Live per-service rating + review count (reviews whose
+      // contract hired that exact service). Services with no linked
+      // reviews simply have no entry here.
+      serviceStats: z.array(
+        z.object({
+          serviceId: z.number(),
+          rating: z.number(),
+          reviewCount: z.number(),
         }),
       ),
       isFavorite: z.boolean(),
@@ -3798,10 +3858,12 @@ export const Actions = {
             punctuality: r.punctuality,
             comment: r.comment,
             response: r.response,
+            imageUrls: await reviewImageUrls(ctx, r.imageKeys),
             createdAt: r.createdAt.toISOString(),
           };
         }),
       );
+      const serviceStats = await serviceReviewStats(db, p.userId);
       let isFavorite = false;
       if (args.viewerId > 0) {
         const fav = await db
@@ -3819,6 +3881,7 @@ export const Actions = {
         profile,
         services: svcs.map(toService),
         reviews,
+        serviceStats,
         isFavorite,
         viewerHasPaidContract,
       };
@@ -4287,6 +4350,7 @@ export const Actions = {
         .values({
           clientId: args.clientId,
           professionalId: prof[0].userId,
+          serviceId: svc[0].id,
           title,
           scope: scopeParts.filter(Boolean).join("\n"),
           amount,
@@ -5396,7 +5460,7 @@ export const Actions = {
   // ---------- reviews ----------
 
   createReview: defineAction({
-    description: "Client reviews a completed contract: quality, communication, professionalism and punctuality (1–5).",
+    description: "Client reviews a completed contract: quality, communication, professionalism and punctuality (1–5), an optional comment and up to 3 photos of the delivered work, shown publicly with the review.",
     request: z.object({
       contractId: z.number().int().positive(),
       clientId: z.number().int().positive(),
@@ -5405,6 +5469,13 @@ export const Actions = {
       professionalism: z.number().int().min(1).max(5),
       punctuality: z.number().int().min(1).max(5),
       comment: z.string().trim().max(1000).default(""),
+      // Photos of the result the client received (evidence for future
+      // clients, good or bad). Same validated image pipeline as every
+      // other upload: JPG/PNG/WebP, magic bytes checked, ≤6 MB each.
+      images: z
+        .array(z.object({ dataBase64: z.string().min(1), mimeType: z.string().min(1).max(60) }))
+        .max(3)
+        .default([]),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
@@ -5417,6 +5488,15 @@ export const Actions = {
       if (c.status !== "completed") throw new Error("Solo puedes calificar contrataciones completadas.");
       const dup = await db.select().from(schema.reviews).where(eq(schema.reviews.contractId, c.id)).limit(1);
       if (dup.length > 0) throw new Error("Ya calificaste esta contratación.");
+      const imageKeys: string[] = [];
+      const stamp = Date.now();
+      for (let i = 0; i < args.images.length; i++) {
+        const img = args.images[i]!;
+        const bytes = decodeImageUpload(img.dataBase64, img.mimeType);
+        const key = `reviews/${args.clientId}/${stamp}-${i}`;
+        await ctx.blobs.put(key, bytes, { contentType: img.mimeType });
+        imageKeys.push(key);
+      }
       const [r] = await db
         .insert(schema.reviews)
         .values({
@@ -5428,6 +5508,7 @@ export const Actions = {
           professionalism: args.professionalism,
           punctuality: args.punctuality,
           comment: args.comment,
+          imageKeys: imageKeys.length > 0 ? JSON.stringify(imageKeys) : "",
         })
         .returning({ id: schema.reviews.id });
       await notify(db, c.professionalId, "review", `Recibiste una reseña por “${c.title}”.`);
@@ -5471,6 +5552,7 @@ export const Actions = {
           average: z.number(),
           comment: z.string(),
           response: z.string(),
+          imageUrls: z.array(z.string()),
           createdAt: z.string(),
         }),
       ),
@@ -5494,6 +5576,7 @@ export const Actions = {
           average: Math.round(((r.quality + r.communication + r.professionalism + r.punctuality) / 4) * 10) / 10,
           comment: r.comment,
           response: r.response,
+          imageUrls: await reviewImageUrls(ctx, r.imageKeys),
           createdAt: r.createdAt.toISOString(),
         });
       }
@@ -8370,6 +8453,9 @@ export const Actions = {
       viewerId: z.number().int().min(0).default(0),
       category: z.string().trim().max(60).default(""),
       mediaType: z.enum(["", "video", "image", "pdf", "text"]).default(""),
+      // When > 0, only this author's published cases — the "Casos de
+      // éxito" section inside that professional's detail page.
+      authorUserId: z.number().int().min(0).default(0),
     }),
     response: z.object({ stories: z.array(storyShape) }),
     async handler(ctx, args) {
@@ -8381,6 +8467,7 @@ export const Actions = {
         .from(schema.successStories)
         .where(eq(schema.successStories.status, "published"))
         .orderBy(desc(schema.successStories.id));
+      if (args.authorUserId > 0) rows = rows.filter((s) => s.userId === args.authorUserId);
       if (args.category) rows = rows.filter((s) => s.category === args.category);
       if (args.mediaType) rows = rows.filter((s) => s.mediaType === args.mediaType);
       const stories = await Promise.all(rows.slice(0, 60).map((s) => toStory(db, ctx, s, args.viewerId)));
@@ -8413,7 +8500,7 @@ export const Actions = {
   }),
 
   createSuccessStory: defineAction({
-    description: "Publishes a professional's success case (video, image, PDF or text) after the automatic moderation gate: file signature/size checks, an illegal-content blocklist and AI classification of the text (plus vision checks on images and video poster frames). Blocked content is rejected outright; doubtful content is stored hidden as 'flagged' for KYVA ADMIN review; clean content is published immediately.",
+    description: "Publishes a professional's success case (video, image, PDF or text), optionally with a PDF document attached, after the automatic moderation gate: file signature/size checks, an illegal-content blocklist and AI classification of the text (plus vision checks on images and video poster frames). Blocked content is rejected outright; doubtful content is stored hidden as 'flagged' for KYVA ADMIN review; clean content is published immediately.",
     request: z.object({
       userId: z.number().int().positive(),
       title: z.string().trim().min(5, "El título necesita al menos 5 caracteres.").max(120),
@@ -8431,6 +8518,15 @@ export const Actions = {
       thumb: z.object({
         dataBase64: z.string().min(100).max(9_000_000),
         mimeType: z.string().min(3).max(80),
+      }).optional(),
+      // Optional PDF attached to the case (the supporting document:
+      // contract, report, certificate…). Independent of the main
+      // media, so a video case can carry its document too; the mini
+      // landing embeds it whenever it exists.
+      document: z.object({
+        dataBase64: z.string().min(100).max(42_000_000),
+        mimeType: z.string().min(3).max(80),
+        fileName: z.string().max(160).default(""),
       }).optional(),
     }),
     response: z.object({
@@ -8453,12 +8549,14 @@ export const Actions = {
         throw new Error(args.mediaType === "video" ? "Falta el video del caso." : args.mediaType === "pdf" ? "Falta el documento PDF del caso." : "Falta la imagen del caso.");
       }
       // --- Moderation layer 2+3 (text, then media vision) ---
+      // The attached document's file name passes the same text gate.
       let verdict = await moderateStoryText(ctx, {
         title: args.title, description: args.description, resultText: args.resultText,
-        clientLabel: args.clientLabel, fileName: args.media?.fileName ?? "",
+        clientLabel: args.clientLabel, fileName: args.media?.fileName ?? args.document?.fileName ?? "",
       });
       let mediaBytes: Uint8Array | null = null;
       let thumbBytes: Uint8Array | null = null;
+      let docBytes: Uint8Array | null = null;
       if (args.mediaType === "image" && args.media) {
         mediaBytes = decodeImageUpload(args.media.dataBase64, args.media.mimeType);
         verdict = stricterVerdict(verdict, await moderateStoryImage(ctx, args.media, args.title));
@@ -8475,6 +8573,13 @@ export const Actions = {
           verdict = stricterVerdict(verdict, await moderateStoryImage(ctx, args.thumb, args.title));
         }
       }
+      // The attached document goes through the same file layer
+      // (signature + size) as a document-type case's media. On a
+      // document-type case the media already IS the PDF, so an extra
+      // attachment is redundant and ignored.
+      if (args.document && args.mediaType !== "pdf") {
+        docBytes = decodePdfUpload(args.document.dataBase64, args.document.mimeType);
+      }
       if (verdict.status === "blocked") {
         await db.insert(schema.abuseEvents).values({ actorKey: `user:${args.userId}`, kind: "story_blocked", blocked: true });
         throw new Error(verdict.reason);
@@ -8483,6 +8588,7 @@ export const Actions = {
       const stamp = `${Date.now()}-${randomSalt().slice(0, 8)}`;
       let mediaBlobKey = "";
       let thumbBlobKey = "";
+      let docBlobKey = "";
       if (mediaBytes && args.media) {
         mediaBlobKey = `stories/${args.userId}/${stamp}-media`;
         await ctx.blobs.put(mediaBlobKey, mediaBytes, { contentType: args.media.mimeType });
@@ -8490,6 +8596,10 @@ export const Actions = {
       if (thumbBytes && args.thumb) {
         thumbBlobKey = `stories/${args.userId}/${stamp}-thumb`;
         await ctx.blobs.put(thumbBlobKey, thumbBytes, { contentType: args.thumb.mimeType });
+      }
+      if (docBytes && args.document) {
+        docBlobKey = `stories/${args.userId}/${stamp}-doc`;
+        await ctx.blobs.put(docBlobKey, docBytes, { contentType: args.document.mimeType });
       }
       const [row] = await db
         .insert(schema.successStories)
@@ -8505,6 +8615,7 @@ export const Actions = {
           mediaType: args.mediaType,
           mediaBlobKey,
           mediaMime: args.media?.mimeType ?? "",
+          docBlobKey,
           thumbBlobKey,
           status: verdict.status === "flagged" ? "flagged" : "published",
           moderationStatus: verdict.status,
