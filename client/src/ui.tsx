@@ -270,13 +270,21 @@ export function Chip({ children, tone = "neutral" }: { children: ReactNode; tone
 
 /**
  * Triple-verification level badge: KYVA PRO (gold), Triple verificación
- * (cédula + skill test) and Habilidad verificada (skill test). The
+ * (cédula + skill test), Habilidad verificada (skill test) and Cédula
+ * comprobada (cédula profesional verified, no skill test yet). The
  * level is computed server-side from real rows only.
  */
 export function LevelBadge({ profile, size = "md" }: { profile: Profile; size?: "sm" | "md" }) {
   const level = profile.skillLevel;
-  if (!level || level === "cedula") return null;
+  if (!level) return null;
   const pad = size === "sm" ? "px-2 py-0.5 text-[10px]" : "px-2.5 py-1 text-[11px]";
+  if (level === "cedula") {
+    return (
+      <span className={`inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-2)] font-bold text-[var(--dim)] ${pad}`}>
+        <FileCheck2 size={size === "sm" ? 11 : 13} aria-hidden="true" /> {t("level.cedula")}
+      </span>
+    );
+  }
   if (level === "pro") {
     return (
       <span className={`inline-flex items-center gap-1 rounded-full bg-[#e8a33d] font-extrabold tracking-wide text-[#3a2703] ${pad}`}>

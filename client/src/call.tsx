@@ -87,10 +87,71 @@ export function fmtCallDuration(sec: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-const ICE_SERVERS: RTCIceServer[] = [
+// WebRTC ICE servers: STUN for direct paths + a free PUBLIC TURN relay
+// (Open Relay Project / Metered) as a fallback, so calls also connect on
+// restrictive networks (corporate Wi-Fi, symmetric NAT) where a direct
+// peer-to-peer path never forms. This is a PROVISIONAL free relay —
+// 20 GB/month of shared TURN usage, ports 80/443 to pass firewalls —
+// NOT a private dedicated TURN. The credentials below are public by
+// design (the relay is made for that, with rate limits); if KYVA ever
+// wants a private paid TURN, only this list changes.
+//   - Public credentials (long-standing public relay login, documented
+//     in the project's community docs): openrelayproject /
+//     openrelayproject on turn:openrelay.metered.ca:80 and :443.
+//   - Static auth (the officially documented mechanism for
+//     staticauth.openrelay.metered.ca, secret "openrelayprojectsecret"
+//     from https://www.metered.ca/tools/openrelay/): the username is
+//     "<unix-expiry>:openrelayproject" and the credential is
+//     base64(HMAC-SHA1(secret, username)), generated here in the
+//     browser with WebCrypto so it is fresh (1 h) on every call. If
+//     that generation fails, the public-credential entries still apply
+//     — the call never depends on TURN credential generation working.
+const STUN_SERVERS: RTCIceServer[] = [
   { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
   { urls: "stun:stun.cloudflare.com:3478" },
 ];
+
+const TURN_PUBLIC: RTCIceServer[] = [
+  {
+    urls: ["turn:openrelay.metered.ca:80", "turn:openrelay.metered.ca:443"],
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: ["turn:openrelay.metered.ca:80?transport=tcp", "turn:openrelay.metered.ca:443?transport=tcp"],
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+];
+
+async function openRelayStaticAuth(): Promise<RTCIceServer | null> {
+  try {
+    const secret = "openrelayprojectsecret";
+    const expiry = Math.floor(Date.now() / 1000) + 3600;
+    const username = `${expiry}:openrelayproject`;
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-1" },
+      false,
+      ["sign"],
+    );
+    const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(username));
+    const credential = btoa(String.fromCharCode(...new Uint8Array(sig)));
+    return {
+      urls: ["turn:staticauth.openrelay.metered.ca:80", "turn:staticauth.openrelay.metered.ca:443"],
+      username,
+      credential,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function getIceServers(): Promise<RTCIceServer[]> {
+  const relay = await openRelayStaticAuth();
+  return [...STUN_SERVERS, ...TURN_PUBLIC, ...(relay ? [relay] : [])];
+}
 
 export function CallOverlay({
   userId,
@@ -478,7 +539,7 @@ export function CallOverlay({
         if (previewRef.current) previewRef.current.srcObject = stream;
         if (rawVideoRef.current) rawVideoRef.current.srcObject = stream;
 
-        const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+        const pc = new RTCPeerConnection({ iceServers: await getIceServers() });
         pcRef.current = pc;
         for (const track of stream.getTracks()) {
           const sender = pc.addTrack(track, stream);

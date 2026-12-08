@@ -58,7 +58,7 @@ export interface Shell {
   go: (r: Route) => void;
   /** Returns true when signed in; otherwise routes to login and returns false. */
   requireAuth: () => boolean;
-  setUser: (u: SessionUser | null) => void;
+  setUser: (u: SessionUser | null, sessionToken?: string) => void;
   hasPlan: (plan: "client" | "professional") => boolean;
   top: () => void;
   /** Appearance preference: auto follows the OS; persisted + account-synced. */

@@ -1477,3 +1477,94 @@ export const weeklyLogs = sqliteTable("weekly_logs", {
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });
+
+// ---------- Server sessions (autenticación real, no solo id) ----------
+// A login (email, /admin, /ddadmin, Google or registration) issues ONE
+// random session token; only its SHA-256 hash is stored here, with a
+// 30-day expiry. The client sends the token as an Authorization header
+// on every action call and the production adapter (api/_lib/runtime.ts)
+// resolves it to the account before the handler runs: the userId /
+// adminId / superAdminId in the request MUST match the session's
+// account, so knowing or guessing a numeric account id is no longer
+// enough to act as that account (or as KYVA ADMIN). A token is revoked
+// on logout; old tokens on other devices keep working until they
+// expire or are revoked. No token is ever returned to a client except
+// the one issued at sign-in, and the hash can never be reversed into
+// a usable token.
+
+export const sessions = sqliteTable("sessions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  // SHA-256 hex of the token; the raw token exists only in the
+  // response that issued it and in the signed-in browser.
+  tokenHash: text("token_hash").notNull().unique(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+  revoked: integer("revoked", { mode: "boolean" }).notNull().default(false),
+  createdAt: ts("created_at"),
+});
+
+// ---------- Form-submission emails to KYVA + CEO copy ----------
+// One row PER RECIPIENT for every platform form that must reach KYVA:
+// the KYVA contact mailbox (kyvaagency@gmail.com, changeable in
+// app_settings) and the CEO's direct copy (dilanduranmtz@gmail.com).
+// The two recipients are sent INDEPENDENTLY through Resend and each
+// row records its own delivery state (sent / queued / failed with the
+// provider's reason), because the free-plan sender can only deliver
+// to the Resend account owner's address until a domain is verified:
+// the kyvaagency@gmail.com copy will be refused (failed, retryable)
+// while the CEO copy delivers. Nothing is ever "sent" in the UI
+// unless Resend accepted that exact recipient. The full body is
+// stored so a queued/failed row can be re-sent verbatim from KYVA
+// ADMIN without the original submission. Password-recovery codes are
+// NEVER recorded here: they go only to the account holder's own
+// email through their own flow.
+
+export const formSubmissionEmails = sqliteTable("form_submission_emails", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // Machine key of the form: contact | support | registration |
+  // request | proposal | verification | identity_verification |
+  // report | dispute | skill_test | invoice | success_story | booking.
+  form: text("form").notNull(),
+  sourceId: integer("source_id").notNull().default(0), // id of the stored row (request, proposal, ...)
+  subject: text("subject").notNull().default(""),
+  bodyText: text("body_text").notNull().default(""),
+  replyTo: text("reply_to").notNull().default(""),
+  recipientRole: text("recipient_role", { enum: ["kyva", "ceo"] }).notNull(),
+  recipientEmail: text("recipient_email").notNull(),
+  status: text("status", { enum: ["sent", "queued", "failed"] })
+    .notNull()
+    .default("queued"),
+  error: text("error").notNull().default(""),
+  attempts: integer("attempts").notNull().default(0),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- Admin audit log (/ddadmin) ----------
+// Every administrative action, recorded server-side at the moment it
+// happens, with who did it, what they did, when, and on which
+// account/record. The super admin reads the unified timeline from
+// /ddadmin (this table PLUS the pre-existing admin_account_events and
+// site_content_events histories, which predate it). Logging never
+// throws: if the insert fails, the admin action still completes and
+// the failure is swallowed, so auditing can never block KYVA ADMIN.
+
+export const adminAuditLog = sqliteTable("admin_audit_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  actorId: integer("actor_id").notNull(),
+  actorName: text("actor_name").notNull().default(""),
+  actorRole: text("actor_role", { enum: ["admin", "super_admin"] })
+    .notNull()
+    .default("admin"),
+  // Stable machine key (user_suspended, verification_approved, ...);
+  // the human label is rendered from it in the audit reader.
+  action: text("action").notNull(),
+  targetType: text("target_type").notNull().default(""),
+  targetId: integer("target_id").notNull().default(0),
+  targetName: text("target_name").notNull().default(""),
+  detail: text("detail").notNull().default(""),
+  createdAt: ts("created_at"),
+});

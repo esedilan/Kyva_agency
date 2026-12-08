@@ -1001,6 +1001,214 @@ async function sendContactEmail(
   }
 }
 
+// ---------- Server sessions ----------
+// A signed-in browser holds ONE random token (issued at login); the
+// server stores only its SHA-256 hash. The production adapter
+// resolves the token to the account and refuses any call whose
+// claimed userId/adminId/superAdminId is not that account, so the
+// numeric id alone can no longer impersonate anyone — including KYVA
+// ADMIN. Tokens live 30 days and are revoked on logout.
+const SESSION_TTL_MS = 30 * 24 * 3600_000;
+
+async function revokeSessions(db: Db, userId: number): Promise<void> {
+  // A password change/reset kills every live session: a stolen token
+  // dies the moment the owner regains the account.
+  try {
+    await db.update(schema.sessions).set({ revoked: true }).where(eq(schema.sessions.userId, userId));
+  } catch {
+    // Best effort: revocation must never break the password change.
+  }
+}
+
+async function issueSession(db: Db, userId: number): Promise<string> {
+  const token = randomToken(32);
+  await db.insert(schema.sessions).values({
+    userId,
+    tokenHash: await sha256Hex(token),
+    expiresAt: new Date(Date.now() + SESSION_TTL_MS),
+  });
+  return token;
+}
+
+// ---------- Form-submission email to KYVA + CEO copy ----------
+// Every platform form that collects information notifies KYVA by
+// email with the submitted data: one row per recipient in
+// form_submission_emails, sent INDEPENDENTLY through Resend, each
+// with its own delivery state. The free-plan sender (onboarding@
+// resend.dev) may only write to the Resend account owner's address
+// until a domain is verified, so the kyvaagency@gmail.com copy is
+// expected to be refused (failed, retryable from KYVA ADMIN) while
+// the CEO copy (dilanduranmtz@gmail.com, the account owner) delivers.
+// Sending never throws and never blocks the form: on any failure the
+// row stays queued/failed and the submission itself still succeeds.
+// Password-recovery codes are NEVER sent through this helper: they
+// go only to the account holder's own email via sendRecoveryCodeEmail.
+const CEO_COPY_EMAIL = "dilanduranmtz@gmail.com";
+
+type FormEmailStatus = "sent" | "queued" | "failed";
+
+async function sendResendTo(
+  ctx: Ctx,
+  db: Db,
+  opts: { to: string; subject: string; text: string; replyTo?: string },
+): Promise<{ status: FormEmailStatus; error: string }> {
+  const cfg = await resendConfig(ctx, db);
+  if (!cfg.configured) {
+    return { status: "queued", error: "Correo automático no configurado (falta la clave de Resend)." };
+  }
+  try {
+    const res = await fetch(RESEND_API_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: cfg.from,
+        to: [opts.to],
+        ...(opts.replyTo ? { reply_to: [opts.replyTo] } : {}),
+        subject: opts.subject,
+        text: opts.text,
+      }),
+    });
+    if (res.ok) return { status: "sent", error: "" };
+    let detail = "";
+    try {
+      const j = (await res.json()) as { message?: unknown; error?: unknown };
+      detail = String(j?.message ?? j?.error ?? "");
+    } catch {
+      detail = "";
+    }
+    return {
+      status: "failed",
+      error: `Resend rechazó el envío (${res.status})${detail ? `: ${detail}` : ""}. Con el remitente gratuito, solo llega al correo del titular de la cuenta de Resend hasta verificar un dominio.`,
+    };
+  } catch (e) {
+    return { status: "failed", error: `No se pudo contactar a Resend: ${e instanceof Error ? e.message : "error de red"}.` };
+  }
+}
+
+async function notifyKyvaForm(
+  ctx: Ctx,
+  db: Db,
+  opts: { form: string; sourceId: number; subject: string; bodyText: string; replyTo?: string },
+): Promise<{ kyva: FormEmailStatus; ceo: FormEmailStatus }> {
+  const recipients: Array<{ role: "kyva" | "ceo"; email: string }> = [
+    { role: "kyva", email: await contactDestination(db) },
+    { role: "ceo", email: CEO_COPY_EMAIL },
+  ];
+  const out: { kyva: FormEmailStatus; ceo: FormEmailStatus } = { kyva: "queued", ceo: "queued" };
+  for (const r of recipients) {
+    let rowId = 0;
+    try {
+      const [row] = await db
+        .insert(schema.formSubmissionEmails)
+        .values({
+          form: opts.form,
+          sourceId: opts.sourceId,
+          subject: opts.subject,
+          bodyText: opts.bodyText,
+          replyTo: opts.replyTo ?? "",
+          recipientRole: r.role,
+          recipientEmail: r.email,
+          status: "queued",
+        })
+        .returning({ id: schema.formSubmissionEmails.id });
+      rowId = row?.id ?? 0;
+    } catch {
+      continue;
+    }
+    const sent = await sendResendTo(ctx, db, {
+      to: r.email,
+      subject: opts.subject,
+      text: opts.bodyText,
+      replyTo: opts.replyTo,
+    });
+    out[r.role] = sent.status;
+    if (rowId > 0) {
+      try {
+        await db
+          .update(schema.formSubmissionEmails)
+          .set({ status: sent.status, error: sent.error, attempts: 1, updatedAt: new Date() })
+          .where(eq(schema.formSubmissionEmails.id, rowId));
+      } catch {
+        // The row is already stored as queued; a failed status update
+        // must never break the form submission itself.
+      }
+    }
+  }
+  return out;
+}
+
+// Re-sends one stored form-submission email row verbatim (subject +
+// body + reply-to were stored with it), records the new delivery
+// state and bumps the attempt counter. Returns true when Resend
+// accepted this recipient.
+async function retryFormEmailRow(
+  ctx: Ctx,
+  db: Db,
+  row: typeof schema.formSubmissionEmails.$inferSelect,
+): Promise<boolean> {
+  const sent = await sendResendTo(ctx, db, {
+    to: row.recipientEmail,
+    subject: row.subject,
+    text: row.bodyText,
+    replyTo: row.replyTo || undefined,
+  });
+  try {
+    await db
+      .update(schema.formSubmissionEmails)
+      .set({ status: sent.status, error: sent.error, attempts: row.attempts + 1, updatedAt: new Date() })
+      .where(eq(schema.formSubmissionEmails.id, row.id));
+  } catch {
+    // The row keeps its previous state; the retry itself still ran.
+  }
+  return sent.status === "sent";
+}
+
+// ---------- Admin audit log ----------
+// Records one admin action (who / what / when / on what) in
+// admin_audit_log. Never throws: auditing must never block the action
+// it records.
+async function logAdminAction(
+  db: Db,
+  entry: {
+    actorId: number;
+    actorName: string;
+    actorRole: "admin" | "super_admin";
+    action: string;
+    targetType: string;
+    targetId: number;
+    targetName: string;
+    detail: string;
+  },
+): Promise<void> {
+  try {
+    await db.insert(schema.adminAuditLog).values({
+      actorId: entry.actorId,
+      actorName: entry.actorName,
+      actorRole: entry.actorRole,
+      action: entry.action,
+      targetType: entry.targetType,
+      targetId: entry.targetId,
+      targetName: entry.targetName,
+      detail: entry.detail,
+    });
+  } catch {
+    // Audit logging is best-effort by design.
+  }
+}
+
+// ---------- Unguessable blob keys ----------
+// Upload keys used to be `kind/user-<id>-<timestamp>`: a timestamp
+// is enumerable, so anyone could download another person's cédula,
+// INE or payment proof by guessing keys. Every upload key now
+// carries a 128-bit random suffix; only the exact key (handed to the
+// owner or to KYVA ADMIN) opens the file.
+function unguessableBlobKey(prefix: string, userId: number, suffix: string): string {
+  return `${prefix}/user-${userId}-${randomToken(16)}-${suffix}`;
+}
+
 /** Uniform random integer in [min, max] from the CSPRNG (CAPTCHA operands). */
 function randomIntInclusive(min: number, max: number): number {
   const span = max - min + 1;
@@ -3247,7 +3455,8 @@ const SCHEMA_TABLES: string[] = [
   "password_resets", "skill_tests", "referrals", "saved_searches",
   "recurring_plans", "contact_messages", "contact_challenges",
   "mp_payments", "fiscal_profiles", "invoices",
-  "time_entries", "weekly_logs",
+  "time_entries", "weekly_logs", "sessions",
+  "form_submission_emails", "admin_audit_log",
 ];
 
 const SCHEMA_COLUMNS: Array<[string, string]> = [
@@ -3769,7 +3978,8 @@ export const Actions = {
       // one opens the referral row that later pays both sides.
       referralCode: z.string().trim().max(24).optional().default(""),
     }),
-    response: z.object({ user: userShape }),
+    response: z.object({ user: userShape, sessionToken: z.string() }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -3824,8 +4034,24 @@ export const Actions = {
         await db.insert(schema.referrals).values({ referrerId, referredId: u!.id, status: "invited" });
         await notify(db, referrerId, "referral", `${args.name} se registró en KYVA con tu invitación. Cuando complete su primera contratación, ambos recibirán ${moneyFmt(REFERRAL_REWARD_MXN)} reales en su KYVA WALLET.`);
       }
+      await notifyKyvaForm(ctx, db, {
+        form: "registration",
+        sourceId: u!.id,
+        subject: `[KYVA] Nueva cuenta: ${args.name} (${args.accountType})`,
+        bodyText: [
+          "Se creó una cuenta nueva en KYVA AGENCY.",
+          "",
+          `Nombre: ${args.name}`,
+          `Correo: ${email}`,
+          `Tipo de cuenta: ${args.accountType}`,
+          `Teléfono: ${args.phone || "—"}`,
+          `Ubicación: ${args.location || "—"}`,
+          referrerId !== null ? "Se registró con un código de invitación." : "Se registró sin código de invitación.",
+        ].join("\n"),
+        replyTo: email,
+      });
       ctx.invalidateQueries();
-      return { user: toUser(u!) };
+      return { user: toUser(u!), sessionToken: await issueSession(db, u!.id) };
     },
   }),
 
@@ -3835,7 +4061,7 @@ export const Actions = {
       email: z.string().trim().email().max(120),
       password: z.string().min(1).max(72),
     }),
-    response: z.object({ user: userShape }),
+    response: z.object({ user: userShape, sessionToken: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -3895,7 +4121,7 @@ export const Actions = {
       if (matched === "legacy" || matched === "v2") {
         await db.update(schema.users).set({ passwordHash: await hashPassword(args.password) }).where(eq(schema.users.id, u.id));
       }
-      return { user: toUser(u) };
+      return { user: toUser(u), sessionToken: await issueSession(db, u.id) };
     },
   }),
 
@@ -3920,7 +4146,7 @@ export const Actions = {
       code: z.string().trim().min(8).max(80),
       newPassword: z.string().min(12).max(72),
     }),
-    response: z.object({ user: userShape }),
+    response: z.object({ user: userShape, sessionToken: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -3952,7 +4178,7 @@ export const Actions = {
       await setSetting(db, "admin_activation_code_hash", "");
       await logSecurityEvent(db, u.email, "login_ok");
       ctx.invalidateQueries();
-      return { user: toUser(updated!) };
+      return { user: toUser(updated!), sessionToken: await issueSession(db, updated!.id) };
     },
   }),
 
@@ -3962,7 +4188,7 @@ export const Actions = {
       username: z.string().trim().max(60),
       password: z.string().min(1).max(72),
     }),
-    response: z.object({ user: userShape }),
+    response: z.object({ user: userShape, sessionToken: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -3993,7 +4219,28 @@ export const Actions = {
       if (matched === "legacy" || matched === "v2") {
         await db.update(schema.users).set({ passwordHash: await hashPassword(args.password) }).where(eq(schema.users.id, u.id));
       }
-      return { user: toUser(u) };
+      return { user: toUser(u), sessionToken: await issueSession(db, u.id) };
+    },
+  }),
+
+  logout: defineAction({
+    description: "Signs out: revokes the presented session token so it can never be used again, on this device or any other that copied it. The client clears its stored session right after.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      sessionToken: z.string().trim().min(10).max(200),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      try {
+        await db
+          .update(schema.sessions)
+          .set({ revoked: true })
+          .where(and(eq(schema.sessions.userId, args.userId), eq(schema.sessions.tokenHash, await sha256Hex(args.sessionToken))));
+      } catch {
+        // Revocation is best effort; the client clears its copy either way.
+      }
+      return { ok: true as const };
     },
   }),
 
@@ -4121,6 +4368,7 @@ export const Actions = {
         .update(schema.users)
         .set({ passwordHash: await hashPassword(args.newPassword) })
         .where(eq(schema.users.id, u.id));
+      await revokeSessions(db, u.id);
       await notify(db, u.id, "security", "La contraseña de tu cuenta KYVA se cambió correctamente.");
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -4285,6 +4533,17 @@ export const Actions = {
         .set({ codeHash: await sha256Hex(code), codeExpiresAt: expiresAt, attempts: 0, status: "code_issued", updatedAt: new Date() })
         .where(eq(schema.passwordResets.id, r.id));
       ctx.invalidateQueries();
+      const resetOwner = (await db.select().from(schema.users).where(eq(schema.users.id, r.userId)).limit(1))[0];
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "reset_code_issued",
+        targetType: "password_reset",
+        targetId: r.id,
+        targetName: resetOwner?.name ?? `usuario #${r.userId}`,
+        detail: "Código de recuperación de 6 dígitos emitido a mano (el código en sí no queda registrado).",
+      });
       return { ok: true as const, code, expiresAt: expiresAt.toISOString() };
     },
   }),
@@ -4329,6 +4588,7 @@ export const Actions = {
         .update(schema.users)
         .set({ passwordHash: await hashPassword(args.newPassword), chatKeyBackup: "" })
         .where(eq(schema.users.id, u.id));
+      await revokeSessions(db, u.id);
       await db.update(schema.passwordResets).set({ status: "completed", codeHash: "", updatedAt: new Date() }).where(eq(schema.passwordResets.id, r.id));
       await db
         .update(schema.passwordResets)
@@ -4486,7 +4746,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
       const bytes = decodeImageUpload(args.dataBase64, args.mimeType);
-      const key = `avatars/user-${args.userId}-${Date.now()}`;
+      const key = unguessableBlobKey("avatars", args.userId, "avatar");
       await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
       await db.update(schema.users).set({ avatarBlobKey: key }).where(eq(schema.users.id, args.userId));
       ctx.invalidateQueries();
@@ -4509,7 +4769,7 @@ export const Actions = {
       if (!prof) throw new Error("Primero crea tu perfil profesional.");
       await assertAccountActive(db, args.userId);
       const bytes = decodeImageUpload(args.dataBase64, args.mimeType);
-      const key = `banners/profile-${prof.id}-${Date.now()}`;
+      const key = unguessableBlobKey("banners", prof.userId, "banner");
       await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
       await db.update(schema.profiles).set({ bannerBlobKey: key }).where(eq(schema.profiles.id, prof.id));
       ctx.invalidateQueries();
@@ -4576,7 +4836,7 @@ export const Actions = {
       state: z.string().trim().min(10).max(200),
       redirectUri: z.string().trim().url().max(500),
     }),
-    response: z.object({ user: userShape }),
+    response: z.object({ user: userShape, sessionToken: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -4656,7 +4916,7 @@ export const Actions = {
       }
       await logSecurityEvent(db, email, "login_ok");
       ctx.invalidateQueries();
-      return { user: toUser(u) };
+      return { user: toUser(u), sessionToken: await issueSession(db, u.id) };
     },
   }),
 
@@ -4701,6 +4961,16 @@ export const Actions = {
       await setSetting(db, "google_client_id", args.clientId);
       await setSetting(db, "google_client_secret", args.clientSecret);
       await notify(db, args.adminId, "security", "El inicio de sesión con Google quedó configurado y activo en KYVA.");
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "settings_changed",
+        targetType: "app_setting",
+        targetId: 0,
+        targetName: "adminSetGoogleAuth",
+        detail: "Credenciales de Google OAuth actualizadas desde KYVA ADMIN (el secreto nunca queda registrado).",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -4753,6 +5023,16 @@ export const Actions = {
       await setSetting(db, "resend_api_key", args.apiKey);
       await setSetting(db, "resend_from_email", args.fromEmail);
       await notify(db, args.adminId, "security", "El correo automático de KYVA (Resend) quedó configurado: los códigos de recuperación ya se envían solos al correo de cada cuenta.");
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "settings_changed",
+        targetType: "app_setting",
+        targetId: 0,
+        targetName: "adminSetEmailConfig",
+        detail: "Clave de Resend / remitente actualizados desde KYVA ADMIN (la clave en sí nunca queda registrada).",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -5090,6 +5370,7 @@ export const Actions = {
       desiredDate: z.string().trim().max(20).default(""),
     }),
     response: z.object({ id: z.number(), matchedProfessionals: z.number() }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.clientId);
@@ -5121,6 +5402,26 @@ export const Actions = {
       // search (specialty + city) get their alert too.
       const reqRow = (await db.select().from(schema.requests).where(eq(schema.requests.id, r!.id)).limit(1))[0];
       if (reqRow) await notifyDemandSearches(db, reqRow);
+      const client = (await db.select().from(schema.users).where(eq(schema.users.id, args.clientId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "request",
+        sourceId: r!.id,
+        subject: `[KYVA] Nueva solicitud: ${args.title}`,
+        bodyText: [
+          "Se publicó una solicitud nueva en el marketplace de KYVA AGENCY.",
+          "",
+          `Título: ${args.title}`,
+          `Categoría: ${args.category}${args.specialty ? ` · ${args.specialty}` : ""}`,
+          `Cliente: ${client?.name ?? ""} (${client?.email ?? ""})`,
+          `Presupuesto: $${args.budget.toLocaleString("es-MX")} MXN`,
+          `Ubicación: ${args.location || "—"} · ${args.country}`,
+          `Modalidad: ${args.modality} · Urgencia: ${args.urgency}`,
+          "",
+          "Descripción:",
+          args.description,
+        ].join("\n"),
+        replyTo: client?.email,
+      });
       ctx.invalidateQueries();
       return { id: r!.id, matchedProfessionals: matches.length };
     },
@@ -5238,6 +5539,7 @@ export const Actions = {
       terms: z.string().trim().max(500).default(""),
     }),
     response: z.object({ id: z.number() }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.professionalId);
@@ -5269,6 +5571,29 @@ export const Actions = {
         })
         .returning({ id: schema.proposals.id });
       await notify(db, req.clientId, "proposal", `Recibiste una propuesta de $${args.price.toLocaleString("es-MX")} MXN para “${req.title}”.`);
+      const proUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.professionalId)).limit(1))[0];
+      const clientUser = (await db.select().from(schema.users).where(eq(schema.users.id, req.clientId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "proposal",
+        sourceId: p!.id,
+        subject: `[KYVA] Nueva propuesta de ${moneyFmt(args.price)} para “${req.title}”`,
+        bodyText: [
+          "Un profesional envió una propuesta (cotización) a una solicitud de KYVA AGENCY.",
+          "",
+          `Solicitud: ${req.title} (cliente: ${clientUser?.name ?? ""} · ${clientUser?.email ?? ""})`,
+          `Profesional: ${proUser?.name ?? ""} (${proUser?.email ?? ""})`,
+          `Servicio: ${args.serviceName}`,
+          `Precio: ${moneyFmt(args.price)}`,
+          `Tiempo de entrega: ${args.deliveryTime || "—"}`,
+          "",
+          "Alcance:",
+          args.scope,
+          "",
+          "Entregables:",
+          args.deliverables || "—",
+        ].join("\n"),
+        replyTo: proUser?.email,
+      });
       ctx.invalidateQueries();
       return { id: p!.id };
     },
@@ -5828,7 +6153,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const conv = await assertCanSendMessage(db, args.conversationId, args.senderId);
       const bytes = decodeImageUpload(args.dataBase64, args.mimeType);
-      const key = `chat/conversation-${conv.id}-${Date.now()}`;
+      const key = unguessableBlobKey("chat", args.senderId, `conversation-${conv.id}`);
       await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
       const [m] = await db
         .insert(schema.messages)
@@ -5856,7 +6181,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const conv = await assertCanSendMessage(db, args.conversationId, args.senderId);
       const bytes = decodeAudioUpload(args.dataBase64, args.mimeType);
-      const key = `chat-voice/conversation-${conv.id}-${Date.now()}`;
+      const key = unguessableBlobKey("chat-voice", args.senderId, `conversation-${conv.id}`);
       await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
       const payload = JSON.stringify({ durationSec: args.durationSec });
       const [m] = await db
@@ -6188,7 +6513,7 @@ export const Actions = {
         if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo tal como aparece en la cuenta bancaria desde la que transferiste.");
         if (!args.proofImage) throw new Error("Sube el comprobante de tu transferencia SPEI (captura o foto del recibo de tu banco): sin comprobante el pago no puede verificarse.");
         const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
-        const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+        const proofBlobKey = unguessableBlobKey("payment-proofs", args.userId, "proof");
         await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
         const reference = ref("KYVA-PAY");
         const [v] = await db
@@ -6637,7 +6962,7 @@ export const Actions = {
         if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo tal como aparece en la cuenta bancaria desde la que transferiste.");
         if (!args.proofImage) throw new Error("Sube el comprobante de tu transferencia SPEI: sin comprobante el pago no puede verificarse.");
         const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
-        const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+        const proofBlobKey = unguessableBlobKey("payment-proofs", args.userId, "proof");
         await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
         const reference = ref("KYVA-PAY");
         const [v] = await db
@@ -6703,7 +7028,7 @@ export const Actions = {
           .where(and(eq(schema.paymentVerifications.userId, args.userId), eq(schema.paymentVerifications.status, "pendiente"), eq(schema.paymentVerifications.kind, "subscription"), eq(schema.paymentVerifications.plan, args.plan)));
         if (pendingRows.length > 0) throw new Error("Ya tienes un pago SPEI de esta membresía en verificación. Espera la revisión de KYVA.");
         const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
-        const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+        const proofBlobKey = unguessableBlobKey("payment-proofs", args.userId, "proof");
         await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
         const reference = ref("KYVA-SUB");
         const [v] = await db
@@ -7108,7 +7433,7 @@ export const Actions = {
         if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo tal como aparece en la cuenta bancaria desde la que transferiste.");
         if (!args.proofImage) throw new Error("Sube el comprobante de tu transferencia SPEI: sin comprobante el depósito no puede verificarse.");
         const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
-        const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+        const proofBlobKey = unguessableBlobKey("payment-proofs", args.userId, "proof");
         await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
         const reference = ref("KYVA-WALLET");
         const [v] = await db
@@ -7347,7 +7672,7 @@ export const Actions = {
       if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo de quien pagó en el OXXO, tal como aparece en el comprobante de la tienda.");
       if (!args.proofImage) throw new Error("Sube la foto o captura de tu comprobante de pago de OXXO: sin comprobante el pago en efectivo no puede verificarse.");
       const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
-      const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+      const proofBlobKey = unguessableBlobKey("payment-proofs", args.userId, "proof");
       await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
       const [v] = await db
         .insert(schema.paymentVerifications)
@@ -7394,6 +7719,7 @@ export const Actions = {
         .optional(),
     }),
     response: z.object({ id: z.number(), status: z.string() }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -7403,12 +7729,12 @@ export const Actions = {
         throw new Error("La CURP no tiene un formato válido (18 caracteres: 4 letras, 6 dígitos de fecha, H/M, 5 letras y 2 caracteres). Revisa tu documento y vuelve a escribirla.");
       }
       const frontBytes = decodeImageUpload(args.frontImage.dataBase64, args.frontImage.mimeType);
-      const frontBlobKey = `identity/user-${args.userId}-front-${Date.now()}`;
+      const frontBlobKey = unguessableBlobKey("identity", args.userId, "front");
       await ctx.blobs.put(frontBlobKey, frontBytes, { contentType: args.frontImage.mimeType });
       let backBlobKey = "";
       if (args.backImage) {
         const backBytes = decodeImageUpload(args.backImage.dataBase64, args.backImage.mimeType);
-        backBlobKey = `identity/user-${args.userId}-back-${Date.now()}`;
+        backBlobKey = unguessableBlobKey("identity", args.userId, "back");
         await ctx.blobs.put(backBlobKey, backBytes, { contentType: args.backImage.mimeType });
       }
       const existing = await getIdentity(db, args.userId);
@@ -7438,6 +7764,21 @@ export const Actions = {
       for (const a of admins) {
         await notify(db, a.id, "verification", `Nueva identidad por verificar (antifraude): usuario #${args.userId} subió su ${args.docType === "ine" ? "credencial de elector (INE)" : "documento oficial"}. Revísala en KYVA ADMIN → Identidades antifraude.`);
       }
+      const idUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "identity_verification",
+        sourceId: id,
+        subject: `[KYVA] Identidad antifraude por verificar: ${args.legalName}`,
+        bodyText: [
+          "Un usuario subió su documento oficial de identidad (antifraude). Revísalo en KYVA ADMIN → Identidades antifraude.",
+          "",
+          `Nombre legal: ${args.legalName}`,
+          `Documento: ${args.docType} · Número: ${args.docNumber}`,
+          `Cuenta: ${idUser?.name ?? ""} (${idUser?.email ?? ""})`,
+          "La CURP, el domicilio y las imágenes del documento NO viajan por correo: están guardados en la plataforma para su revisión.",
+        ].join("\n"),
+        replyTo: idUser?.email,
+      });
       ctx.invalidateQueries();
       return { id, status: "pendiente" };
     },
@@ -7619,6 +7960,16 @@ export const Actions = {
       } else {
         await notify(db, r.userId, "verification", `Tu verificación de identidad fue rechazada: ${args.note.trim()} Corrige el dato o vuelve a subir tu documento en Mi cuenta → Verificación de identidad.`);
       }
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: args.decision === "verificada" ? "identity_verified" : "identity_rejected",
+        targetType: "identity_verification",
+        targetId: r.id,
+        targetName: r.legalName,
+        detail: args.decision === "verificada" ? "Identidad verificada: ya puede pagar por SPEI, OXXO y Mercado Pago." : `Identidad rechazada: ${args.note.trim()}`,
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -7725,6 +8076,16 @@ export const Actions = {
       } else {
         await notify(db, v.userId, "payment", `Tu pago por ${v.channel === "oxxo" ? "OXXO" : "SPEI"} de ${moneyFmt(v.amountMxn)} (referencia ${v.reference}) NO pudo verificarse: ${args.note.trim()} Revisa tu comprobante y vuelve a enviarlo; tu operación sigue pendiente y no se aplicó ningún cargo.`);
       }
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: args.decision === "verificado" ? "payment_verified" : "payment_rejected",
+        targetType: "payment_verification",
+        targetId: v.id,
+        targetName: `${v.payerName} · ${v.reference}`,
+        detail: args.decision === "verificado" ? `Pago ${v.channel} de ${moneyFmt(v.amountMxn)} verificado y aplicado.` : `Pago ${v.channel} de ${moneyFmt(v.amountMxn)} rechazado: ${args.note.trim()}`,
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -7914,6 +8275,7 @@ export const Actions = {
       usoCfdi: z.string().trim().max(5),
     }),
     response: z.object({ invoiceId: z.number(), emisorConfigured: z.boolean() }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -7978,6 +8340,22 @@ export const Actions = {
       for (const a of admins) {
         await notify(db, a.id, "invoice", `Nueva solicitud de factura (CFDI) por ${moneyFmt(pay.amount)} en “${c.title}”. Está en el panel de facturación de KYVA ADMIN.`);
       }
+      const invClient = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "invoice",
+        sourceId: invoiceId,
+        subject: `[KYVA] Solicitud de CFDI por ${moneyFmt(pay.amount)} en “${c.title}”`,
+        bodyText: [
+          "Un cliente solicitó su factura (CFDI) de una contratación completada.",
+          "",
+          `Contratación: ${c.title} (#${c.id})`,
+          `Cliente: ${invClient?.name ?? ""} (${invClient?.email ?? ""})`,
+          `Total: ${moneyFmt(pay.amount)} · Comisión KYVA (5%): ${moneyFmt(eff.commission)} · Neto profesional (95%): ${moneyFmt(eff.proNet)}`,
+          `RFC receptor: ${rfc} · Razón social: ${args.razonSocial}`,
+          `Régimen: ${args.regimenFiscal} · CP: ${args.codigoPostal} · Uso CFDI: ${args.usoCfdi}`,
+        ].join("\n"),
+        replyTo: invClient?.email,
+      });
       ctx.invalidateQueries();
       return { invoiceId, emisorConfigured };
     },
@@ -8165,6 +8543,16 @@ export const Actions = {
       await setSetting(db, "mp_access_token", args.accessToken);
       await setSetting(db, "mp_public_key", args.publicKey);
       await notify(db, args.adminId, "security", "Las credenciales de Mercado Pago quedaron guardadas. El cobro sigue en modo de pruebas hasta que actives expresamente el cobro en vivo.");
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "settings_changed",
+        targetType: "app_setting",
+        targetId: 0,
+        targetName: "adminSetMpConfig",
+        detail: "Configuración de Mercado Pago actualizada desde KYVA ADMIN (las credenciales nunca quedan registradas).",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -8212,6 +8600,16 @@ export const Actions = {
       await setSetting(db, "pac_api_key", args.apiKey);
       await setSetting(db, "pac_environment", args.environment);
       await notify(db, args.adminId, "security", `El PAC «${args.provider}» quedó configurado (${args.environment === "production" ? "producción" : "pruebas"}). El timbrado real se activa cuando cada emisor tenga su CSD cargado.`);
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "settings_changed",
+        targetType: "app_setting",
+        targetId: 0,
+        targetName: "adminSetPacConfig",
+        detail: "Configuración de PAC (CFDI) actualizada desde KYVA ADMIN.",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -8359,11 +8757,10 @@ export const Actions = {
       const dup = await db.select().from(schema.reviews).where(eq(schema.reviews.contractId, c.id)).limit(1);
       if (dup.length > 0) throw new Error("Ya calificaste esta contratación.");
       const imageKeys: string[] = [];
-      const stamp = Date.now();
       for (let i = 0; i < args.images.length; i++) {
         const img = args.images[i]!;
         const bytes = decodeImageUpload(img.dataBase64, img.mimeType);
-        const key = `reviews/${args.clientId}/${stamp}-${i}`;
+        const key = unguessableBlobKey("reviews", args.clientId, `photo-${i}`);
         await ctx.blobs.put(key, bytes, { contentType: img.mimeType });
         imageKeys.push(key);
       }
@@ -8606,6 +9003,7 @@ export const Actions = {
         .optional(),
     }),
     response: z.object({ id: z.number(), status: z.string(), autoRejected: z.boolean() }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -8613,7 +9011,7 @@ export const Actions = {
       let cedulaBlobKey = "";
       if (args.cedulaImage) {
         const bytes = decodeImageUpload(args.cedulaImage.dataBase64, args.cedulaImage.mimeType);
-        cedulaBlobKey = `cedulas/user-${args.userId}-${Date.now()}`;
+        cedulaBlobKey = unguessableBlobKey("cedulas", args.userId, "cedula");
         await ctx.blobs.put(cedulaBlobKey, bytes, { contentType: args.cedulaImage.mimeType });
       }
       // The KYVA VERIFIED rule for providers: no cédula profesional
@@ -8643,6 +9041,25 @@ export const Actions = {
           await notify(db, a.id, "verification", `Nueva solicitud de verificación (${args.kind === "credentials" ? "credenciales" : args.kind === "identity" ? "identidad" : "documentos"}) del usuario #${args.userId} en espera de tu revisión.`);
         }
       }
+      const vUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "verification",
+        sourceId: v!.id,
+        subject: `[KYVA] Solicitud de verificación (${args.kind}) de ${vUser?.name ?? `usuario #${args.userId}`}${autoRejected ? " — rechazada automática (sin cédula)" : ""}`,
+        bodyText: [
+          "Se envió una solicitud de verificación KYVA VERIFIED.",
+          "",
+          `Usuario: ${vUser?.name ?? ""} (${vUser?.email ?? ""})`,
+          `Tipo: ${args.kind}`,
+          `Cédula adjunta: ${cedulaBlobKey ? "sí" : "NO"}`,
+          `Número de cédula: ${args.cedulaNumber || "—"}`,
+          autoRejected ? "Rechazo automático: verificación de credenciales sin cédula profesional adjunta." : "Quedó pendiente de revisión en KYVA ADMIN.",
+          "",
+          "Detalle:",
+          args.detail,
+        ].join("\n"),
+        replyTo: vUser?.email,
+      });
       ctx.invalidateQueries();
       return { id: v!.id, status: autoRejected ? "rejected" : "pending", autoRejected };
     },
@@ -8687,6 +9104,7 @@ export const Actions = {
       reason: z.string().trim().min(5).max(600),
     }),
     response: z.object({ id: z.number() }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.reporterId);
@@ -8695,6 +9113,22 @@ export const Actions = {
         .insert(schema.reports)
         .values({ reporterId: args.reporterId, targetType: args.targetType, targetId: args.targetId, reason: args.reason })
         .returning({ id: schema.reports.id });
+      const reporter = (await db.select().from(schema.users).where(eq(schema.users.id, args.reporterId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "report",
+        sourceId: r!.id,
+        subject: `[KYVA] Reporte de moderación: ${args.targetType} #${args.targetId}`,
+        bodyText: [
+          "Se reportó un contenido o perfil para moderación (KYVA RESOLVE).",
+          "",
+          `Reportado por: ${reporter?.name ?? ""} (${reporter?.email ?? ""})`,
+          `Objetivo: ${args.targetType} #${args.targetId}`,
+          "",
+          "Motivo:",
+          args.reason,
+        ].join("\n"),
+        replyTo: reporter?.email,
+      });
       ctx.invalidateQueries();
       return { id: r!.id };
     },
@@ -9212,6 +9646,17 @@ export const Actions = {
         }
       }
       await notify(db, v.userId, "verification", decision === "approved" ? "Tu verificación fue aprobada. Tu insignia ya aparece en tu perfil." : missingCedula ? "Tu verificación de credenciales fue rechazada: falta tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla." : "Tu verificación fue rechazada. Revisa el detalle y vuelve a enviarla.");
+      const vUser = (await db.select().from(schema.users).where(eq(schema.users.id, v.userId)).limit(1))[0];
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: decision === "approved" ? "verification_approved" : "verification_rejected",
+        targetType: "verification",
+        targetId: v.id,
+        targetName: vUser?.name ?? `usuario #${v.userId}`,
+        detail: `Verificación ${v.kind}${missingCedula ? " (sin cédula: la aprobación se convirtió en rechazo)" : ""}.`,
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -9234,6 +9679,17 @@ export const Actions = {
       if (!prof) throw new Error("Perfil profesional no encontrado.");
       await db.update(schema.profiles).set({ isVip: args.vip }).where(eq(schema.profiles.id, prof.id));
       await notify(db, prof.userId, "verification", args.vip ? "KYVA ADMIN te otorgó la distinción KYVA VIP. Ya aparece en tu perfil y en tus tarjetas del marketplace." : "Tu distinción KYVA VIP fue retirada por KYVA ADMIN.");
+      const vipOwner = (await db.select().from(schema.users).where(eq(schema.users.id, prof.userId)).limit(1))[0];
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: args.vip ? "vip_granted" : "vip_revoked",
+        targetType: "profile",
+        targetId: prof.id,
+        targetName: vipOwner?.name ?? prof.businessName ?? `perfil #${prof.id}`,
+        detail: args.vip ? "Distinción KYVA VIP otorgada." : "Distinción KYVA VIP retirada.",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -9270,6 +9726,16 @@ export const Actions = {
       await notify(db, args.userId, "account", args.status === "active"
         ? "Tu cuenta fue reactivada por KYVA ADMIN: ya puedes iniciar sesión y usar la plataforma de nuevo con normalidad."
         : "Tu cuenta fue suspendida por KYVA ADMIN. Si crees que es un error, contacta a soporte KYVA.");
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: args.status === "active" ? "user_reactivated" : "user_suspended",
+        targetType: "user",
+        targetId: args.userId,
+        targetName: target[0].name,
+        detail: args.status === "active" ? "Cuenta reactivada: acceso restaurado de inmediato." : "Cuenta suspendida.",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -9287,7 +9753,18 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
       if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const repRow = (await db.select().from(schema.reports).where(eq(schema.reports.id, args.reportId)).limit(1))[0];
       await db.update(schema.reports).set({ status: args.status }).where(eq(schema.reports.id, args.reportId));
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: args.status === "resolved" ? "report_resolved" : "report_dismissed",
+        targetType: "report",
+        targetId: args.reportId,
+        targetName: repRow ? `${repRow.targetType} #${repRow.targetId}` : `reporte #${args.reportId}`,
+        detail: repRow?.reason ?? "",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -9616,6 +10093,7 @@ export const Actions = {
       note: z.string().trim().max(500).default(""),
     }),
     response: z.object({ id: z.number(), contractId: z.number() }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       if (args.clientId === args.professionalId) throw new Error("No puedes reservar una cita contigo mismo.");
@@ -9653,6 +10131,20 @@ export const Actions = {
         })
         .returning({ id: schema.bookings.id });
       await notify(db, args.professionalId, "booking", `Nueva cita agendada para tu asesoría “${contract.title}”: ${args.date} a las ${args.time} (${args.durationMin} min, ${args.modality === "remoto" ? "virtual" : "presencial"}). Confírmala en tu Agenda.`);
+      const bookClient = (await db.select().from(schema.users).where(eq(schema.users.id, args.clientId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "booking",
+        sourceId: b!.id,
+        subject: `[KYVA] Cita agendada: ${args.date} ${args.time} — “${contract.title}”`,
+        bodyText: [
+          "Se agendó una cita de asesoría (KYVA AGENDA) ligada a una contratación pagada.",
+          "",
+          `Asesoría: ${contract.title}`,
+          `Cliente: ${bookClient?.name ?? ""} (${bookClient?.email ?? ""})`,
+          `Fecha y hora: ${args.date} a las ${args.time} (${args.durationMin} min, ${args.modality})`,
+        ].join("\n"),
+        replyTo: bookClient?.email,
+      });
       ctx.invalidateQueries();
       return { id: b!.id, contractId: contract.id };
     },
@@ -9985,6 +10477,7 @@ export const Actions = {
       evidence: z.string().trim().max(1200).default(""),
     }),
     response: z.object({ id: z.number() }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
@@ -10000,6 +10493,25 @@ export const Actions = {
       await db.update(schema.contracts).set({ status: "disputed", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id));
       const otherId = c.clientId === args.userId ? c.professionalId : c.clientId;
       await notify(db, otherId, "dispute", `Se abrió un caso KYVA RESOLVE en “${c.title}”. El equipo KYVA revisará los acuerdos y el historial.`);
+      const reporterU = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "dispute",
+        sourceId: d!.id,
+        subject: `[KYVA] Disputa RESOLVE abierta en “${c.title}”`,
+        bodyText: [
+          "Se abrió un caso KYVA RESOLVE en una contratación.",
+          "",
+          `Contratación: ${c.title} (#${c.id})`,
+          `Reportado por: ${reporterU?.name ?? ""} (${reporterU?.email ?? ""})`,
+          "",
+          "Motivo:",
+          args.reason,
+          "",
+          "Evidencia:",
+          args.evidence || "—",
+        ].join("\n"),
+        replyTo: reporterU?.email,
+      });
       ctx.invalidateQueries();
       return { id: d!.id };
     },
@@ -10071,6 +10583,16 @@ export const Actions = {
         await notify(db, c.clientId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`);
         await notify(db, c.professionalId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`);
       }
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "dispute_resolved",
+        targetType: "dispute",
+        targetId: d.id,
+        targetName: c?.title ?? `contrato #${d.contractId}`,
+        detail: args.resolution,
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -10116,6 +10638,16 @@ export const Actions = {
           .where(eq(schema.contracts.id, c.id));
         await notify(db, c.clientId, "payment", `KYVA revisó tu solicitud de reembolso de “${c.title}” y no procedió: ${args.note} La contratación continúa en su estado anterior y no se movió dinero. Si no estás de acuerdo, puedes abrir una disputa en KYVA RESOLVE.`);
         await notify(db, c.professionalId, "payment", `KYVA revisó la solicitud de reembolso de “${c.title}” y no procedió: ${args.note} La contratación continúa sin cambios y tu liquidación se mantiene.`);
+              await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "refund_rejected",
+        targetType: "contract",
+        targetId: c.id,
+        targetName: c.title,
+        detail: args.note,
+      });
         ctx.invalidateQueries();
         return { ok: true as const, decision: "rejected" as const, refundedAmount: 0, commissionReversed: 0, proNetReversed: 0 };
       }
@@ -10144,6 +10676,16 @@ export const Actions = {
       ]);
       await notify(db, c.clientId, "payment", `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% del cargo, ${money(pay.amount)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó. Motivo registrado: ${args.note}`);
       await notify(db, c.professionalId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(pay.amount)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}`);
+            await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "refund_approved",
+        targetType: "contract",
+        targetId: c.id,
+        targetName: c.title,
+        detail: `Reembolso de ${money(pay.amount)} ejecutado: comisión ${money(eff.commission)} y neto ${money(eff.proNet)} revertidos. Motivo: ${args.note}`,
+      });
       ctx.invalidateQueries();
       return { ok: true as const, decision: "approved" as const, refundedAmount: pay.amount, commissionReversed: eff.commission, proNetReversed: eff.proNet };
     },
@@ -10217,6 +10759,7 @@ export const Actions = {
       website: z.string().max(200).default(""), // honeypot: people never fill this
     }),
     response: supportSubmitResponse,
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args): Promise<z.infer<typeof supportSubmitResponse>> {
       const db = ctx.db<typeof schema>();
       if (args.website.trim() !== "") {
@@ -10269,6 +10812,32 @@ export const Actions = {
             ? `Nueva solicitud de patrocinio (${tier}, ${amountMxn.toLocaleString("es-MX")} MXN/mes): ${args.name}${args.organization ? ` · ${args.organization}` : ""}. Revísala en KYVA ADMIN → Patrocinios y colaboraciones.`
             : `Nueva propuesta de colaboración de ${args.name}${args.organization ? ` · ${args.organization}` : ""}. Revísala en KYVA ADMIN → Patrocinios y colaboraciones.`;
       for (const a of admins) await notify(db, a.id, "support", note);
+      await notifyKyvaForm(ctx, db, {
+        form: "support",
+        sourceId: 0,
+        subject: args.kind === "donation"
+          ? `[KYVA] Donación voluntaria de ${moneyFmt(amountMxn)} de ${args.name}`
+          : args.kind === "sponsorship"
+            ? `[KYVA] Solicitud de patrocinio (${tier}, ${moneyFmt(amountMxn)}/mes): ${args.name}`
+            : `[KYVA] Propuesta de colaboración de ${args.name}`,
+        bodyText: [
+          args.kind === "donation"
+            ? "Se registró una donación voluntaria en KYVA AGENCY."
+            : args.kind === "sponsorship"
+              ? "Llegó una solicitud de patrocinio para KYVA AGENCY."
+              : "Llegó una propuesta de colaboración para KYVA AGENCY.",
+          "",
+          `Nombre: ${args.name}`,
+          `Correo: ${args.email}`,
+          `Organización: ${args.organization || "—"}`,
+          args.kind === "sponsorship" ? `Nivel: ${tier} · ${moneyFmt(amountMxn)}/mes` : "",
+          args.kind === "donation" ? `Monto: ${moneyFmt(amountMxn)} · Comprobante: ${reference} · Mostrar en el muro: ${args.donorPublic ? "sí" : "no"}` : "",
+          "",
+          "Mensaje:",
+          args.message || "—",
+        ].filter((l) => l !== "").join("\n"),
+        replyTo: args.email,
+      });
       ctx.invalidateQueries();
       return { ok: true as const, reference, status };
     },
@@ -10382,12 +10951,30 @@ export const Actions = {
         })
         .returning({ id: schema.contactMessages.id });
       const rowId = inserted[0]?.id ?? 0;
-      const delivery = await sendContactEmail(ctx, db, {
-        name: args.name,
-        email: args.email,
-        subject: args.subject,
-        message: args.message,
+      // One send per recipient (KYVA mailbox + CEO copy), each with
+      // its own recorded delivery state; the contact row keeps the KYVA
+      // mailbox state, exactly as before.
+      const label0 = CONTACT_SUBJECT_LABELS[args.subject] ?? "Consulta general";
+      const deliveries = await notifyKyvaForm(ctx, db, {
+        form: "contact",
+        sourceId: rowId,
+        subject: `[KYVA Contacto] ${label0} — ${args.name}`,
+        bodyText: [
+          "Nuevo mensaje desde el formulario de contacto de KYVA AGENCY.",
+          "",
+          `Nombre: ${args.name}`,
+          `Correo: ${args.email}`,
+          `Tema: ${label0}`,
+          "",
+          "Mensaje:",
+          args.message,
+          "",
+          "—",
+          "Para responder, usa «Responder» en este correo: la respuesta va directa al correo de la persona que escribió.",
+        ].join("\n"),
+        replyTo: args.email,
       });
+      const delivery = deliveries.kyva;
       if (rowId > 0 && delivery !== "queued") {
         await db
           .update(schema.contactMessages)
@@ -10509,6 +11096,16 @@ export const Actions = {
           : `El buzón del formulario de contacto ahora es ${email}: solo recibe mensajes de ese formulario.`,
       );
       ctx.invalidateQueries();
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "contact_email_changed",
+        targetType: "app_setting",
+        targetId: 0,
+        targetName: "contact_email",
+        detail: email === "" ? `Buzón de contacto restaurado al predeterminado (${CONTACT_EMAIL_DEFAULT}).` : `Buzón de contacto cambiado a ${email}.`,
+      });
       return { ok: true as const, destinationEmail: email !== "" ? email : CONTACT_EMAIL_DEFAULT };
     },
   }),
@@ -10558,6 +11155,140 @@ export const Actions = {
         }
         if (delivery === "sent") sent++;
       }
+      // The CEO copies of contact messages live in the form-email
+      // table; retry them too, so one button re-sends both recipients.
+      const ceoPending = await db
+        .select()
+        .from(schema.formSubmissionEmails)
+        .where(
+          and(
+            eq(schema.formSubmissionEmails.form, "contact"),
+            eq(schema.formSubmissionEmails.recipientRole, "ceo"),
+            or(
+              eq(schema.formSubmissionEmails.status, "queued"),
+              eq(schema.formSubmissionEmails.status, "failed"),
+            ),
+          ),
+        )
+        .orderBy(schema.formSubmissionEmails.id)
+        .limit(50);
+      for (const row of ceoPending) {
+        if (await retryFormEmailRow(ctx, db, row)) sent++;
+      }
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "contact_retry",
+        targetType: "contact_messages",
+        targetId: 0,
+        targetName: "Mensajes de contacto",
+        detail: `Reenvío de mensajes de contacto: ${sent} de ${pending.length + ceoPending.length} pendientes llegaron.`,
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const, attempted: pending.length, sent };
+    },
+  }),
+
+  adminFormEmails: defineAction({
+    description: "KYVA ADMIN: every form-submission email (one row per recipient) with its delivery state — which forms reached the KYVA mailbox, which reached the CEO's copy, which are queued or failed — plus totals and the two destinations. The free-plan sender can only deliver to the Resend account owner's address until a domain is verified, so the KYVA-mailbox rows are expected to stay queued/failed until then. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      kyvaEmail: z.string(),
+      ceoEmail: z.string(),
+      emailConfigured: z.boolean(),
+      totals: z.object({
+        total: z.number(),
+        sent: z.number(),
+        queued: z.number(),
+        failed: z.number(),
+      }),
+      rows: z.array(
+        z.object({
+          id: z.number(),
+          form: z.string(),
+          sourceId: z.number(),
+          subject: z.string(),
+          recipientRole: z.string(),
+          recipientEmail: z.string(),
+          status: z.string(),
+          error: z.string(),
+          attempts: z.number(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    privileged: [HostContracts.readResendEnv],
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const cfg = await resendConfig(ctx, db);
+      const rows = await db.select().from(schema.formSubmissionEmails).orderBy(desc(schema.formSubmissionEmails.id)).limit(100);
+      return {
+        kyvaEmail: await contactDestination(db),
+        ceoEmail: CEO_COPY_EMAIL,
+        emailConfigured: cfg.configured,
+        totals: {
+          total: rows.length,
+          sent: rows.filter((r) => r.status === "sent").length,
+          queued: rows.filter((r) => r.status === "queued").length,
+          failed: rows.filter((r) => r.status === "failed").length,
+        },
+        rows: rows.map((r) => ({
+          id: r.id,
+          form: r.form,
+          sourceId: r.sourceId,
+          subject: r.subject,
+          recipientRole: r.recipientRole,
+          recipientEmail: r.recipientEmail,
+          status: r.status,
+          error: r.error,
+          attempts: r.attempts,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  adminRetryFormEmails: defineAction({
+    description: "KYVA ADMIN: re-sends every form-submission email still queued or failed (up to 50, oldest first), one recipient at a time, and records each new delivery state. Use after verifying a domain in Resend, when the KYVA-mailbox copies finally become deliverable. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      ok: z.literal(true),
+      attempted: z.number(),
+      sent: z.number(),
+    }),
+    privileged: [HostContracts.readResendEnv],
+    async handler(ctx, args): Promise<{ ok: true; attempted: number; sent: number }> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const pending = await db
+        .select()
+        .from(schema.formSubmissionEmails)
+        .where(
+          or(
+            eq(schema.formSubmissionEmails.status, "queued"),
+            eq(schema.formSubmissionEmails.status, "failed"),
+          ),
+        )
+        .orderBy(schema.formSubmissionEmails.id)
+        .limit(50);
+      let sent = 0;
+      for (const row of pending) {
+        if (await retryFormEmailRow(ctx, db, row)) sent++;
+      }
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "form_emails_retry",
+        targetType: "form_submission_emails",
+        targetId: 0,
+        targetName: "Avisos por correo",
+        detail: `Reenvío de avisos por correo: ${sent} de ${pending.length} pendientes llegaron.`,
+      });
       ctx.invalidateQueries();
       return { ok: true as const, attempted: pending.length, sent };
     },
@@ -10667,6 +11398,16 @@ export const Actions = {
         .update(schema.supportEntries)
         .set({ status: args.status, updatedAt: new Date() })
         .where(eq(schema.supportEntries.id, entry.id));
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: "support_status_changed",
+        targetType: "support_entry",
+        targetId: entry.id,
+        targetName: entry.name,
+        detail: `${entry.kind}${entry.tier ? ` (${entry.tier})` : ""} · ${moneyFmt(entry.amountMxn)} → ${args.status}`,
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -10704,6 +11445,7 @@ export const Actions = {
       level: z.string(),
       correct: z.array(z.boolean()),
     }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -10731,6 +11473,21 @@ export const Actions = {
           ? `Aprobaste la prueba de habilidad de ${args.category} con ${score}/100. Tu nivel de verificación subió: ahora es “${level || "habilidad"}”.`
           : `Tu resultado en la prueba de habilidad de ${args.category} fue ${score}/100 (se aprueba con ${SKILL_TEST_PASS_SCORE}). Puedes intentarlo de nuevo cuando quieras.`);
       }
+      const stUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "skill_test",
+        sourceId: 0,
+        subject: `[KYVA] Prueba de habilidad (${args.category}): ${score}/100 ${passed ? "aprobada" : "no aprobada"}`,
+        bodyText: [
+          "Un profesional presentó la prueba de habilidad de su categoría.",
+          "",
+          `Usuario: ${stUser?.name ?? ""} (${stUser?.email ?? ""})`,
+          `Categoría: ${args.category}`,
+          `Resultado: ${score}/100 · ${passed ? "APROBADA" : "no aprobada"} (se aprueba con ${SKILL_TEST_PASS_SCORE})`,
+          `Nivel de verificación resultante: ${level || "sin nivel"}`,
+        ].join("\n"),
+        replyTo: stUser?.email,
+      });
       ctx.invalidateQueries();
       return { score, passed, level, correct: correctFlags };
     },
@@ -11274,6 +12031,17 @@ export const Actions = {
       await notify(db, prof.userId, "verification", args.isPro
         ? "KYVA ADMIN te incluyó en la curaduría KYVA PRO. Tu insignia PRO se muestra mientras mantengas tu cédula comprobada y tu prueba de habilidad aprobada."
         : "KYVA ADMIN retiró tu curaduría KYVA PRO. Tu nivel de verificación sigue siendo el que marcan tu cédula, tu prueba de habilidad y tu desempeño.");
+      const proOwner = (await db.select().from(schema.users).where(eq(schema.users.id, prof.userId)).limit(1))[0];
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: "admin",
+        action: args.isPro ? "pro_granted" : "pro_revoked",
+        targetType: "profile",
+        targetId: prof.id,
+        targetName: proOwner?.name ?? `perfil #${prof.id}`,
+        detail: args.isPro ? "Curaduría KYVA PRO otorgada." : "Curaduría KYVA PRO retirada.",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -11306,7 +12074,7 @@ export const Actions = {
       code: z.string().trim().min(8).max(80),
       newPassword: z.string().min(12).max(72),
     }),
-    response: z.object({ user: userShape }),
+    response: z.object({ user: userShape, sessionToken: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -11334,7 +12102,7 @@ export const Actions = {
       await setSetting(db, "superadmin_activation_code_hash", "");
       await logSecurityEvent(db, u.email, "login_ok");
       ctx.invalidateQueries();
-      return { user: toUser(updated!) };
+      return { user: toUser(updated!), sessionToken: await issueSession(db, updated!.id) };
     },
   }),
 
@@ -11344,7 +12112,7 @@ export const Actions = {
       username: z.string().trim().max(60),
       password: z.string().min(1).max(72),
     }),
-    response: z.object({ user: userShape }),
+    response: z.object({ user: userShape, sessionToken: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -11374,7 +12142,7 @@ export const Actions = {
       if (matched === "legacy" || matched === "v2") {
         await db.update(schema.users).set({ passwordHash: await hashPassword(args.password) }).where(eq(schema.users.id, u.id));
       }
-      return { user: toUser(u) };
+      return { user: toUser(u), sessionToken: await issueSession(db, u.id) };
     },
   }),
 
@@ -11414,6 +12182,222 @@ export const Actions = {
     },
   }),
 
+  superAdminStats: defineAction({
+    description: "Súper admin (/ddadmin): the platform's real numbers, computed only from database aggregates — active users, completed and approved contracts, and the money collected for KYVA with its breakdown per source (service commissions, subscriptions, wallet deposit fees, active sponsorships, donations). Zero shows as zero; nothing is seeded or invented. Super admin only.",
+    request: z.object({ superAdminId: z.number().int().positive() }),
+    response: z.object({
+      activeUsers: z.object({
+        total: z.number(),
+        clients: z.number(),
+        professionals: z.number(),
+        companies: z.number(),
+        admins: z.number(),
+      }),
+      contracts: z.object({
+        total: z.number(),
+        completed: z.number(),
+        approved: z.number(),
+        paid: z.number(),
+        inProgress: z.number(),
+        delivered: z.number(),
+        refunded: z.number(),
+        cancelled: z.number(),
+      }),
+      money: z.object({
+        serviceCommissionMxn: z.number(),
+        subscriptionRevenueMxn: z.number(),
+        walletFeeMxn: z.number(),
+        sponsorshipMrrMxn: z.number(),
+        activeSponsorships: z.number(),
+        donationsTotalMxn: z.number(),
+        donationsCount: z.number(),
+        totalMxn: z.number(),
+      }),
+      generatedAt: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.superAdminId)).limit(1))[0];
+      if (!me || me.accountType !== "admin" || !me.isSuperAdmin) {
+        throw new Error("Acceso restringido al súper admin (CEO) de KYVA.");
+      }
+      const allUsers = await db.select().from(schema.users);
+      const active = allUsers.filter((u) => u.status === "active");
+      const contracts = await db.select().from(schema.contracts);
+      const byStatus = (s: string) => contracts.filter((c) => c.status === s).length;
+      // KYVA's money, from real ledger rows only. Confirmed test
+      // payments only; a refunded payment flips to refunded_test and
+      // drops out of every total at once. Service commission is the
+      // recorded 5% (derived from the amount when an old row has none);
+      // subscriptions pay 100% to KYVA, so their whole amount counts.
+      const pays = await db
+        .select()
+        .from(schema.payments)
+        .where(eq(schema.payments.status, "confirmed_test"));
+      const serviceCommission = pays
+        .filter((p) => p.kind === "service")
+        .reduce((a, p) => a + (p.commissionMxn > 0 ? p.commissionMxn : Math.round(p.amount * PAYMENT_PROVIDER.commissionRate)), 0);
+      const subscriptionRevenue = pays
+        .filter((p) => p.kind === "subscription")
+        .reduce((a, p) => a + p.amount, 0);
+      const deposits = await db
+        .select()
+        .from(schema.walletDeposits)
+        .where(eq(schema.walletDeposits.status, "confirmed_test"));
+      const walletFees = deposits.reduce((a, d) => a + d.feeMxn, 0);
+      const support = await db.select().from(schema.supportEntries);
+      const activeSponsors = support.filter((s) => s.kind === "sponsorship" && s.status === "active");
+      const sponsorshipMrr = activeSponsors.reduce((a, s) => a + s.amountMxn, 0);
+      const donations = support.filter((s) => s.kind === "donation" && s.status === "completed");
+      const donationsTotal = donations.reduce((a, s) => a + s.amountMxn, 0);
+      return {
+        activeUsers: {
+          total: active.length,
+          clients: active.filter((u) => u.accountType === "client").length,
+          professionals: active.filter((u) => u.accountType === "professional").length,
+          companies: active.filter((u) => u.accountType === "company").length,
+          admins: active.filter((u) => u.accountType === "admin").length,
+        },
+        contracts: {
+          total: contracts.length,
+          completed: byStatus("completed"),
+          // Approved = accepted and paid: the proposal was accepted and
+          // the client paid, so the contract is being (or was) worked.
+          approved: contracts.filter((c) => ["paid", "in_progress", "delivered", "completed"].includes(c.status)).length,
+          paid: byStatus("paid"),
+          inProgress: byStatus("in_progress"),
+          delivered: byStatus("delivered"),
+          refunded: byStatus("refunded"),
+          cancelled: byStatus("cancelled"),
+        },
+        money: {
+          serviceCommissionMxn: serviceCommission,
+          subscriptionRevenueMxn: subscriptionRevenue,
+          walletFeeMxn: walletFees,
+          sponsorshipMrrMxn: sponsorshipMrr,
+          activeSponsorships: activeSponsors.length,
+          donationsTotalMxn: donationsTotal,
+          donationsCount: donations.length,
+          // Sponsorships enter as one monthly fee per active sponsor
+          // (their MRR); the label next to the number says so.
+          totalMxn: serviceCommission + subscriptionRevenue + walletFees + sponsorshipMrr + donationsTotal,
+        },
+        generatedAt: new Date().toISOString(),
+      };
+    },
+  }),
+
+  superAdminAuditLog: defineAction({
+    description: "Súper admin (/ddadmin): the complete audit timeline of everything administrators did — this table's own entries (account suspensions/reactivations, verification decisions, VIP/PRO grants, payment-verification reviews, report/dispute/refund resolutions, sponsorship decisions, contact handling, settings changes) PLUS the pre-existing admin-account change history and site-editor history, unified and newest first. Super admin only.",
+    request: z.object({ superAdminId: z.number().int().positive() }),
+    response: z.object({
+      entries: z.array(
+        z.object({
+          id: z.string(),
+          actorName: z.string(),
+          actionKey: z.string(),
+          actionLabel: z.string(),
+          targetType: z.string(),
+          targetName: z.string(),
+          detail: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.superAdminId)).limit(1))[0];
+      if (!me || me.accountType !== "admin" || !me.isSuperAdmin) {
+        throw new Error("Acceso restringido al súper admin (CEO) de KYVA.");
+      }
+      const labels: Record<string, string> = {
+        user_suspended: "Cuenta suspendida",
+        user_reactivated: "Cuenta reactivada",
+        verification_approved: "Verificación aprobada",
+        verification_rejected: "Verificación rechazada",
+        identity_verified: "Identidad verificada (antifraude)",
+        identity_rejected: "Identidad rechazada (antifraude)",
+        payment_verified: "Pago manual verificado",
+        payment_rejected: "Pago manual rechazado",
+        vip_granted: "VIP otorgado",
+        vip_revoked: "VIP retirado",
+        pro_granted: "KYVA PRO otorgado",
+        pro_revoked: "KYVA PRO retirado",
+        report_resolved: "Reporte resuelto",
+        report_dismissed: "Reporte descartado",
+        dispute_resolved: "Disputa resuelta (RESOLVE)",
+        refund_approved: "Reembolso aprobado",
+        refund_rejected: "Reembolso rechazado",
+        support_status_changed: "Patrocinio/colaboración actualizado",
+        story_approved: "Caso de éxito aprobado",
+        story_rejected: "Caso de éxito rechazado",
+        reset_code_issued: "Código de recuperación emitido (manual)",
+        contact_email_changed: "Buzón de contacto cambiado",
+        contact_retry: "Reenvío de mensajes de contacto",
+        form_emails_retry: "Reenvío de avisos por correo",
+        settings_changed: "Configuración cambiada",
+        admin_activated: "Cuenta admin activada",
+        admin_deactivated: "Cuenta admin desactivada",
+        admin_deleted: "Cuenta admin eliminada",
+        site_text: "Texto del sitio cambiado",
+        site_image: "Imagen del sitio reemplazada",
+        site_hidden: "Sección oculta",
+        site_shown: "Sección visible de nuevo",
+        site_restored: "Contenido restaurado a original",
+      };
+      const labelFor = (key: string) => labels[key] ?? key;
+      const entries: Array<{
+        id: string; actorName: string; actionKey: string; actionLabel: string;
+        targetType: string; targetName: string; detail: string; createdAt: string;
+      }> = [];
+      const auditRows = await db.select().from(schema.adminAuditLog).orderBy(desc(schema.adminAuditLog.id)).limit(200);
+      for (const r of auditRows) {
+        entries.push({
+          id: `audit-${r.id}`,
+          actorName: r.actorName,
+          actionKey: r.action,
+          actionLabel: labelFor(r.action),
+          targetType: r.targetType,
+          targetName: r.targetName,
+          detail: r.detail,
+          createdAt: r.createdAt.toISOString(),
+        });
+      }
+      // Legacy history 1: admin-account activations/deactivations/deletions.
+      const accountEvents = await db.select().from(schema.adminAccountEvents).orderBy(desc(schema.adminAccountEvents.id)).limit(100);
+      for (const e of accountEvents) {
+        const key = e.action === "activated" ? "admin_activated" : e.action === "deactivated" ? "admin_deactivated" : "admin_deleted";
+        entries.push({
+          id: `account-${e.id}`,
+          actorName: e.actorName,
+          actionKey: key,
+          actionLabel: labelFor(key),
+          targetType: "admin_account",
+          targetName: `${e.targetName}${e.targetUsername ? ` (${e.targetUsername})` : ""} · ${e.targetEmail}`,
+          detail: "",
+          createdAt: e.createdAt.toISOString(),
+        });
+      }
+      // Legacy history 2: live site-editor changes (text, image, hide/show, restore).
+      const siteEvents = await db.select().from(schema.siteContentEvents).orderBy(desc(schema.siteContentEvents.id)).limit(100);
+      for (const e of siteEvents) {
+        const key = e.action === "text" ? "site_text" : e.action === "image" ? "site_image" : e.action === "hidden" ? "site_hidden" : e.action === "shown" ? "site_shown" : "site_restored";
+        entries.push({
+          id: `site-${e.id}`,
+          actorName: e.actorName,
+          actionKey: key,
+          actionLabel: labelFor(key),
+          targetType: "site_content",
+          targetName: e.slotLabel || e.slotKey,
+          detail: e.detail,
+          createdAt: e.createdAt.toISOString(),
+        });
+      }
+      entries.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+      return { entries: entries.slice(0, 200) };
+    },
+  }),
+
   superAdminSetAdminStatus: defineAction({
     description: "Súper admin only: activates or deactivates (suspends) an ADMIN account and records the change in the /ddadmin history. Refuses super admin targets — the CEO's account can never be suspended.",
     request: z.object({
@@ -11438,6 +12422,16 @@ export const Actions = {
         actorId: me.id, actorName: me.name,
         targetId: target.id, targetName: target.name, targetEmail: target.email, targetUsername: target.username,
         action: args.status === "active" ? "activated" : "deactivated",
+      });
+      await logAdminAction(db, {
+        actorId: me.id,
+        actorName: me.name,
+        actorRole: "super_admin",
+        action: args.status === "active" ? "admin_activated" : "admin_deactivated",
+        targetType: "admin_account",
+        targetId: target.id,
+        targetName: `${target.name} (${target.username}) · ${target.email}`,
+        detail: args.status === "active" ? "Cuenta de administración activada por el CEO." : "Cuenta de administración desactivada por el CEO.",
       });
       await notify(db, target.id, "account", args.status === "active"
         ? "El súper admin (CEO) reactivó tu cuenta de administración: ya puedes entrar a KYVA ADMIN de nuevo."
@@ -11524,6 +12518,16 @@ export const Actions = {
         actorId: me.id, actorName: me.name,
         targetId: target.id, targetName: target.name, targetEmail: target.email, targetUsername: target.username,
         action: "deleted",
+      });
+      await logAdminAction(db, {
+        actorId: me.id,
+        actorName: me.name,
+        actorRole: "super_admin",
+        action: "admin_deleted",
+        targetType: "admin_account",
+        targetId: target.id,
+        targetName: `${target.name} (${target.username}) · ${target.email}`,
+        detail: "Cuenta de administración eliminada de forma permanente por el CEO.",
       });
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -11627,6 +12631,16 @@ export const Actions = {
       }
       await upsertSiteContent(db, args.key, "text", args.valueEs, args.valueEn, me);
       await logSiteContentEvent(db, me, args.key, args.label, "text", args.valueEs.slice(0, 140));
+      await logAdminAction(db, {
+        actorId: me.id,
+        actorName: me.name,
+        actorRole: "super_admin",
+        action: "site_text",
+        targetType: "site_content",
+        targetId: 0,
+        targetName: args.label || args.key,
+        detail: args.valueEs.slice(0, 140),
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -11647,10 +12661,20 @@ export const Actions = {
       const me = await assertSuperAdmin(db, args.superAdminId);
       if (!SITE_IMAGE_KEYS.includes(args.key)) throw new Error("Esa imagen no es editable desde el editor en vivo.");
       const bytes = decodeImageUpload(args.dataBase64, args.mimeType);
-      const key = `site/${args.key.replace(/[^a-z0-9.-]+/gi, "-")}-${Date.now()}`;
+      const key = unguessableBlobKey("site", args.superAdminId, args.key.replace(/[^a-z0-9.-]+/gi, "-"));
       await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
       await upsertSiteContent(db, args.key, "image", key, "", me);
       await logSiteContentEvent(db, me, args.key, args.label, "image", "Imagen reemplazada");
+      await logAdminAction(db, {
+        actorId: me.id,
+        actorName: me.name,
+        actorRole: "super_admin",
+        action: "site_image",
+        targetType: "site_content",
+        targetId: 0,
+        targetName: args.label || args.key,
+        detail: "Imagen reemplazada",
+      });
       ctx.invalidateQueries();
       return { imageUrl: await blobUrl(ctx, key) };
     },
@@ -11675,6 +12699,16 @@ export const Actions = {
         await db.delete(schema.siteContent).where(eq(schema.siteContent.key, args.key));
       }
       await logSiteContentEvent(db, me, args.key, args.label, args.hidden ? "hidden" : "shown", args.hidden ? "Sección oculta" : "Sección visible de nuevo");
+      await logAdminAction(db, {
+        actorId: me.id,
+        actorName: me.name,
+        actorRole: "super_admin",
+        action: args.hidden ? "site_hidden" : "site_shown",
+        targetType: "site_content",
+        targetId: 0,
+        targetName: args.label || args.key,
+        detail: args.hidden ? "Sección oculta" : "Sección visible de nuevo",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -11696,6 +12730,16 @@ export const Actions = {
       }
       await db.delete(schema.siteContent).where(eq(schema.siteContent.key, args.key));
       await logSiteContentEvent(db, me, args.key, args.label, "restored", "Volvió al contenido original");
+      await logAdminAction(db, {
+        actorId: me.id,
+        actorName: me.name,
+        actorRole: "super_admin",
+        action: "site_restored",
+        targetType: "site_content",
+        targetId: 0,
+        targetName: args.label || args.key,
+        detail: "Volvió al contenido original",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -11791,6 +12835,7 @@ export const Actions = {
       moderationStatus: z.string(),
       moderationReason: z.string(),
     }),
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -11841,20 +12886,19 @@ export const Actions = {
         throw new Error(verdict.reason);
       }
       // --- Storage (only after the gate, never before) ---
-      const stamp = `${Date.now()}-${randomSalt().slice(0, 8)}`;
       let mediaBlobKey = "";
       let thumbBlobKey = "";
       let docBlobKey = "";
       if (mediaBytes && args.media) {
-        mediaBlobKey = `stories/${args.userId}/${stamp}-media`;
+        mediaBlobKey = unguessableBlobKey("stories", args.userId, "media");
         await ctx.blobs.put(mediaBlobKey, mediaBytes, { contentType: args.media.mimeType });
       }
       if (thumbBytes && args.thumb) {
-        thumbBlobKey = `stories/${args.userId}/${stamp}-thumb`;
+        thumbBlobKey = unguessableBlobKey("stories", args.userId, "thumb");
         await ctx.blobs.put(thumbBlobKey, thumbBytes, { contentType: args.thumb.mimeType });
       }
       if (docBytes && args.document) {
-        docBlobKey = `stories/${args.userId}/${stamp}-doc`;
+        docBlobKey = unguessableBlobKey("stories", args.userId, "doc");
         await ctx.blobs.put(docBlobKey, docBytes, { contentType: args.document.mimeType });
       }
       const [row] = await db
@@ -11884,6 +12928,24 @@ export const Actions = {
           await notify(db, a.id, "moderation", `Un caso de éxito quedó en revisión por la moderación automática: “${args.title}”. Revísalo en KYVA STORIES → Moderación.`);
         }
       }
+      const storyUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      await notifyKyvaForm(ctx, db, {
+        form: "success_story",
+        sourceId: row!.id,
+        subject: `[KYVA] Caso de éxito nuevo: “${args.title}” (${verdict.status === "flagged" ? "en revisión" : "publicado"})`,
+        bodyText: [
+          "Un profesional publicó un caso de éxito en KYVA STORIES.",
+          "",
+          `Autor: ${storyUser?.name ?? ""} (${storyUser?.email ?? ""})`,
+          `Título: ${args.title}`,
+          `Categoría: ${args.category} · Medio: ${args.mediaType}`,
+          `Moderación automática: ${verdict.status}${verdict.reason ? ` — ${verdict.reason}` : ""}`,
+          "",
+          "Descripción:",
+          args.description || "—",
+        ].join("\n"),
+        replyTo: storyUser?.email,
+      });
       ctx.invalidateQueries();
       return { id: row!.id, status: verdict.status === "flagged" ? "flagged" : "published", moderationStatus: verdict.status, moderationReason: verdict.reason };
     },
@@ -11992,6 +13054,16 @@ export const Actions = {
         await db.update(schema.successStories).set({ status: "rejected", moderationStatus: "blocked", moderationReason: story.moderationReason || "Rechazado por KYVA ADMIN en revisión manual." }).where(eq(schema.successStories.id, story.id));
         await notify(db, story.userId, "moderation", `KYVA ADMIN no aprobó tu caso de éxito “${story.title}”. Motivo de la moderación automática: ${story.moderationReason || "contenido no apto para el feed"}.`);
       }
+      await logAdminAction(db, {
+        actorId: admin.id,
+        actorName: admin.name,
+        actorRole: "admin",
+        action: args.decision === "approved" ? "story_approved" : "story_rejected",
+        targetType: "success_story",
+        targetId: story.id,
+        targetName: story.title,
+        detail: args.decision === "approved" ? "Caso publicado en KYVA STORIES." : "Caso rechazado en revisión manual.",
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },

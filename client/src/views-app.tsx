@@ -6841,6 +6841,120 @@ function AdminContactPanel({ adminId }: { adminId: number }) {
   );
 }
 
+// ---------------- KYVA ADMIN · form-submission emails (KYVA + CEO) ----------------
+// Every form on the platform notifies BOTH the KYVA mailbox and the
+// CEO's copy, one row per recipient with its own delivery state. The
+// free Resend sender can only deliver to the account owner's address
+// until a domain is verified, so the KYVA-mailbox rows are EXPECTED to
+// stay queued/failed until then — the panel says so honestly and the
+// retry button re-sends them once the domain is verified.
+const FORM_LABELS: Record<string, string> = {
+  contact: "Contacto",
+  registration: "Registro",
+  request: "Solicitud",
+  proposal: "Propuesta",
+  verification: "Verificación",
+  identity_verification: "Verificación de identidad",
+  report: "Reporte",
+  dispute: "Disputa",
+  skill_test: "Prueba de habilidad",
+  invoice: "Factura (CFDI)",
+  success_story: "Caso de éxito",
+  booking: "Reserva (KYVA AGENDA)",
+  support: "Patrocinio / colaboración / donación",
+};
+
+function AdminFormEmailsPanel({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const inbox = useQuery({ queryKey: ["adminFormEmails", adminId], queryFn: () => api.adminFormEmails({ adminId }) });
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  const retry = useMutation({
+    mutationFn: async () => await api.adminRetryFormEmails({ adminId }),
+    onSuccess: (r) => {
+      setMsg(`Reenvío terminado: ${r.sent} de ${r.attempted} avisos pendientes llegaron.`);
+      setErr("");
+      qc.invalidateQueries({ queryKey: ["adminFormEmails", adminId] });
+    },
+    onError: (e) => {
+      setErr(e instanceof Error ? e.message : "No se pudo reenviar.");
+      setMsg("");
+    },
+  });
+  const d = inbox.data;
+  const pendingCount = d ? d.totals.queued + d.totals.failed : 0;
+  const statusChip = (s: string) =>
+    s === "sent"
+      ? { label: "Enviado", cls: "bg-[var(--green-soft)] text-[var(--green)]" }
+      : s === "failed"
+        ? { label: "Fallido", cls: "bg-[var(--red-soft)] text-[var(--red)]" }
+        : { label: "En cola", cls: "bg-[var(--amber-soft)] text-[var(--amber)]" };
+  return (
+    <section aria-labelledby="adm-formemails-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 id="adm-formemails-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+        <Mail size={20} className="text-[var(--accent)]" aria-hidden="true" /> Correos de formularios: KYVA + CEO
+      </h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+        Cada formulario de la plataforma avisa por correo al buzón de KYVA ({d?.kyvaEmail ?? "kyvaagency@gmail.com"}) con copia al CEO ({d?.ceoEmail ?? "dilanduranmtz@gmail.com"}), además de guardarse en la base de datos. Cada destinatario tiene su propio estado: la copia al CEO se entrega hoy; la del buzón de KYVA queda en cola hasta que se verifique un dominio en Resend — eso no es un error, es el límite del plan gratuito, y se reenvía desde aquí cuando el dominio esté verificado. Los códigos de recuperación de contraseña nunca pasan por aquí: van solo al correo de cada cuenta.
+      </p>
+      {d && (
+        <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {([
+            [String(d.totals.total), "Avisos registrados"],
+            [String(d.totals.sent), "Enviados"],
+            [String(d.totals.queued), "En cola"],
+            [String(d.totals.failed), "Fallidos"],
+          ] as Array<[string, string]>).map(([v, label]) => (
+            <div key={label} className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+              <p className="text-2xl font-extrabold text-[var(--text)]">{v}</p>
+              <p className="text-xs font-bold text-[var(--dim)]">{label}</p>
+            </div>
+          ))}
+        </div>
+      )}
+      {msg && <p className="mt-3 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-xs font-bold text-[var(--green)]" role="status">{msg}</p>}
+      {err && <p className="mt-3 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-xs font-bold text-[var(--red)]" role="alert">{err}</p>}
+      {d && pendingCount > 0 && (
+        <button
+          type="button"
+          disabled={retry.isPending}
+          onClick={() => retry.mutate()}
+          className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+        >
+          Reintentar {pendingCount} aviso{pendingCount === 1 ? "" : "s"} en cola o fallidos
+        </button>
+      )}
+      {inbox.isPending ? (
+        <p className="mt-4 text-sm text-[var(--dim)]">Cargando avisos…</p>
+      ) : inbox.error || !d ? (
+        <p className="mt-4 text-sm text-[var(--dim)]">No se pudieron cargar los avisos. Inténtalo de nuevo.</p>
+      ) : d.rows.length === 0 ? (
+        <p className="mt-4 text-sm text-[var(--dim)]">Todavía no hay avisos de formularios: aparecerán aquí cuando alguien use un formulario.</p>
+      ) : (
+        <ul className="mt-4 divide-y divide-[var(--border)]">
+          {d.rows.map((row) => {
+            const chip = statusChip(row.status);
+            return (
+              <li key={row.id} className="flex flex-wrap items-center gap-3 py-3 text-sm">
+                <span className={`rounded-full px-2.5 py-1 text-[11px] font-extrabold ${chip.cls}`}>{chip.label}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-bold text-[var(--text)]">{FORM_LABELS[row.form] ?? row.form}</span>
+                  <span className="text-[var(--dim)]"> — {row.subject}</span>
+                  <span className="block truncate text-xs text-[var(--faint)]">
+                    Para: {row.recipientRole === "ceo" ? "CEO (copia)" : "Buzón KYVA"} · {row.recipientEmail} · {row.attempts} intento{row.attempts === 1 ? "" : "s"}
+                    {row.error ? ` · ${row.error}` : ""}
+                  </span>
+                </span>
+                <span className="text-xs font-semibold text-[var(--faint)]">{fmtDateTime(row.createdAt)}</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 // ---------------- KYVA ADMIN · password recovery queue ----------------
 // Backup queue for "¿Se te olvidó la contraseña?". With automatic
 // email (Resend panel above) the code is emailed by the server and the
@@ -7367,6 +7481,8 @@ export function Admin({ shell }: { shell: Shell }) {
       <AdminPasswordResetsPanel adminId={adminId} />
 
       <AdminContactPanel adminId={adminId} />
+
+      <AdminFormEmailsPanel adminId={adminId} />
 
       <AdminMpPacPanel adminId={adminId} />
 
@@ -8080,6 +8196,118 @@ function SiteEditor({ shell }: { shell: Shell }) {
 }
 
 // ---------- /ddadmin — SÚPER ADMIN (CEO) ----------
+/** Stats panel: every number is a live aggregate over the real database
+    (superAdminStats). Zero shows as zero — nothing here is seeded or
+    estimated. The money total is the sum of its five listed sources. */
+function SuperAdminStats({ superAdminId }: { superAdminId: number }) {
+  const stats = useQuery({
+    queryKey: ["superAdminStats", superAdminId],
+    queryFn: () => api.superAdminStats({ superAdminId }),
+  });
+  if (stats.isPending) {
+    return <p className="mt-8 text-sm text-[var(--dim)]">Cargando cifras reales de KYVA…</p>;
+  }
+  if (stats.error || !stats.data) {
+    return <p className="mt-8 text-sm text-[var(--dim)]">No se pudieron cargar las cifras. Inténtalo de nuevo.</p>;
+  }
+  const d = stats.data;
+  const cards = [
+    {
+      label: "Usuarios activos",
+      value: String(d.activeUsers.total),
+      def: "Cuentas con estado activo en la base de datos (no suspendidas).",
+      extra: `Clientes ${d.activeUsers.clients} · Profesionales ${d.activeUsers.professionals} · Empresas ${d.activeUsers.companies} · Admins ${d.activeUsers.admins}`,
+    },
+    {
+      label: "Contrataciones realizadas",
+      value: String(d.contracts.completed),
+      def: "Contratos con estado «completado»: el trabajo se entregó y el cliente lo aprobó.",
+      extra: `Total de contratos ${d.contracts.total} · Reembolsados ${d.contracts.refunded} · Cancelados ${d.contracts.cancelled}`,
+    },
+    {
+      label: "Contratos aprobados",
+      value: String(d.contracts.approved),
+      def: "Contratos pagados, en curso, entregados o completados (aprobados para operar).",
+      extra: `Pagados ${d.contracts.paid} · En curso ${d.contracts.inProgress} · Entregados ${d.contracts.delivered}`,
+    },
+    {
+      label: "Dinero recaudado para KYVA",
+      value: money(d.money.totalMxn),
+      def: "Suma de las cinco fuentes de abajo, todas de registros reales confirmados (los reembolsos no suman).",
+      extra: "",
+    },
+  ];
+  return (
+    <section aria-labelledby="dd-stats-h" className="mt-10">
+      <h2 id="dd-stats-h" className="text-xl font-extrabold text-[var(--text)]">Cifras reales de KYVA</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        Agregados en vivo sobre la base de datos — nada estimado, nada de ejemplo. Generado {fmtDateTime(d.generatedAt)}.
+      </p>
+      <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {cards.map((c) => (
+          <div key={c.label} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+            <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{c.label}</p>
+            <p className="mt-2 text-3xl font-extrabold tracking-tight text-[var(--text)]">{c.value}</p>
+            <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">{c.def}</p>
+            {c.extra && <p className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{c.extra}</p>}
+          </div>
+        ))}
+      </div>
+      <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <p className="text-sm font-extrabold text-[var(--text)]">Desglose del dinero para KYVA</p>
+        <ul className="mt-3 space-y-2 text-sm">
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Comisiones del 5% en contrataciones (pagos confirmados)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.serviceCommissionMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Membresías $50 MXN/mes (pagos confirmados, íntegras para KYVA)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.subscriptionRevenueMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Cargo del 2% por depósitos a KYVA WALLET</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.walletFeeMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Patrocinios activos (ingreso mensual recurrente, {d.money.activeSponsorships} activos)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.sponsorshipMrrMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Donaciones completadas ({d.money.donationsCount})</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.donationsTotalMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3 border-t border-[var(--border)] pt-2"><span className="font-extrabold text-[var(--text)]">Total para KYVA</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.totalMxn)}</span></li>
+        </ul>
+      </div>
+    </section>
+  );
+}
+
+/** Audit timeline: every admin movement the server records — account
+    suspensions/reactivations, verification decisions, VIP/PRO grants,
+    payment-verification reviews, report/dispute/refund resolutions,
+    sponsorship decisions, contact handling, settings changes, admin
+    account changes and site-editor changes — newest first. */
+function SuperAdminAuditLog({ superAdminId }: { superAdminId: number }) {
+  const log = useQuery({
+    queryKey: ["superAdminAuditLog", superAdminId],
+    queryFn: () => api.superAdminAuditLog({ superAdminId }),
+  });
+  return (
+    <section aria-labelledby="dd-audit-h" className="mt-10">
+      <h2 id="dd-audit-h" className="text-xl font-extrabold text-[var(--text)]">Auditoría: todo lo que hacen los administradores</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        Cada movimiento queda registrado con quién lo hizo, qué hizo, cuándo y sobre qué cuenta o registro. Lo anterior a esta versión aparece solo donde ya existía historial (cambios de cuentas admin y editor del sitio); desde ahora, toda acción de admin queda registrada.
+      </p>
+      {log.isPending ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">Cargando auditoría…</p>
+      ) : log.error || !log.data ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">No se pudo cargar la auditoría. Inténtalo de nuevo.</p>
+      ) : log.data.entries.length === 0 ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">Todavía no hay movimientos de administradores registrados.</p>
+      ) : (
+        <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+          {log.data.entries.map((e) => (
+            <li key={e.id} className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
+              <Chip tone="blue">{e.actionLabel}</Chip>
+              <span className="min-w-0 flex-1 text-[var(--dim)]">
+                <span className="font-bold text-[var(--text)]">{e.targetName}</span>
+                {e.detail ? ` — ${e.detail}` : ""} · por {e.actorName}
+              </span>
+              <span className="text-xs font-semibold text-[var(--faint)]">{fmtDateTime(e.createdAt)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 // The super admin is an admin with elevated powers: this panel is the
 // EXCLUSIVE place where admin accounts are activated, deactivated or
 // deleted, with the full history of those changes. Normal admins
@@ -8098,6 +8326,8 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
         ? "Cuenta de administración activada: su acceso a KYVA ADMIN quedó restaurado de inmediato y el cambio quedó en el historial."
         : "Cuenta de administración desactivada: perdió el acceso a KYVA ADMIN de inmediato y el cambio quedó en el historial.");
       qc.invalidateQueries({ queryKey: ["superAdminAccounts", superAdminId] });
+      qc.invalidateQueries({ queryKey: ["superAdminStats", superAdminId] });
+      qc.invalidateQueries({ queryKey: ["superAdminAuditLog", superAdminId] });
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar la cuenta."),
   });
@@ -8107,6 +8337,8 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
       setConfirmDeleteId(0);
       setNotice("Cuenta de administración eliminada de forma permanente. La eliminación quedó registrada en el historial.");
       qc.invalidateQueries({ queryKey: ["superAdminAccounts", superAdminId] });
+      qc.invalidateQueries({ queryKey: ["superAdminStats", superAdminId] });
+      qc.invalidateQueries({ queryKey: ["superAdminAuditLog", superAdminId] });
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo eliminar la cuenta."),
   });
@@ -8141,6 +8373,10 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
       </p>
 
       <SiteEditor shell={shell} />
+
+      <SuperAdminStats superAdminId={superAdminId} />
+
+      <SuperAdminAuditLog superAdminId={superAdminId} />
 
       <section aria-labelledby="dd-accounts-h" className="mt-10">
         <h2 id="dd-accounts-h" className="text-xl font-extrabold text-[var(--text)]">Cuentas de administración</h2>

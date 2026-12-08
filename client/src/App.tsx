@@ -12,7 +12,7 @@ ArrowLeftRight, ArrowRight, Bell, Briefcase, CalendarClock, ChevronDown, CreditC
 LayoutDashboard, LogOut, MessageCircle, Play, PlusCircle, Receipt, Search, Settings,
 ShieldCheck, Sparkles, Trash2, TriangleAlert, User, Wallet, FileText, X,
 } from "lucide-react";
-import { api } from "./api";
+import { api, clearSessionToken, getSessionToken, storeSessionToken } from "./api";
 import { kubi } from "./catimg";
 import { cmsImage, cmsText, setCmsOverrides } from "./cms";
 import type { Route, Shell } from "./types";
@@ -515,6 +515,7 @@ export function App() {
   useEffect(() => {
     if (session.error) {
       setUserId(0);
+      clearSessionToken();
       try { localStorage.removeItem(STORAGE_KEY); } catch { /* noop */ }
     }
   }, [session.error]);
@@ -701,13 +702,26 @@ export function App() {
   );
 
   const setUser = useCallback(
-    (u: SessionUser | null) => {
+    (u: SessionUser | null, sessionToken?: string) => {
       if (u) {
         setUserId(u.id);
         prefsSyncedFor.current = 0;
         try { localStorage.setItem(STORAGE_KEY, String(u.id)); } catch { /* noop */ }
+        // The sign-in response mints a session token (see api.ts): keep
+        // it so every later action proves this device owns the account.
+        if (sessionToken) storeSessionToken(sessionToken);
         qc.invalidateQueries();
       } else {
+        // Sign-out: revoke the session server-side first (fire and
+        // forget — a dead token is harmless), then drop local state.
+        try {
+          const prevId = Number(localStorage.getItem(STORAGE_KEY) ?? 0) || 0;
+          const token = getSessionToken();
+          if (prevId > 0 && token) {
+            void api.logout({ userId: prevId, sessionToken: token }).catch(() => {});
+          }
+        } catch { /* noop */ }
+        clearSessionToken();
         setUserId(0);
         prefsSyncedFor.current = 0;
         try { localStorage.removeItem(STORAGE_KEY); } catch { /* noop */ }
@@ -756,7 +770,7 @@ export function App() {
         redirectUri: `${window.location.origin}${window.location.pathname}`,
       })
       .then((r) => {
-        setUser(r.user);
+        setUser(r.user, r.sessionToken);
         go({ name: "dashboard" });
       })
       .catch(() => setGoogleError(t("google.error")));
@@ -1198,6 +1212,18 @@ export function App() {
               <LanguageToggle value={lang} onChange={setLang} dark />
             </div>
             <p className="mt-4 text-sm leading-relaxed text-white/65">{t("footer.aboutBody")}</p>
+            <div className="mt-5 rounded-2xl border border-white/15 bg-white/5 p-4">
+              <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-white/50">{t("ceo.label")}</p>
+              <p className="mt-2 text-sm font-extrabold text-white">{t("ceo.name")}</p>
+              <p className="text-xs font-semibold text-white/70">{t("ceo.title")} · {t("ceo.role")}</p>
+              <p className="mt-2 text-xs leading-relaxed text-white/60">{t("ceo.emailNote")}</p>
+              <a
+                href="mailto:dilanduranmtz@gmail.com"
+                className="mt-1 inline-block break-all text-sm font-bold text-white underline decoration-white/40 underline-offset-2 hover:text-white"
+              >
+                dilanduranmtz@gmail.com
+              </a>
+            </div>
           </div>
         </div>
         <div className="border-t border-white/10 py-4 text-center text-xs text-white/45">

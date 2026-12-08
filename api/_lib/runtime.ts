@@ -41,6 +41,7 @@
 
 import { createClient, type Client } from "@libsql/client";
 import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
+import { eq } from "drizzle-orm";
 import { z, type Ctx } from "@hatch/space-sdk";
 import { Actions, ensureCatalogSeed } from "../../server/src/actions.js";
 import * as schema from "../../server/src/schema.js";
@@ -645,6 +646,183 @@ function makeCtx(client: Client, db: Db): Ctx {
 
 export type DispatchResult = { status: number; body: Record<string, unknown> };
 
+// ---------- session authentication + authorization ----------
+// Security fix (2026-12-08 audit): before this change the client
+// stored only a numeric user id in localStorage and every action
+// trusted the id it was handed — anyone who guessed an admin's id
+// could call admin actions. Now sign-in mints a random session token
+// (server/src/actions.ts: issueSession), the client sends it as
+// `Authorization: Bearer <token>`, and this adapter proves the caller
+// owns the account BEFORE the handler runs:
+//
+//   - Public actions (sign-in, registration, recovery, public reads,
+//     public forms) need no session.
+//   - Every other action requires a live, unrevoked session whose user
+//     id equals the caller field in the arguments (userId by default;
+//     clientId / professionalId / senderId / reporterId where the
+//     action names the caller differently). An id that names the OTHER
+//     party (e.g. professionalId in createRecurringPlan, targetUserId
+//     in superAdminSetAdminStatus) is NOT checked here — the handler
+//     itself validates that relationship against its own tables.
+//   - admin* actions additionally require accountType "admin";
+//     superAdmin* actions require isSuperAdmin.
+//   - A few read/AI actions accept an anonymous caller (id 0 or
+//     absent); a nonzero id there still has to match the session.
+//
+// This enforcement lives in the Vercel adapter — the internet-facing
+// production path. The in-Muse artifact runtime is additionally gated
+// by Muse viewer authentication at the platform level.
+
+type SessionUser = typeof schema.users.$inferSelect;
+
+async function resolveSession(db: Db, token: string): Promise<SessionUser | null> {
+  if (!token || token.length < 10 || token.length > 200) return null;
+  const tokenHash = await sha256Hex(token);
+  const rows = await db
+    .select()
+    .from(schema.sessions)
+    .where(eq(schema.sessions.tokenHash, tokenHash))
+    .limit(1);
+  const s = rows[0];
+  if (!s || s.revoked) return null;
+  if (s.expiresAt.getTime() <= Date.now()) return null;
+  const user = (
+    await db.select().from(schema.users).where(eq(schema.users.id, s.userId)).limit(1)
+  )[0];
+  if (!user || user.status !== "active") return null;
+  // Best-effort activity touch; a failure here must never block the call.
+  try {
+    await db
+      .update(schema.sessions)
+      .set({ lastUsedAt: new Date() })
+      .where(eq(schema.sessions.id, s.id));
+  } catch {
+    // ignore
+  }
+  return user;
+}
+
+const PUBLIC_ACTIONS = new Set([
+  "bootstrap",
+  "register",
+  "login",
+  "adminAuthStatus",
+  "adminActivate",
+  "adminLogin",
+  "superAdminAuthStatus",
+  "superAdminActivate",
+  "superAdminLogin",
+  "requestPasswordReset",
+  "verifyResetCode",
+  "resetPassword",
+  "passwordRecoveryStatus",
+  "googleAuthStatus",
+  "googleAuthStart",
+  "googleAuthCallback",
+  "searchProfessionals",
+  "listRequests",
+  "getSiteContent",
+  "getSkillTest",
+  "recordStoryView",
+  "seedShowcaseProfiles",
+  "getPushConfig",
+  "mpStatus",
+  "supportInfo",
+  "getContactChallenge",
+  "submitContactMessage",
+  "submitSupport",
+]);
+
+// Actions that accept an anonymous caller (id 0 / absent); a nonzero
+// id must still belong to the session user.
+const OPTIONAL_CALLER_ACTIONS: Record<string, string> = {
+  aiMatch: "userId",
+  briefAssist: "userId",
+  getProfessional: "viewerId",
+  getRequest: "viewerId",
+  listSuccessStories: "viewerId",
+  getSuccessStory: "viewerId",
+};
+
+// Actions whose caller field is not the default `userId`.
+const CALLER_FIELD: Record<string, string> = {
+  createRequest: "clientId",
+  hireService: "clientId",
+  createBooking: "clientId",
+  createRecurringPlan: "clientId",
+  createReview: "clientId",
+  createHourlyContract: "clientId",
+  startConversation: "clientId",
+  sendProposal: "professionalId",
+  reportTarget: "reporterId",
+  sendMessage: "senderId",
+  sendChatImage: "senderId",
+  sendChatVoice: "senderId",
+  sendChatOffer: "senderId",
+  sendChatCharge: "senderId",
+  sendChatLocation: "senderId",
+};
+
+function authFail(status: number, error: string): { ok: false; status: number; error: string } {
+  return { ok: false, status, error };
+}
+
+async function authorize(
+  db: Db,
+  actionName: string,
+  args: Record<string, unknown>,
+  sessionToken?: string,
+): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  if (PUBLIC_ACTIONS.has(actionName)) return { ok: true };
+  const sessionUser = sessionToken ? await resolveSession(db, sessionToken) : null;
+
+  if (actionName.startsWith("admin")) {
+    if (!sessionUser) return authFail(401, "Inicia sesión como administrador de KYVA para continuar.");
+    if (sessionUser.accountType !== "admin") {
+      return authFail(403, "Esta acción es solo para administradores de KYVA.");
+    }
+    if (typeof args.adminId === "number" && args.adminId !== sessionUser.id) {
+      return authFail(403, "La sesión no corresponde a esta cuenta de administración.");
+    }
+    return { ok: true };
+  }
+  if (actionName.startsWith("superAdmin")) {
+    if (!sessionUser) return authFail(401, "Inicia sesión como súper admin (CEO) de KYVA para continuar.");
+    if (!sessionUser.isSuperAdmin) {
+      return authFail(403, "Esta acción es solo para el súper admin (CEO) de KYVA.");
+    }
+    if (typeof args.superAdminId === "number" && args.superAdminId !== sessionUser.id) {
+      return authFail(403, "La sesión no corresponde a esta cuenta de súper admin.");
+    }
+    return { ok: true };
+  }
+
+  const optionalField = OPTIONAL_CALLER_ACTIONS[actionName];
+  if (optionalField) {
+    const claimed = args[optionalField];
+    if (typeof claimed !== "number" || claimed === 0) return { ok: true };
+    if (!sessionUser) return authFail(401, "Inicia sesión para continuar.");
+    if (sessionUser.id !== claimed) {
+      return authFail(403, "La sesión no corresponde a esta cuenta.");
+    }
+    return { ok: true };
+  }
+
+  const field = CALLER_FIELD[actionName] ?? "userId";
+  const claimed = args[field];
+  if (typeof claimed !== "number" || claimed <= 0) {
+    return authFail(401, "Inicia sesión para continuar.");
+  }
+  if (!sessionUser) return authFail(401, "Inicia sesión para continuar.");
+  if (sessionUser.id !== claimed) {
+    return authFail(403, "La sesión no corresponde a esta cuenta.");
+  }
+  if (actionName === "logout" && typeof args.sessionToken === "string" && args.sessionToken !== sessionToken) {
+    return authFail(401, "La sesión presentada no coincide con la sesión a cerrar.");
+  }
+  return { ok: true };
+}
+
 function zodIssuesMessage(err: unknown): string {
   const issues = (err as { issues?: Array<{ path?: unknown[]; message?: string }> }).issues;
   if (Array.isArray(issues) && issues.length > 0) {
@@ -658,7 +836,11 @@ function zodIssuesMessage(err: unknown): string {
   return err instanceof Error ? err.message : "Invalid arguments.";
 }
 
-export async function dispatchAction(actionName: string, rawArgs: unknown): Promise<DispatchResult> {
+export async function dispatchAction(
+  actionName: string,
+  rawArgs: unknown,
+  opts?: { sessionToken?: string },
+): Promise<DispatchResult> {
   const def = (Actions as unknown as Record<string, {
     request: z.ZodType;
     response: z.ZodType;
@@ -677,6 +859,13 @@ export async function dispatchAction(actionName: string, rawArgs: unknown): Prom
 
   try {
     const { client, db } = await getDatabase();
+    // Session enforcement (see authorize above): the caller must prove
+    // ownership of the account id in the arguments before the handler
+    // runs. Public actions pass through untouched.
+    const auth = await authorize(db, actionName, args as Record<string, unknown>, opts?.sessionToken);
+    if (!auth.ok) {
+      return { status: auth.status, body: { error: auth.error } };
+    }
     const ctx = makeCtx(client, db);
     const result = await def.handler(ctx, args as never);
     try {

@@ -41,6 +41,11 @@ function HeroProCard({ profile, onOpen, className = "", style }: { profile: Prof
           <span className="block truncate text-xs font-medium text-[var(--dim)]">{profile.headline}</span>
         </span>
       </span>
+      {profile.skillLevel && (
+        <span className="mt-2.5 flex flex-wrap items-center gap-1.5">
+          <LevelBadge profile={profile} size="sm" />
+        </span>
+      )}
       <span className="mt-3 flex items-center justify-between gap-2">
         <span className="truncate rounded-full bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent)]">{profile.category}</span>
         <span className="shrink-0 text-xs font-semibold text-[var(--dim)]">
@@ -1924,9 +1929,25 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                         <Clock size={12} aria-hidden="true" /> {s.deliveryTime}
                       </span>
                     )}
+                    {/* Paquetes por nivel y extras con sus precios reales:
+                        antes solo se mostraba el conteo ("N paquetes · N
+                        extras"); el detalle y la compra estaban en el
+                        modal de pago. Ahora el visitante ve cada nivel y
+                        cada extra con su precio antes de elegir. */}
                     {(s.tiers.length > 0 || s.extras.length > 0) && (
-                      <span className="mt-1.5 block text-xs font-bold text-[var(--accent)]">
-                        {s.tiers.length > 0 ? `${s.tiers.length} paquetes por nivel` : ""}{s.tiers.length > 0 && s.extras.length > 0 ? " · " : ""}{s.extras.length > 0 ? `${s.extras.length} extras disponibles` : ""}
+                      <span className="mt-2 block space-y-1">
+                        {s.tiers.map((tier) => (
+                          <span key={`${tier.name}-${tier.price}`} className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-bold text-[var(--text)]">{tier.name}</span>
+                            <span className="shrink-0 font-extrabold text-[var(--accent)]">{money(tier.price)}</span>
+                          </span>
+                        ))}
+                        {s.extras.map((extra) => (
+                          <span key={`${extra.name}-${extra.price}`} className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-[var(--dim)]">+ {extra.name}</span>
+                            <span className="shrink-0 font-bold text-[var(--text)]">{money(extra.price)}</span>
+                          </span>
+                        ))}
                       </span>
                     )}
                   </span>
@@ -3187,7 +3208,7 @@ export function Plans({ shell }: { shell: Shell }) {
                 "Comisión del 5% solo al concretar",
                 "Cancela cuando quieras",
                 "Chat privado KYVA CONNECT",
-                "Pagos con tarjeta o SPEI",
+                "Pagos con tarjeta, SPEI, Mercado Pago u OXXO",
                 "Tus datos no se venden",
                 "El profesional recibe el 95%",
               ].map((label) => (
@@ -3246,7 +3267,7 @@ export function Plans({ shell }: { shell: Shell }) {
       <div className="mt-8 grid gap-4 sm:grid-cols-3">
         {[
           { Icon: ShieldCheck, t: "Sin patrones engañosos", d: "El precio es el precio: $50 MXN al mes. La vigencia se muestra siempre en tu panel." },
-          { Icon: CreditCard, t: "Tarjeta o SPEI", d: "Paga tu membresía y tus contrataciones con tarjeta o transferencia SPEI dentro de KYVA PAY." },
+          { Icon: CreditCard, t: "Tarjeta, SPEI, Mercado Pago y OXXO", d: "Paga tu membresía y tus contrataciones con tarjeta, transferencia SPEI, Mercado Pago o en OXXO dentro de KYVA PAY. Después de una contratación completada puedes pedir tu CFDI." },
           { Icon: Zap, t: "Activa al instante", d: "En el entorno de pruebas la activación es inmediata; tus comprobantes quedan en Mis pagos." },
         ].map(({ Icon, t, d }) => (
           <div key={t} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
@@ -3255,6 +3276,17 @@ export function Plans({ shell }: { shell: Shell }) {
             <p className="mt-1 text-sm text-[var(--dim)]">{d}</p>
           </div>
         ))}
+      </div>
+
+      {/* REFERIDOS — real program, real numbers: $100 MXN to each side
+          when the invited user completes their first contract, plus a
+          $100 first-hire discount covered by KYVA. The code itself lives
+          in the signed-in user's panel (referralInfo). */}
+      <div className="mt-8 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6">
+        <h2 className="font-extrabold text-[var(--text)]">Invita y gana $100</h2>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+          Comparte tu código de referido: cuando tu invitado complete su primera contratación, ambos reciben $100 MXN reales en su KYVA WALLET. Tu invitado además paga $100 MXN menos en esa primera contratación, y KYVA cubre la diferencia. Tu código está en tu panel, en la sección de referidos.
+        </p>
       </div>
 
       {/* KYVA BUSINESS — company accounts are live: a company registers,
@@ -3358,11 +3390,12 @@ export function Help({ shell }: { shell: Shell }) {
   const topics = [
     { t: "Contratar un servicio", d: "Busca en Explorar, abre el perfil, revisa servicios y reseñas, y contrata directamente o publica una solicitud para recibir propuestas comparables.", action: () => shell.go({ name: "explore" }), cta: "Ir a Explorar" },
     { t: "Publicar una solicitud", d: "Describe qué necesitas, tu presupuesto y modalidad. Los profesionales de la categoría reciben la oportunidad y te envían cotizaciones con alcance y precio.", action: () => shell.go({ name: "publish" }), cta: "Publicar solicitud" },
-    { t: "Pagos con KYVA PAY", d: "Al aceptar una propuesta pagas dentro de KYVA con tarjeta o SPEI. Ambas partes reciben comprobante y la contratación queda en seguimiento. KYVA PAY opera hoy en entorno de pruebas: ningún cargo es real.", action: () => shell.go({ name: "contracts" }), cta: "Ver mis contrataciones" },
+    { t: "Pagos con KYVA PAY", d: "Al aceptar una propuesta pagas dentro de KYVA con tarjeta, SPEI, Mercado Pago o en OXXO. Ambas partes reciben comprobante y la contratación queda en seguimiento. Después de una contratación completada puedes solicitar tu CFDI. KYVA PAY opera hoy en entorno de pruebas: ningún cargo es real.", action: () => shell.go({ name: "contracts" }), cta: "Ver mis contrataciones" },
     { t: "Garantía KYVA y pago protegido", d: "En relaciones nuevas tu pago queda retenido con KYVA ESCROW y se libera al aprobar la entrega o a las 48 horas; los profesionales con historial verificado cobran su 95% garantizado al instante. Lee las reglas completas: qué cubre, plazos y cómo se resuelve.", action: () => shell.go({ name: "guarantee" }), cta: "Leer la Garantía KYVA" },
     { t: "KYVA VERIFIED", d: "Correo, teléfono, identidad y credenciales son verificaciones distintas. Envía tu documentación desde el centro de verificación y un administrador la revisa.", action: () => shell.go({ name: "verification" }), cta: "Centro de verificación" },
     { t: "Disputas y reembolsos", d: "Desde el detalle de una contratación puedes solicitar reembolso o abrir una disputa. El equipo KYVA revisa el caso con el historial de la conversación y los comprobantes. Si el reembolso se aprueba, recibes el 100% del importe: KYVA solo conserva su comisión del 5% en contrataciones completadas.", action: () => shell.go({ name: "contracts" }), cta: "Abrir mis contrataciones" },
     { t: "Membresías", d: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $50 MXN/mes cada una, se renuevan de forma transparente y se cancelan en un paso desde tu panel, sin cargos ocultos.", action: () => shell.go({ name: "plans" }), cta: "Ver planes" },
+    { t: "Invita y gana $100", d: "Comparte tu código de referido desde tu panel: cuando tu invitado complete su primera contratación, ambos reciben $100 MXN reales en su KYVA WALLET. Tu invitado además paga $100 MXN menos en esa primera contratación, y KYVA cubre la diferencia.", action: () => shell.go({ name: "dashboard" }), cta: "Ver mi código de referido" },
     { t: "Contacto directo", d: "Si tu tema no está en estas guías, escríbenos desde el formulario de contacto: es la única puerta del correo de contacto de KYVA y todo lo que escribas ahí llega directo a esa bandeja.", action: () => shell.go({ name: "contact" }), cta: "Ir a Contacto" },
   ];
   return (
@@ -3388,6 +3421,18 @@ export function Help({ shell }: { shell: Shell }) {
         >
           <Send size={15} aria-hidden="true" /> Ir al centro de contacto
         </button>
+      </div>
+
+      {/* CEO — who runs KYVA, with a direct email for anyone who needs
+          something. Bilingual via i18n (ceo.*). */}
+      <div className="mt-7 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6">
+        <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-[var(--faint)]">{t("ceo.label")}</p>
+        <p className="mt-2 text-lg font-extrabold text-[var(--text)]">{t("ceo.name")}</p>
+        <p className="text-sm font-semibold text-[var(--dim)]">{t("ceo.title")} · {t("ceo.role")}</p>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("ceo.emailNote")}</p>
+        <a href="mailto:dilanduranmtz@gmail.com" className="mt-1.5 inline-block break-all text-sm font-bold text-[var(--accent)]">
+          dilanduranmtz@gmail.com
+        </a>
       </div>
 
       <div className="mt-7 grid gap-4 sm:grid-cols-2">
@@ -3757,7 +3802,7 @@ export function Login({ shell }: { shell: Shell }) {
       // Restore (or create) this account's password-wrapped chat key
       // backup, so KYVA CONNECT history is readable on this device too.
       void syncChatKeyBackup(r.user.id, creds.password);
-      shell.setUser(r.user);
+      shell.setUser(r.user, r.sessionToken);
       shell.go({ name: "dashboard" });
     },
     onError: (e) => setError(e instanceof Error ? e.message : "No se pudo iniciar sesión."),
@@ -3989,12 +4034,12 @@ export function AdminLogin({ shell }: { shell: Shell }) {
   const [error, setError] = useState("");
   const signIn = useMutation({
     mutationFn: async () => await api.adminLogin({ username, password }),
-    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "admin" }); },
+    onSuccess: (r) => { shell.setUser(r.user, r.sessionToken); shell.go({ name: "admin" }); },
     onError: (e) => setError(e instanceof Error ? e.message : t("adminlogin.error")),
   });
   const activate = useMutation({
     mutationFn: async () => await api.adminActivate({ code, newPassword: newPw }),
-    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "admin" }); },
+    onSuccess: (r) => { shell.setUser(r.user, r.sessionToken); shell.go({ name: "admin" }); },
     onError: (e) => setError(e instanceof Error ? e.message : t("adminlogin.error")),
   });
   const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
@@ -4069,12 +4114,12 @@ export function SuperAdminLogin({ shell }: { shell: Shell }) {
   const [error, setError] = useState("");
   const signIn = useMutation({
     mutationFn: async () => await api.superAdminLogin({ username, password }),
-    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "superadmin" }); },
+    onSuccess: (r) => { shell.setUser(r.user, r.sessionToken); shell.go({ name: "superadmin" }); },
     onError: (e) => setError(e instanceof Error ? e.message : t("superlogin.error")),
   });
   const activate = useMutation({
     mutationFn: async () => await api.superAdminActivate({ code, newPassword: newPw }),
-    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "superadmin" }); },
+    onSuccess: (r) => { shell.setUser(r.user, r.sessionToken); shell.go({ name: "superadmin" }); },
     onError: (e) => setError(e instanceof Error ? e.message : t("superlogin.error")),
   });
   const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
@@ -4157,7 +4202,7 @@ export function Register({ shell }: { shell: Shell }) {
       // password just chosen, so the history follows the account to
       // any future device signed in with this password.
       void syncChatKeyBackup(r.user.id, form.password);
-      shell.setUser(r.user);
+      shell.setUser(r.user, r.sessionToken);
       shell.go(accountType === "client" ? { name: "dashboard" } : { name: "profileEdit" });
     },
     onError: (e) => setError(e instanceof Error ? e.message : "No se pudo crear la cuenta."),
@@ -4887,6 +4932,15 @@ export function ContactPage({ shell }: { shell: Shell }) {
 
         {/* SIDE: what this inbox is (and is not) for */}
         <div className="space-y-4">
+          <div className="rounded-[26px] border border-[var(--border)] bg-[var(--surface)] p-6">
+            <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-[var(--faint)]">{t("ceo.label")}</p>
+            <p className="mt-2 text-[15px] font-extrabold text-[var(--text)]">{t("ceo.name")}</p>
+            <p className="text-[13px] font-semibold text-[var(--dim)]">{t("ceo.title")} · {t("ceo.role")}</p>
+            <p className="mt-2 text-[13px] leading-relaxed text-[var(--dim)]">{t("ceo.emailNote")}</p>
+            <a href="mailto:dilanduranmtz@gmail.com" className="mt-1.5 inline-block break-all text-[13px] font-bold text-[var(--accent)]">
+              dilanduranmtz@gmail.com
+            </a>
+          </div>
           <div className="rounded-[26px] border border-[var(--border)] bg-[var(--surface)] p-6">
             <h2 className="text-[15px] font-extrabold text-[var(--text)]">{t("contact.sideTitle")}</h2>
             <div className="mt-4 space-y-5">

@@ -33,6 +33,28 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     sendJson(res, 405, { error: "Method not allowed: the actions endpoint only accepts POST." });
     return;
   }
+  // CSRF guard: this endpoint is only ever called by KYVA's own web
+  // client (same origin) and by the Muse platform runtime. A POST
+  // from another website's page (cross-origin form / fetch) is
+  // refused outright — a signed-in visitor's browser must not be
+  // usable as a confused deputy. Requests with no Origin/Referer
+  // (server-to-server, curl, the Muse runtime) are allowed through;
+  // authentication is still enforced per action by dispatchAction.
+  const origin = req.headers.origin;
+  const referer = req.headers.referer;
+  const host = req.headers.host;
+  const sameOrigin = (value: string | undefined): boolean => {
+    if (!value) return true;
+    try {
+      return new URL(value, `https://${host ?? "localhost"}`).host === host;
+    } catch {
+      return false;
+    }
+  };
+  if ((origin && !sameOrigin(origin)) || (referer && !sameOrigin(referer))) {
+    sendJson(res, 403, { error: "Cross-origin requests are not allowed on the actions endpoint." });
+    return;
+  }
   let parsed: { action?: unknown; args?: unknown };
   try {
     parsed = JSON.parse(await readBody(req)) as { action?: unknown; args?: unknown };
@@ -44,6 +66,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     sendJson(res, 400, { error: "The request does not name an action." });
     return;
   }
-  const result = await dispatchAction(parsed.action, parsed.args ?? {});
+  // Session token (see api/_lib/runtime.ts): the client sends
+  // `Authorization: Bearer <token>` after sign-in; dispatchAction
+  // proves the caller owns the account id in the arguments.
+  const authHeader = req.headers.authorization;
+  const sessionToken =
+    typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+      ? authHeader.slice("Bearer ".length).trim()
+      : undefined;
+  const result = await dispatchAction(parsed.action, parsed.args ?? {}, { sessionToken });
   sendJson(res, result.status, result.body);
 }
