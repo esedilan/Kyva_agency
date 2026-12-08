@@ -1,0 +1,1 @@
+UPDATE `users` SET `status` = 'suspended' WHERE `email` = 'denisse.figueroa@catalogo.kyva.agency' AND `status` = 'active' AND NOT EXISTS (SELECT 1 FROM `contracts` WHERE `contracts`.`client_id` = `users`.`id` OR `contracts`.`professional_id` = `users`.`id`);

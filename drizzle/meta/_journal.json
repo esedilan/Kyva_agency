@@ -225,6 +225,27 @@
       "when": 1796758993956,
       "tag": "0032_identity_and_payment_verification_antifraud",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1796769046132,
+      "tag": "0033_sessions_form_emails_admin_audit",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1796769046131,
+      "tag": "0034_deactivate_seeded_denisse_example_profile",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1796769046131,
+      "tag": "0035_dispute_prior_contract_status",
+      "breakpoints": true
     }
   ]
 }

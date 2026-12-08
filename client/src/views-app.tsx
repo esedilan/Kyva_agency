@@ -1725,7 +1725,7 @@ export function Contracts({ shell }: { shell: Shell }) {
               <button type="button" onClick={() => shell.go({ name: "chat" })} className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">
                 <MessageCircle size={15} aria-hidden="true" /> Abrir conversación
               </button>
-              {(selected.status === "pending_payment" || selected.status === "paid") && (
+              {(selected.status === "pending_payment" || (selected.billingType === "hourly" && (selected.status === "in_progress" || selected.status === "paid"))) && (
                 <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "cancel" })} className="rounded-xl px-3 py-2.5 text-sm font-semibold text-[var(--red)]">Cancelar</button>
               )}
               {selected.role === "client" && ["paid", "in_progress", "delivered"].includes(selected.status) && (
@@ -7703,7 +7703,11 @@ export function Admin({ shell }: { shell: Shell }) {
                   <span className="block truncate text-xs text-[var(--faint)]">
                     {pr.category} · {pr.hasCedula ? "Cédula comprobada" : "Sin cédula"} · {pr.testPassed ? "Prueba aprobada" : "Sin prueba aprobada"} · {pr.completedContracts} completadas{pr.rating !== null ? ` · ${pr.rating.toFixed(1)}★ (${pr.reviewCount} reseñas)` : ""}
                   </span>
+                  {pr.possibleDuplicate && pr.duplicateNote && (
+                    <span className="block truncate text-xs font-semibold text-[var(--red)]">{pr.duplicateNote}</span>
+                  )}
                 </span>
+                {pr.possibleDuplicate && <Chip tone="red">Posible duplicado</Chip>}
                 {pr.level === "pro" && <Chip tone="amber">KYVA PRO</Chip>}
                 {pr.level === "experto" && <Chip tone="green">Triple verificación</Chip>}
                 {pr.level === "habilidad" && <Chip>Habilidad verificada</Chip>}

@@ -7,7 +7,7 @@ import {
 ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, BellRing, Bookmark, Building2, CalendarClock, Check, Clock, CreditCard, Crown, Eye, FileCheck2, FileText, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
 Mail, MapPin, Megaphone, MessageCircle, Play, PlusCircle, RefreshCw, Repeat, Scale, Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Wallet, X, Zap,
 } from "lucide-react";
-import { api } from "./api";
+import { api, type ApiResponse } from "./api";
 import type { Shell } from "./types";
 import {
 Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, LevelBadge, Logo, PasswordChecklist, PasswordField, ShareButtons, availabilityInfo, modalityLabel,
@@ -2609,6 +2609,199 @@ export function RequestsBoard({ shell, initialCategory = "" }: { shell: Shell; i
 
 // ---------------- Request detail + proposals ----------------
 
+type RequestData = ApiResponse<typeof api, "getRequest">["request"];
+
+/** Owner-only editor for an OPEN request: the client can correct what
+ * they published (title, budget, place…) instead of being stuck with
+ * a typo until they close it. The server only accepts edits while the
+ * request is open, so agreed terms are never rewritten mid-deal. */
+function EditRequestForm({ shell, request }: { shell: Shell; request: RequestData }) {
+  const qc = useQueryClient();
+  const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
+  const [open, setOpen] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [form, setForm] = useState({
+    title: request.title,
+    category: request.category,
+    specialty: request.specialty,
+    description: request.description,
+    budget: request.budget > 0 ? String(request.budget) : "",
+    location: request.location,
+    country: request.country || "México",
+    modality: (request.modality || "ambos") as "presencial" | "remoto" | "ambos",
+    urgency: (request.urgency || "media") as "baja" | "media" | "alta",
+    desiredDate: request.desiredDate,
+  });
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.updateRequest({
+        userId: shell.user!.id,
+        requestId: request.id,
+        title: form.title,
+        category: form.category,
+        specialty: form.specialty,
+        description: form.description,
+        budget: Number(form.budget || 0),
+        location: form.location,
+        country: form.country,
+        modality: form.modality,
+        urgency: form.urgency,
+        desiredDate: form.desiredDate,
+      }),
+    onSuccess: () => {
+      setNotice(shell.lang === "en" ? "Request updated: professionals now see the new version." : "Solicitud actualizada: los profesionales ya ven la versión nueva.");
+      setOpen(false);
+      qc.invalidateQueries({ queryKey: ["request", request.id] });
+      qc.invalidateQueries({ queryKey: ["requests"] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar."),
+  });
+  const inp = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
+  const lbl = "text-sm font-bold text-[var(--text)]";
+  if (request.status !== "open") return null;
+  return (
+    <section aria-labelledby="edit-req-h" className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 id="edit-req-h" className="text-lg font-extrabold text-[var(--text)]">{shell.lang === "en" ? "Your request" : "Tu solicitud"}</h2>
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+          className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition active:scale-95"
+        >
+          {open ? (shell.lang === "en" ? "Close editor" : "Cerrar editor") : (shell.lang === "en" ? "Edit request" : "Editar solicitud")}
+        </button>
+      </div>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        {shell.lang === "en"
+          ? "You can edit it while it is open. Once a proposal is accepted and contracting starts, its terms are locked."
+          : "Puedes editarla mientras esté abierta. Cuando aceptes una propuesta y empiece la contratación, sus condiciones quedan fijas."}
+      </p>
+      {notice && <p className="mt-3 rounded-lg bg-[var(--accent-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      {open && (
+        <form
+          className="mt-4 grid gap-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (form.title.trim().length < 10 || form.description.trim().length < 20 || !form.category) {
+              setNotice(shell.lang === "en" ? "The title needs at least 10 characters, the description at least 20, and a category is required." : "El título necesita al menos 10 caracteres, la descripción al menos 20 y la categoría es obligatoria.");
+              return;
+            }
+            save.mutate();
+          }}
+        >
+          <div>
+            <label htmlFor="er-title" className={lbl}>{shell.lang === "en" ? "Title" : "Título"}</label>
+            <input id="er-title" {...FIELDS.updateRequest.title} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className={inp} />
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="er-cat" className={lbl}>{shell.lang === "en" ? "Category" : "Categoría"}</label>
+              <select id="er-cat" value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className={inp}>
+                {boot.data?.categories.map((c) => <option key={c.id} value={c.name}>{c.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="er-spec" className={lbl}>{shell.lang === "en" ? "Specialty (optional)" : "Especialidad (opcional)"}</label>
+              <input id="er-spec" {...FIELDS.updateRequest.specialty} value={form.specialty} onChange={(e) => setForm({ ...form, specialty: e.target.value })} className={inp} />
+            </div>
+          </div>
+          <div>
+            <label htmlFor="er-desc" className={lbl}>{shell.lang === "en" ? "Description" : "Descripción"}</label>
+            <textarea id="er-desc" {...FIELDS.updateRequest.description} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} rows={4} className={inp} />
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="er-budget" className={lbl}>{shell.lang === "en" ? "Estimated budget (MXN, 0 = to quote)" : "Presupuesto estimado (MXN, 0 = a cotizar)"}</label>
+              <input id="er-budget" {...FIELDS.updateRequest.budget} type="number" inputMode="numeric" value={form.budget} onChange={(e) => setForm({ ...form, budget: e.target.value })} className={inp} />
+            </div>
+            <div>
+              <label htmlFor="er-loc" className={lbl}>{shell.lang === "en" ? "Location" : "Ubicación"}</label>
+              <input id="er-loc" {...FIELDS.updateRequest.location} value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} className={inp} />
+            </div>
+            <div>
+              <label htmlFor="er-country" className={lbl}>{shell.lang === "en" ? "Country" : "País"}</label>
+              <select id="er-country" {...FIELDS.updateRequest.country} value={form.country} onChange={(e) => setForm({ ...form, country: e.target.value })} className={inp}>
+                {COUNTRIES.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="er-mod" className={lbl}>{shell.lang === "en" ? "Modality" : "Modalidad"}</label>
+              <select id="er-mod" value={form.modality} onChange={(e) => setForm({ ...form, modality: e.target.value as typeof form.modality })} className={inp}>
+                <option value="ambos">{shell.lang === "en" ? "In person or remote" : "Presencial o remoto"}</option>
+                <option value="presencial">{shell.lang === "en" ? "In person" : "Presencial"}</option>
+                <option value="remoto">{shell.lang === "en" ? "Remote / online" : "Remoto / en línea"}</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="er-urg" className={lbl}>{shell.lang === "en" ? "Urgency" : "Urgencia"}</label>
+              <select id="er-urg" value={form.urgency} onChange={(e) => setForm({ ...form, urgency: e.target.value as typeof form.urgency })} className={inp}>
+                <option value="baja">{shell.lang === "en" ? "No rush" : "Sin prisa"}</option>
+                <option value="media">{shell.lang === "en" ? "Normal" : "Normal"}</option>
+                <option value="alta">{shell.lang === "en" ? "Urgent" : "Urgente"}</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="er-date" className={lbl}>{shell.lang === "en" ? "Desired date (optional)" : "Fecha deseada (opcional)"}</label>
+              <input id="er-date" {...FIELDS.updateRequest.desiredDate} value={form.desiredDate} onChange={(e) => setForm({ ...form, desiredDate: e.target.value })} className={inp} />
+            </div>
+          </div>
+          <button type="submit" disabled={save.isPending} className="justify-self-start rounded-xl bg-[var(--green)] px-5 py-3 text-sm font-bold text-white disabled:opacity-50">
+            {save.isPending ? (shell.lang === "en" ? "Saving…" : "Guardando…") : (shell.lang === "en" ? "Save changes" : "Guardar cambios")}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}
+
+/** Owner close/reopen control: closing takes the request off the
+ * board (no new proposals), reopening publishes it again. While the
+ * request is in contracting there is nothing to close here — the
+ * contract itself carries the lifecycle from that point. */
+function RequestStatusControl({ shell, request }: { shell: Shell; request: RequestData }) {
+  const qc = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const setStatus = useMutation({
+    mutationFn: async (status: "open" | "closed") =>
+      await api.setRequestStatus({ userId: shell.user!.id, requestId: request.id, status }),
+    onSuccess: (_r, status) => {
+      setNotice(status === "closed"
+        ? (shell.lang === "en" ? "Request closed: it no longer appears on the board and accepts no new proposals." : "Solicitud cerrada: ya no aparece en el tablero y no acepta propuestas nuevas.")
+        : (shell.lang === "en" ? "Request reopened: it is back on the board." : "Solicitud reabierta: volvió al tablero."));
+      qc.invalidateQueries({ queryKey: ["request", request.id] });
+      qc.invalidateQueries({ queryKey: ["requests"] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar."),
+  });
+  if (request.status === "in_progress") {
+    return (
+      <p className="mt-6 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm font-semibold text-[var(--dim)]" role="status">
+        {shell.lang === "en"
+          ? "This request is in contracting: its lifecycle continues in My contracts, so it can no longer be closed or edited here."
+          : "Esta solicitud está en contratación: su ciclo continúa en Mis contrataciones, por eso ya no se puede cerrar ni editar aquí."}
+      </p>
+    );
+  }
+  if (request.status !== "open" && request.status !== "closed") return null;
+  return (
+    <div className="mt-4 flex flex-wrap items-center gap-3">
+      {request.status === "open" ? (
+        <button type="button" disabled={setStatus.isPending} onClick={() => setStatus.mutate("closed")} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--red)] disabled:opacity-50">
+          {shell.lang === "en" ? "Close request" : "Cerrar solicitud"}
+        </button>
+      ) : (
+        <button type="button" disabled={setStatus.isPending} onClick={() => setStatus.mutate("open")} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
+          {shell.lang === "en" ? "Reopen request" : "Reabrir solicitud"}
+        </button>
+      )}
+      {notice && <p className="text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+    </div>
+  );
+}
+
+
+
 export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: number }) {
   const qc = useQueryClient();
   const heroParallax = useParallax(0.14);
@@ -2807,6 +3000,9 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
           </div>
         </aside>
       </div>
+
+      {isOwner && <EditRequestForm shell={shell} request={request} />}
+      {isOwner && <RequestStatusControl shell={shell} request={request} />}
 
       {isOwner && (
         <section aria-labelledby="props-h" className="mt-6">

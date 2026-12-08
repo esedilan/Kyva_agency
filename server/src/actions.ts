@@ -2235,6 +2235,60 @@ async function activeSub(db: Db, userId: number, plan: "client" | "professional"
   return rows.find((r) => r.currentPeriodEnd.getTime() > now) ?? null;
 }
 
+// ---------- duplicate professional-profile guard (owner rule) ----------
+// Owner rule: "si el proveedor ya creó uno no puede haber otro
+// exactamente igual del mismo proveedor". Enforced ONLY here, on the
+// server, inside saveProfile (the single door that creates or updates
+// a professional profile): a save is rejected when ANOTHER account
+// already owns a profile in the SAME category whose owner legal name
+// (users.name) — or, when both profiles carry one, whose business
+// name — is exactly equal after normalization (lowercase, accents
+// stripped, whitespace collapsed). Editing your OWN profile never
+// trips the guard (your rows are excluded), and a genuinely different
+// provider (different name) in the same category is never blocked.
+
+function normalizeIdentityKey(s: string): string {
+  return normalizeText(s).replace(/\s+/g, " ").trim();
+}
+
+type ProfileRowForDup = typeof schema.profiles.$inferSelect;
+
+async function findDuplicateProfile(
+  db: Db,
+  args: { userId: number; ownerName: string; businessName: string; category: string },
+): Promise<{ profile: ProfileRowForDup; ownerName: string } | null> {
+  const categoryKey = normalizeIdentityKey(args.category);
+  if (!categoryKey) return null;
+  const ownerKey = normalizeIdentityKey(args.ownerName);
+  const businessKey = normalizeIdentityKey(args.businessName);
+  const allProfiles = await db.select().from(schema.profiles);
+  const candidates = allProfiles.filter(
+    (p) => p.userId !== args.userId && normalizeIdentityKey(p.category) === categoryKey,
+  );
+  if (candidates.length === 0) return null;
+  const allUsers = await db.select().from(schema.users);
+  const nameOf = new Map(allUsers.map((u) => [u.id, u.name]));
+  for (const p of candidates) {
+    const otherOwnerKey = normalizeIdentityKey(nameOf.get(p.userId) ?? "");
+    const otherBusinessKey = normalizeIdentityKey(p.businessName);
+    const sameOwner = ownerKey !== "" && otherOwnerKey !== "" && ownerKey === otherOwnerKey;
+    const sameBusiness = businessKey !== "" && otherBusinessKey !== "" && businessKey === otherBusinessKey;
+    if (sameOwner || sameBusiness) {
+      return { profile: p, ownerName: nameOf.get(p.userId) ?? "" };
+    }
+  }
+  return null;
+}
+
+const DUPLICATE_PROFILE_MSG =
+  "Ya existe un perfil de proveedor exactamente igual a nombre de este mismo proveedor en esta categoría, así que no se puede crear otro. " +
+  "Si ese perfil es tuyo, inicia sesión con tu cuenta original y edítalo desde «Mi perfil profesional» en vez de crear uno nuevo; " +
+  "si no recuerdas tu acceso, recupéralo con «¿Se te olvidó la contraseña?» en la pantalla de inicio de sesión. " +
+  "/ A provider profile exactly matching this same provider already exists in this category, so a second one cannot be created. " +
+  "If that profile is yours, sign in with your original account and edit it from “My professional profile” instead of creating a new one; " +
+  "if you cannot access that account, recover it with “Forgot your password?” on the sign-in screen.";
+
+
 /** Lowercase, strip accents, and reduce a word to a light stem so Spanish
  * gender/plural variants match ("abogado" finds "Abogada", "psicólogos"
  * finds "Psicología"). */
@@ -3897,11 +3951,25 @@ export const Actions = {
       await ensureShowcaseProfiles(db);
       const cats = await db.select().from(schema.categories);
       const allProfiles = await db.select().from(schema.profiles);
-      const openReqs = await db
-        .select()
-        .from(schema.requests)
-        .where(eq(schema.requests.status, "open"))
-        .orderBy(desc(schema.requests.id));
+      // A suspended account leaves the public marketplace ENTIRELY —
+      // not just its profile detail: its profile, its services and
+      // its open requests disappear from every public list on this
+      // home payload (featured, popular services, latest requests)
+      // and stop counting in every public total (per-category counts
+      // and the headline counters). Filtering only the profile row
+      // while leaving its services behind is exactly the leak this
+      // guard exists to close: a deactivated showcase profile kept
+      // showing through "Most requested services".
+      const allUsers = await db.select().from(schema.users);
+      const suspendedIds = new Set(allUsers.filter((u) => u.status === "suspended").map((u) => u.id));
+      const publicProfiles = allProfiles.filter((p) => !suspendedIds.has(p.userId));
+      const openReqs = (
+        await db
+          .select()
+          .from(schema.requests)
+          .where(eq(schema.requests.status, "open"))
+          .orderBy(desc(schema.requests.id))
+      ).filter((r) => !suspendedIds.has(r.clientId));
       const categories = await Promise.all(
         cats.map(async (c) => ({
           id: c.id,
@@ -3910,24 +3978,26 @@ export const Actions = {
           blurb: c.blurb,
           icon: c.icon,
           subcategories: parseSubcategories(c.subcategories),
-          professionalCount: allProfiles.filter((p) => p.category === c.name).length,
+          professionalCount: publicProfiles.filter((p) => p.category === c.name).length,
           requestCount: openReqs.filter((r) => r.category === c.name).length,
         })),
       );
-      const featuredProfiles = [...allProfiles]
+      const featuredProfiles = [...publicProfiles]
         .sort((a, b) => Number(b.identityVerified) - Number(a.identityVerified))
         .slice(0, 6);
       const featured = await Promise.all(featuredProfiles.map((p) => toProfile(db, p, ctx)));
       const latestRequests = await Promise.all(openReqs.slice(0, 6).map((r) => toRequest(db, r)));
-      const svcRows = await db
-        .select()
-        .from(schema.services)
-        .where(eq(schema.services.active, true))
-        .orderBy(desc(schema.services.id))
-        .limit(6);
+      const publicProfileIds = new Set(publicProfiles.map((p) => p.id));
+      const publicServices = (
+        await db
+          .select()
+          .from(schema.services)
+          .where(eq(schema.services.active, true))
+          .orderBy(desc(schema.services.id))
+      ).filter((s) => publicProfileIds.has(s.profileId));
       const popularServices = await Promise.all(
-        svcRows.map(async (s) => {
-          const prof = allProfiles.find((p) => p.id === s.profileId);
+        publicServices.slice(0, 6).map(async (s) => {
+          const prof = publicProfiles.find((p) => p.id === s.profileId);
           return {
             ...toService(s),
             professionalName: prof?.businessName || prof?.headline || "",
@@ -3946,11 +4016,11 @@ export const Actions = {
         latestRequests,
         popularServices,
         counts: {
-          professionals: allProfiles.length,
+          professionals: publicProfiles.length,
           requests: openReqs.length,
-          services: svcRows.length,
+          services: publicServices.length,
           categories: cats.length,
-          verified: allProfiles.filter((p) => p.identityVerified).length,
+          verified: publicProfiles.filter((p) => p.identityVerified).length,
           completedContracts: completed.length,
         },
       };
@@ -4698,6 +4768,21 @@ export const Actions = {
       if (args.mapsUrl && !isGoogleMapsUrl(args.mapsUrl)) {
         throw new Error("El enlace de ubicación debe ser un enlace de Google Maps (google.com/maps, maps.app.goo.gl…).");
       }
+      // Duplicate-profile guard (owner rule, server-side only): the
+      // same provider cannot hold a second, exactly-equal profile —
+      // same normalized owner/business name in the same category —
+      // under another account. Your own existing profile is excluded,
+      // so editing it always keeps working.
+      const dupProfile = await findDuplicateProfile(db, {
+        userId: args.userId,
+        ownerName: ownerRows[0]?.name ?? "",
+        businessName: args.businessName,
+        category: args.category,
+      });
+      if (dupProfile) {
+        await db.insert(schema.abuseEvents).values({ actorKey: `user:${args.userId}`, kind: "duplicate_profile_blocked", blocked: true });
+        throw new Error(DUPLICATE_PROFILE_MSG);
+      }
       const values = {
         businessName: args.businessName,
         headline: args.headline,
@@ -5063,10 +5148,15 @@ export const Actions = {
       // be found.
       const userRows = await db.select().from(schema.users);
       const nameOfUser = new Map(userRows.map((u) => [u.id, u.name]));
+      // A suspended account leaves the public marketplace at once:
+      // its profile is never listed (suspension is the reversible
+      // removal KYVA ADMIN applies; reactivating restores it).
+      const suspendedIds = new Set(userRows.filter((u) => u.status === "suspended").map((u) => u.id));
       const q = args.query.trim();
       const loc = normalizeText(args.location);
       const ctry = normalizeText(args.country);
       const filtered = rows.filter((p) => {
+        if (suspendedIds.has(p.userId)) return false;
         if (args.category && p.category !== args.category) return false;
         // País: KYVA es internacional — un profesional de cualquier
         // país se encuentra filtrando por el suyo; sin filtro, todos.
@@ -5150,6 +5240,10 @@ export const Actions = {
       const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, args.profileId)).limit(1);
       const p = rows[0];
       if (!p) throw new Error("Este perfil ya no está disponible.");
+      // Suspended accounts are out of the public marketplace: their
+      // profile detail answers exactly like a removed profile.
+      const ownerRows = await db.select().from(schema.users).where(eq(schema.users.id, p.userId)).limit(1);
+      if (ownerRows[0]?.status === "suspended") throw new Error("Este perfil ya no está disponible.");
       // KYVA INSIGHTS: record a real profile view (never the owner's own).
       if (args.viewerId !== p.userId) {
         await db.insert(schema.profileViews).values({
@@ -5247,10 +5341,14 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const favs = await db.select().from(schema.favorites).where(eq(schema.favorites.userId, args.userId)).orderBy(desc(schema.favorites.id));
+      const userRows = await db.select().from(schema.users);
+      const suspendedIds = new Set(userRows.filter((u) => u.status === "suspended").map((u) => u.id));
       const out = [];
       for (const f of favs) {
         const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, f.profileId)).limit(1);
-        if (rows[0]) out.push(await toProfile(db, rows[0], ctx));
+        // A suspended professional's profile is unavailable everywhere,
+        // favorites included — it comes back if the account is reactivated.
+        if (rows[0] && !suspendedIds.has(rows[0].userId)) out.push(await toProfile(db, rows[0], ctx));
       }
       return { professionals: out };
     },
@@ -5444,9 +5542,14 @@ export const Actions = {
         .from(schema.requests)
         .where(eq(schema.requests.status, "open"))
         .orderBy(desc(schema.requests.id));
+      // Suspended accounts are out of the public marketplace: their
+      // open requests leave the public board too, not just profiles.
+      const userRows = await db.select().from(schema.users);
+      const suspendedIds = new Set(userRows.filter((u) => u.status === "suspended").map((u) => u.id));
       const q = args.query.trim();
       const ctry = normalizeText(args.country);
       const filtered = rows.filter((r) => {
+        if (suspendedIds.has(r.clientId)) return false;
         if (args.category && r.category !== args.category) return false;
         if (ctry && normalizeText(r.country) !== ctry) return false;
         if (args.modality && r.modality !== args.modality && r.modality !== "ambos") return false;
@@ -5490,6 +5593,53 @@ export const Actions = {
       return { ok: true as const };
     },
   }),
+
+  updateRequest: defineAction({
+    description: "Edits one of the client's own requests while it is still open (before any proposal is accepted): title, category, specialty, description, budget, location, country, modality, urgency and desired date. A request already in contracting or closed keeps its agreed terms and can no longer be rewritten.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      requestId: z.number().int().positive(),
+      title: z.string().trim().min(10).max(160),
+      category: z.string().trim().min(2).max(60),
+      specialty: z.string().trim().max(80).default(""),
+      description: z.string().trim().min(20).max(2000),
+      budget: z.number().int().min(0).max(100000000).default(0),
+      location: z.string().trim().max(120).default(""),
+      country: z.string().trim().max(60).default("México"),
+      modality: z.enum(["presencial", "remoto", "ambos"]).default("ambos"),
+      urgency: z.enum(["baja", "media", "alta"]).default("media"),
+      desiredDate: z.string().trim().max(20).default(""),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.requests).where(eq(schema.requests.id, args.requestId)).limit(1);
+      const req = rows[0];
+      if (!req || req.clientId !== args.userId) throw new Error("Solicitud no encontrada.");
+      await assertAccountActive(db, args.userId);
+      if (req.status !== "open") {
+        throw new Error("Solo puedes editar una solicitud abierta. Esta ya está en contratación o cerrada: sus condiciones forman parte de lo acordado y no se pueden reescribir; si necesitas otro servicio, publica una solicitud nueva.");
+      }
+      await db
+        .update(schema.requests)
+        .set({
+          title: args.title,
+          category: args.category,
+          specialty: args.specialty,
+          description: args.description,
+          budget: args.budget,
+          location: args.location,
+          country: args.country.trim() || "México",
+          modality: args.modality,
+          urgency: args.urgency,
+          desiredDate: args.desiredDate,
+        })
+        .where(eq(schema.requests.id, req.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
 
   getRequest: defineAction({
     description: "Returns one request with all its proposals (for the owner) or the viewer's own proposal.",
@@ -5643,6 +5793,14 @@ export const Actions = {
       const req = reqRows[0];
       if (!req || req.clientId !== args.userId) throw new Error("Solo el cliente dueño de la solicitud puede responder.");
       if (prop.status !== "sent" && prop.status !== "changes_requested") throw new Error("Esta propuesta ya fue respondida.");
+      // One request, one hire: once a proposal was accepted the
+      // request left the board (in_progress) and its terms became a
+      // contract. Accepting a second proposal in silence would spawn
+      // a parallel contract the client never clearly chose; a second
+      // hire needs its own request, where its terms are explicit.
+      if (args.action === "accept" && req.status !== "open") {
+        throw new Error("Esta solicitud ya tiene una propuesta aceptada y está en contratación. Si quieres contratar a otro profesional, publica una solicitud nueva para esa contratación.");
+      }
       if (args.action === "reject") {
         await db.update(schema.proposals).set({ status: "rejected" }).where(eq(schema.proposals.id, prop.id));
         await notify(db, prop.professionalId, "proposal", `Tu propuesta para “${req.title}” fue rechazada.`);
@@ -5703,6 +5861,10 @@ export const Actions = {
       const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.id, svc[0].profileId)).limit(1);
       if (!prof[0]) throw new Error("Perfil no encontrado.");
       if (prof[0].userId === args.clientId) throw new Error("No puedes contratar tu propio servicio.");
+      // A suspended professional is out of the marketplace: their
+      // services cannot be hired even through a saved direct link.
+      const proUser = await db.select().from(schema.users).where(eq(schema.users.id, prof[0].userId)).limit(1);
+      if (!proUser[0] || proUser[0].status !== "active") throw new Error("Este profesional no está disponible en este momento.");
       // Price composition is recomputed server-side from the stored
       // tiers/extras — the client only names indexes, never amounts.
       const tiers = parseTiers(svc[0].tiers);
@@ -6585,12 +6747,38 @@ export const Actions = {
         start: { from: ["paid"], to: "in_progress", byClient: false, note: "El profesional inició el servicio." },
         deliver: { from: ["in_progress", "paid"], to: "delivered", byClient: false, note: "El profesional marcó el servicio como entregado." },
         complete: { from: ["delivered"], to: "completed", byClient: true, note: "El cliente confirmó la recepción: contratación completada." },
-        cancel: { from: ["pending_payment", "paid"], to: "cancelled", byClient: null, note: "La contratación fue cancelada." },
+        cancel: { from: ["pending_payment"], to: "cancelled", byClient: null, note: "La contratación fue cancelada." },
         refund: { from: ["paid", "in_progress", "delivered"], to: "refund_requested", byClient: true, note: "El cliente solicitó un reembolso." },
         dispute: { from: ["paid", "in_progress", "delivered", "completed"], to: "disputed", byClient: null, note: "Se abrió una disputa. El equipo KYVA revisará el caso." },
       };
       const t = transitions[args.action]!;
-      if (!t.from.includes(c.status)) throw new Error(`No se puede realizar esta acción con el estado actual (${c.status}).`);
+      // Cancelling only makes sense BEFORE money moves. A PAID fixed
+      // contract is never cancelled into the void (the payment and the
+      // professional's settlement would be orphaned): the client's
+      // money-back door is the refund request, which KYVA ADMIN
+      // resolves with the full reversal. An hourly contract in
+      // progress CAN be cancelled by either party: no upfront payment
+      // exists, weeks already paid stay paid (they pay work already
+      // done) and no new week can be charged afterwards.
+      if (args.action === "cancel" && c.status === "paid" && c.billingType !== "hourly") {
+        throw new Error("Esta contratación ya está pagada y no se puede cancelar directamente: el dinero ya se movió. Si eres el cliente y quieres recuperarlo, usa «Solicitar reembolso» y KYVA ADMIN resolverá la devolución completa; si hay un problema con el servicio, abre una disputa (KYVA RESOLVE).");
+      }
+      const cancelAllowed = args.action === "cancel" && c.billingType === "hourly" && (c.status === "in_progress" || c.status === "paid");
+      if (!t.from.includes(c.status) && !cancelAllowed) throw new Error(`No se puede realizar esta acción con el estado actual (${c.status}).`);
+      // A dispute opened from here must still become a real KYVA
+      // RESOLVE case (checked below, before the status flips): a
+      // contract flagged `disputed` with no case row would be a dead
+      // end — KYVA ADMIN resolves CASES, and the resolution is what
+      // restores the contract's previous status.
+      if (args.action === "dispute") {
+        const openCases = await db
+          .select()
+          .from(schema.disputes)
+          .where(eq(schema.disputes.contractId, c.id));
+        if (openCases.some((d) => d.status === "open" || d.status === "in_review")) {
+          throw new Error("Ya hay un caso KYVA RESOLVE abierto en esta contratación. KYVA lo está revisando; no hace falta abrir otro.");
+        }
+      }
       // Un contrato por hora solo se cierra limpio: sin temporizador
       // corriendo y sin un registro semanal esperando revisión.
       if (args.action === "complete" && c.billingType === "hourly") {
@@ -6615,6 +6803,23 @@ export const Actions = {
           ...(args.action === "deliver" ? { deliveredAt: new Date() } : {}),
         })
         .where(eq(schema.contracts.id, c.id));
+      if (args.action === "dispute") {
+        // The flag alone is a dead end: open the real RESOLVE case in
+        // the same step, remembering the status it interrupted so the
+        // admin resolution can restore it verbatim.
+        await db.insert(schema.disputes).values({
+          contractId: c.id,
+          reporterId: args.userId,
+          reason: "Disputa abierta desde Mis contrataciones, sin detalle escrito. / Dispute opened from My contracts, with no written detail.",
+          evidence: "",
+          contractStatusBefore: c.status,
+          status: "open",
+        });
+        const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+        for (const a of admins) {
+          await notify(db, a.id, "dispute", `Nuevo caso KYVA RESOLVE en “${c.title}” abierto desde Mis contrataciones. Revísalo en KYVA ADMIN → KYVA RESOLVE.`);
+        }
+      }
       const otherId = isClient ? c.professionalId : c.clientId;
       await notify(db, otherId, "contract", `${t.note} (“${c.title}”)`);
       if (args.action === "complete") {
@@ -9820,8 +10025,12 @@ export const Actions = {
       };
       // Loaded before parsing: the deterministic fallback reads the
       // real catalog (locations and specialties that actually exist)
-      // instead of guessing.
-      const rows = await db.select().from(schema.profiles);
+      // instead of guessing. Suspended accounts never rank: they are
+      // out of the public marketplace everywhere, AI MATCH included.
+      const allProfileRows = await db.select().from(schema.profiles);
+      const allUserRows = await db.select().from(schema.users);
+      const suspendedUserIds = new Set(allUserRows.filter((u) => u.status === "suspended").map((u) => u.id));
+      const rows = allProfileRows.filter((p) => !suspendedUserIds.has(p.userId));
       try {
         const out = await ctx.inference.complete(
           `Analiza esta necesidad de servicio escrita en lenguaje natural y extrae los campos. ` +
@@ -10100,7 +10309,7 @@ export const Actions = {
       await assertAccountActive(db, args.clientId);
       await enforceRateLimit(db, `user:${args.clientId}`, "create_booking", 30, 60);
       const pro = await db.select().from(schema.users).where(eq(schema.users.id, args.professionalId)).limit(1);
-      if (!pro[0]) throw new Error("Profesional no encontrado.");
+      if (!pro[0] || pro[0].status !== "active") throw new Error("Profesional no encontrado.");
       if (Number.isNaN(new Date(`${args.date}T00:00:00`).getTime())) throw new Error("Fecha inválida.");
       // THE PAID GATE: no confirmed payment, no agenda. The
       // appointment binds to a real paid contract of the pair.
@@ -10486,9 +10695,13 @@ export const Actions = {
       if (!["paid", "in_progress", "delivered", "completed", "refund_requested"].includes(c.status)) {
         throw new Error("Esta contratación no admite una disputa en su estado actual.");
       }
+      const openCases = await db.select().from(schema.disputes).where(eq(schema.disputes.contractId, c.id));
+      if (openCases.some((d) => d.status === "open" || d.status === "in_review")) {
+        throw new Error("Ya hay un caso KYVA RESOLVE abierto en esta contratación. KYVA lo está revisando; no hace falta abrir otro.");
+      }
       const [d] = await db
         .insert(schema.disputes)
-        .values({ contractId: c.id, reporterId: args.userId, reason: args.reason, evidence: args.evidence, status: "open" })
+        .values({ contractId: c.id, reporterId: args.userId, reason: args.reason, evidence: args.evidence, contractStatusBefore: c.status, status: "open" })
         .returning({ id: schema.disputes.id });
       await db.update(schema.contracts).set({ status: "disputed", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id));
       const otherId = c.clientId === args.userId ? c.professionalId : c.clientId;
@@ -10580,6 +10793,21 @@ export const Actions = {
       await db.update(schema.disputes).set({ status: "resolved", resolution: args.resolution, updatedAt: new Date() }).where(eq(schema.disputes.id, d.id));
       const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, d.contractId)).limit(1))[0];
       if (c) {
+        // A resolved case must UNBLOCK the contract: restore the exact
+        // status the dispute interrupted (recorded when the case was
+        // opened). Legacy cases without a recorded status fall back to
+        // the state their own facts prove: delivered if it was marked
+        // delivered, otherwise back in progress. A contract is never
+        // left stranded in `disputed` after its case is resolved.
+        if (c.status === "disputed") {
+          const valid = ["pending_payment", "paid", "in_progress", "delivered", "completed", "refund_requested"];
+          const restored = valid.includes(d.contractStatusBefore)
+            ? (d.contractStatusBefore as typeof c.status)
+            : c.deliveredAt
+              ? "delivered"
+              : "in_progress";
+          await db.update(schema.contracts).set({ status: restored, updatedAt: new Date() }).where(eq(schema.contracts.id, c.id));
+        }
         await notify(db, c.clientId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`);
         await notify(db, c.professionalId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`);
       }
@@ -11639,12 +11867,16 @@ export const Actions = {
         .orderBy(desc(schema.savedSearches.id));
       const openReqs = await db.select().from(schema.requests).where(eq(schema.requests.status, "open"));
       const allProfiles = await db.select().from(schema.profiles);
+      // Match counts follow the public marketplace: suspended accounts'
+      // profiles and requests never count as matches.
+      const allUsers = await db.select().from(schema.users);
+      const suspendedIds = new Set(allUsers.filter((u) => u.status === "suspended").map((u) => u.id));
       return {
         searches: rows.map((s) => ({
           id: s.id, kind: s.kind, query: s.query, category: s.category, location: s.location,
           matches: s.kind === "demand"
-            ? openReqs.filter((r) => r.clientId !== args.userId && savedSearchMatchesRequest(s, r)).length
-            : allProfiles.filter((p) => p.userId !== args.userId && savedSearchMatchesProfile(s, p)).length,
+            ? openReqs.filter((r) => r.clientId !== args.userId && !suspendedIds.has(r.clientId) && savedSearchMatchesRequest(s, r)).length
+            : allProfiles.filter((p) => p.userId !== args.userId && !suspendedIds.has(p.userId) && savedSearchMatchesProfile(s, p)).length,
           createdAt: s.createdAt.toISOString(),
         })),
       };
@@ -11677,6 +11909,10 @@ export const Actions = {
       const searches = await db.select().from(schema.savedSearches).where(eq(schema.savedSearches.userId, args.userId));
       const demand = searches.filter((s) => s.kind === "demand");
       const supply = searches.filter((s) => s.kind === "supply");
+      // Alerts mirror the public marketplace: suspended accounts'
+      // requests and profiles are never surfaced as matches.
+      const allUsers = await db.select().from(schema.users);
+      const suspendedIds = new Set(allUsers.filter((u) => u.status === "suspended").map((u) => u.id));
       let requests: Array<z.infer<typeof requestShape>> = [];
       let professionals: Array<z.infer<typeof profileShape>> = [];
       if (demand.length > 0) {
@@ -11685,12 +11921,12 @@ export const Actions = {
           .from(schema.requests)
           .where(eq(schema.requests.status, "open"))
           .orderBy(desc(schema.requests.id));
-        const matched = openReqs.filter((r) => r.clientId !== args.userId && demand.some((s) => savedSearchMatchesRequest(s, r)));
+        const matched = openReqs.filter((r) => r.clientId !== args.userId && !suspendedIds.has(r.clientId) && demand.some((s) => savedSearchMatchesRequest(s, r)));
         requests = await Promise.all(matched.slice(0, 12).map((r) => toRequest(db, r)));
       }
       if (supply.length > 0) {
         const allProfiles = await db.select().from(schema.profiles).orderBy(desc(schema.profiles.id));
-        const matched = allProfiles.filter((p) => p.userId !== args.userId && supply.some((s) => savedSearchMatchesProfile(s, p)));
+        const matched = allProfiles.filter((p) => p.userId !== args.userId && !suspendedIds.has(p.userId) && supply.some((s) => savedSearchMatchesProfile(s, p)));
         professionals = await Promise.all(matched.slice(0, 12).map((p) => toProfile(db, p, ctx)));
       }
       return { requests, professionals };
@@ -11982,6 +12218,11 @@ export const Actions = {
         profileId: z.number(), userId: z.number(), name: z.string(), category: z.string(),
         level: z.string(), hasCedula: z.boolean(), testPassed: z.boolean(),
         completedContracts: z.number(), rating: z.number().nullable(), reviewCount: z.number(), isPro: z.boolean(),
+        // Duplicate guard visibility: true when ANOTHER account owns
+        // an exactly-equal profile (same normalized owner/business
+        // name, same category) — the pairs KYVA ADMIN may need to
+        // review (e.g. a seeded example next to a real self-signup).
+        possibleDuplicate: z.boolean(), duplicateNote: z.string(),
       })),
     }),
     async handler(ctx, args) {
@@ -12003,10 +12244,18 @@ export const Actions = {
           reviewCount,
           isPro: p.isPro,
         });
+        const dup = await findDuplicateProfile(db, {
+          userId: p.userId,
+          ownerName: owner[0]?.name ?? "",
+          businessName: p.businessName,
+          category: p.category,
+        });
         out.push({
           profileId: p.id, userId: p.userId, name: p.businessName || owner[0]?.name || "", category: p.category,
           level, hasCedula: p.credentialsReviewed, testPassed: test?.passed ?? false,
           completedContracts: completed, rating, reviewCount, isPro: level === "pro",
+          possibleDuplicate: dup !== null,
+          duplicateNote: dup ? `Posible duplicado del perfil #${dup.profile.id} (${dup.profile.businessName || dup.ownerName}) en la misma categoría.` : "",
         });
       }
       return { profiles: out };
@@ -12767,6 +13016,12 @@ export const Actions = {
         .from(schema.successStories)
         .where(eq(schema.successStories.status, "published"))
         .orderBy(desc(schema.successStories.id));
+      // Suspended authors leave every public surface: their published
+      // cases leave the feed too (they return if the account is
+      // reactivated — nothing is deleted).
+      const storyUsers = await db.select().from(schema.users);
+      const suspendedIds = new Set(storyUsers.filter((u) => u.status === "suspended").map((u) => u.id));
+      rows = rows.filter((s) => !suspendedIds.has(s.userId));
       if (args.authorUserId > 0) rows = rows.filter((s) => s.userId === args.authorUserId);
       if (args.category) rows = rows.filter((s) => s.category === args.category);
       if (args.mediaType) rows = rows.filter((s) => s.mediaType === args.mediaType);
@@ -12788,7 +13043,11 @@ export const Actions = {
       await seedSuccessStories(db);
       const row = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.storyId)).limit(1))[0];
       if (!row) return { story: null };
-      if (row.status !== "published") {
+      // A suspended author's case is not public either: only the owner
+      // or KYVA ADMIN can still open it, exactly like an unpublished one.
+      const author = (await db.select().from(schema.users).where(eq(schema.users.id, row.userId)).limit(1))[0];
+      const authorSuspended = author?.status === "suspended";
+      if (row.status !== "published" || authorSuspended) {
         const viewer = args.viewerId > 0
           ? (await db.select().from(schema.users).where(eq(schema.users.id, args.viewerId)).limit(1))[0]
           : undefined;

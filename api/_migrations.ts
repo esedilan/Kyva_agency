@@ -136,5 +136,13 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   {
     "name": "0033_sessions_form_emails_admin_audit.sql",
     "sql": "CREATE TABLE `sessions` (\n\t`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n\t`user_id` integer NOT NULL REFERENCES `users`(`id`),\n\t`token_hash` text NOT NULL,\n\t`expires_at` integer NOT NULL,\n\t`last_used_at` integer,\n\t`revoked` integer DEFAULT 0 NOT NULL,\n\t`created_at` integer NOT NULL\n);\n--> statement-breakpoint\nCREATE UNIQUE INDEX `sessions_token_hash_unique` ON `sessions` (`token_hash`);\n--> statement-breakpoint\nCREATE TABLE `form_submission_emails` (\n\t`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n\t`form` text NOT NULL,\n\t`source_id` integer DEFAULT 0 NOT NULL,\n\t`subject` text DEFAULT '' NOT NULL,\n\t`body_text` text DEFAULT '' NOT NULL,\n\t`reply_to` text DEFAULT '' NOT NULL,\n\t`recipient_role` text NOT NULL,\n\t`recipient_email` text NOT NULL,\n\t`status` text DEFAULT 'queued' NOT NULL,\n\t`error` text DEFAULT '' NOT NULL,\n\t`attempts` integer DEFAULT 0 NOT NULL,\n\t`created_at` integer NOT NULL,\n\t`updated_at` integer NOT NULL\n);\n--> statement-breakpoint\nCREATE INDEX `form_submission_emails_form_idx` ON `form_submission_emails` (`form`);\n--> statement-breakpoint\nCREATE INDEX `form_submission_emails_status_idx` ON `form_submission_emails` (`status`);\n--> statement-breakpoint\nCREATE TABLE `admin_audit_log` (\n\t`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n\t`actor_id` integer NOT NULL,\n\t`actor_name` text DEFAULT '' NOT NULL,\n\t`actor_role` text DEFAULT 'admin' NOT NULL,\n\t`action` text NOT NULL,\n\t`target_type` text DEFAULT '' NOT NULL,\n\t`target_id` integer DEFAULT 0 NOT NULL,\n\t`target_name` text DEFAULT '' NOT NULL,\n\t`detail` text DEFAULT '' NOT NULL,\n\t`created_at` integer NOT NULL\n);\n--> statement-breakpoint\nCREATE INDEX `admin_audit_log_action_idx` ON `admin_audit_log` (`action`);\n--> statement-breakpoint\nCREATE INDEX `admin_audit_log_actor_idx` ON `admin_audit_log` (`actor_id`);\n"
+  },
+  {
+    "name": "0034_deactivate_seeded_denisse_example_profile.sql",
+    "sql": "UPDATE `users` SET `status` = 'suspended' WHERE `email` = 'denisse.figueroa@catalogo.kyva.agency' AND `status` = 'active' AND NOT EXISTS (SELECT 1 FROM `contracts` WHERE `contracts`.`client_id` = `users`.`id` OR `contracts`.`professional_id` = `users`.`id`);\n"
+  },
+  {
+    "name": "0035_dispute_prior_contract_status.sql",
+    "sql": "ALTER TABLE `disputes` ADD COLUMN `contract_status_before` text DEFAULT '' NOT NULL;\n"
   }
 ];

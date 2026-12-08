@@ -706,6 +706,11 @@ export const disputes = sqliteTable("disputes", {
     .references(() => users.id),
   reason: text("reason").notNull(),
   evidence: text("evidence").notNull().default(""),
+  // The contract status the dispute interrupted. KYVA RESOLVE's
+  // resolution restores it verbatim, so a resolved case never leaves
+  // the contract stranded in `disputed` (the same pattern refunds use
+  // with contracts.refund_from_status). Empty on legacy rows.
+  contractStatusBefore: text("contract_status_before").notNull().default(""),
   status: text("status", { enum: ["open", "in_review", "resolved"] })
     .notNull()
     .default("open"),

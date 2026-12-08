@@ -142,7 +142,15 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0033_sessions_form_emails_admin_audit.sql",
     "sha256": "6a6cb1697e52af092aa9af7f0dff08881a5988ff00fac3490d57bfe235cbcea9"
+  },
+  {
+    "name": "0034_deactivate_seeded_denisse_example_profile.sql",
+    "sha256": "df020c3d6e86ff6cfeba451c04b60b9a0c51eca1f42926c8fc235dcc4a5ad9ad"
+  },
+  {
+    "name": "0035_dispute_prior_contract_status.sql",
+    "sha256": "93772b4fcc07ff744c31cd5a47b85289b1be91c20bb840166d2ec804dbe23c13"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 33;
+export const EXPECTED_MIGRATION_COUNT: number = 35;

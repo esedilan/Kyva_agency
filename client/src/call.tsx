@@ -28,6 +28,7 @@ import {
   Captions, CaptionsOff, Check, Loader2, Mic, MicOff, PhoneOff, Sparkles,
   SwitchCamera, Video, VideoOff, Wand2, X,
 } from "lucide-react";
+import { bytesToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import { Avatar, FIELDS } from "./ui";
 import { locale, t } from "./i18n";
@@ -137,7 +138,9 @@ async function openRelayStaticAuth(): Promise<RTCIceServer | null> {
       ["sign"],
     );
     const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(username));
-    const credential = btoa(String.fromCharCode(...new Uint8Array(sig)));
+    // Base64 of the raw HMAC bytes — identical output to
+    // btoa(String.fromCharCode(...bytes)) without the spread.
+    const credential = bytesToBase64(new Uint8Array(sig));
     return {
       urls: ["turn:staticauth.openrelay.metered.ca:80", "turn:staticauth.openrelay.metered.ca:443"],
       username,
