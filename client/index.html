@@ -51,7 +51,7 @@
           "@type": "Organization",
           "name": "KYVA AGENCY",
           "url": "https://kyvaagency.vercel.app/",
-          "logo": "https://kyvaagency.vercel.app/og-image.jpg",
+          "logo": "https://kyvaagency.vercel.app/icon-512.png",
           "image": "https://kyvaagency.vercel.app/og-image.jpg",
           "slogan": "El lugar donde la oferta encuentra su demanda.",
           "description": "Marketplace tecnológico de oferta y demanda de servicios profesionales en México: búsqueda de profesionales, solicitudes, propuestas, contratación y pagos con KYVA PAY.",
@@ -155,9 +155,21 @@
       ]
     }
     </script>
-    <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
-         lives outside the space's routes and fails auth. -->
-    <link rel="icon" href="data:," />
+    <!-- Favicon: official KYVA AGENCY K mark (white/blue gradient on deep
+         navy), generated from the owner's official logo. Identical copies
+         live in client/ (so the HTML bundler can resolve and emit them)
+         and in public/ (copied to the bundle root at build time — see
+         client/build.mjs — so /favicon.ico, /site.webmanifest and the
+         PNG set also exist at their canonical root URLs). Google uses
+         these same files as the site's icon in search results. -->
+    <link rel="icon" href="favicon.ico" sizes="48x48" />
+    <link rel="shortcut icon" href="favicon.ico" />
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="icon" type="image/png" sizes="48x48" href="favicon-48x48.png" />
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
+    <link rel="manifest" href="site.webmanifest" />
     <script>
       // Apply the saved appearance + language before first paint (no flash).
       // Theme preference: a first-time visitor (nothing saved yet) gets

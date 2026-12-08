@@ -13,12 +13,26 @@ import { buildClient } from "@hatch/space-sdk/build";
 await buildClient();
 
 // Vercel serves ONLY client/dist as the deployment's static root, so
-// the public SEO files that live in public/ (robots, sitemap and the
-// social image referenced by the meta tags) must be copied into the
-// bundle output — otherwise /robots.txt, /sitemap.xml and
-// /og-image.jpg would fall through to the SPA rewrite in production.
+// the public SEO files that live in public/ (robots, sitemap, the
+// social image referenced by the meta tags, and the favicon set +
+// web manifest linked from index.html) must be copied into the bundle
+// output — otherwise /robots.txt, /sitemap.xml, /og-image.jpg and
+// /favicon.ico would fall through to the SPA rewrite in production.
 const here = dirname(fileURLToPath(import.meta.url));
-for (const name of ["robots.txt", "sitemap.xml", "og-image.jpg"]) {
+for (const name of [
+  "robots.txt",
+  "sitemap.xml",
+  "og-image.jpg",
+  "favicon.ico",
+  "favicon.svg",
+  "favicon-16x16.png",
+  "favicon-32x32.png",
+  "favicon-48x48.png",
+  "apple-touch-icon.png",
+  "icon-192.png",
+  "icon-512.png",
+  "site.webmanifest",
+]) {
   const src = join(here, "..", "public", name);
   if (existsSync(src)) copyFileSync(src, join(here, "dist", name));
 }
