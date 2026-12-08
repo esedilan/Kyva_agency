@@ -27,7 +27,6 @@ Membership, MyPayments, Notifications, ProfileEdit, PublishRequest,
 Verification, WalletView,
 } from "./views-app";
 import { AiMatch } from "./views-new";
-import { kyvaLogo } from "./catimg";
 import { ensureChatKeys } from "./e2ee";
 
 const STORAGE_KEY = "kyva-user-id";
@@ -74,11 +73,13 @@ function scheduleScrollTop() {
 }
 
 /**
- * First-visit splash: the official KYVA K logo staged with an orbiting
- * light ring and a sweeping sheen, over the logotype assembling letter
- * by letter and a loading bar. Shows once per browser session (the
- * first entry to the site), dismisses itself, and can be tapped away.
- * Reduced-motion visitors get a near-instant fade.
+ * First-visit splash: the loader IS the header signature — the exact
+ * same KYVΛ | AGENCY wordmark the site header carries, with the same
+ * living light inside its letters, settling out of a blur over a soft
+ * radial glow, a hairline loading bar and the tagline. Minimalist and
+ * quiet: one mark, one line, one sentence. Shows once per browser
+ * session (the first entry to the site), dismisses itself, and can be
+ * tapped away. Reduced-motion visitors get a near-instant fade.
  */
 function Splash({ leaving, onDismiss }: { leaving: boolean; onDismiss: () => void }) {
   return (
@@ -93,39 +94,24 @@ function Splash({ leaving, onDismiss }: { leaving: boolean; onDismiss: () => voi
       onClick={onDismiss}
     >
       <div className="flex flex-col items-center px-6 text-center">
-        {/* The brand mark stages the loader now (no mascot): the
-            official K logo tile settles out of a blur while a conic
-            light ring orbits it and a sheen sweeps the tile in a loop. */}
-        <div className="splash-logo relative">
-          <span className="splash-ring absolute -inset-3 rounded-full opacity-70" aria-hidden="true" />
-          <span className="spin-slow absolute -inset-3 rounded-full border border-dashed border-[var(--accent)]/35" aria-hidden="true" />
-          <span className="relative block h-28 w-28 overflow-hidden rounded-[26px] shadow-[0_24px_48px_rgba(22,59,92,0.4)] ring-4 ring-white/50">
-            <img
-              src={kyvaLogo}
-              alt=""
-              aria-hidden="true"
-              className="h-full w-full object-cover"
-            />
-            <span className="splash-tile-sheen absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/35 to-transparent" aria-hidden="true" />
-          </span>
-        </div>
-        <p className="mt-7 text-[42px] font-extrabold leading-none tracking-[0.06em] text-[var(--text)]" aria-hidden="true">
-          {["K", "Y", "V", "Λ"].map((ch, i) => (
-            <span key={i} className="splash-letter" style={{ animationDelay: `${0.15 + i * 0.11}s` }}>
-              {ch}
+        {/* The same wordmark as the header, enlarged: it arrives with
+            the blur-settle and then carries the header's own living
+            shimmer + accent rule (the .logo-live treatment), so the
+            first thing a visitor sees is the site's real signature. */}
+        <div className="splash-logo">
+          <div className="logo-live px-3 pb-2.5 pt-1">
+            <span className="block origin-center scale-[1.7] sm:scale-[2]">
+              <Logo horizontal />
             </span>
-          ))}
-        </p>
-        <p className="splash-fade mt-2 text-[11px] font-bold tracking-[0.55em] text-[var(--faint)]" style={{ animationDelay: "0.65s" }} aria-hidden="true">
-          AGENCY
-        </p>
-        <p className="splash-fade mt-4 max-w-xs text-sm font-semibold text-[var(--dim)]" style={{ animationDelay: "0.8s" }}>
+          </div>
+        </div>
+        <p className="splash-fade mt-6 max-w-xs text-sm font-semibold text-[var(--dim)]" style={{ animationDelay: "0.55s" }}>
           {t("splash.tagline")}
         </p>
-        <div className="splash-fade mt-7 h-1.5 w-56 overflow-hidden rounded-full bg-[var(--surface-2)]" style={{ animationDelay: "0.35s" }} aria-hidden="true">
-          <div className="splash-bar h-full w-full rounded-full bg-[var(--accent)]" />
+        <div className="splash-fade mt-7 h-[3px] w-52 overflow-hidden rounded-full bg-[var(--surface-2)]" style={{ animationDelay: "0.3s" }} aria-hidden="true">
+          <div className="splash-bar h-full w-full rounded-full bg-[linear-gradient(90deg,var(--accent),#20a47a)]" />
         </div>
-        <p className="splash-fade mt-5 text-[11px] font-semibold text-[var(--faint)]" style={{ animationDelay: "1s" }}>
+        <p className="splash-fade mt-5 text-[11px] font-semibold text-[var(--faint)]" style={{ animationDelay: "0.9s" }}>
           {t("splash.skip")}
         </p>
       </div>
@@ -750,7 +736,7 @@ export function App() {
             purely visual (deeper glass, shadow, accent hairline): the
             height never changes, so nothing below it ever jumps. */}
         <div className="header-inner mx-auto flex max-w-7xl flex-nowrap items-center gap-2 px-4 py-2">
-          <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="logo-live shrink-0 rounded-lg px-1 py-1.5 transition duration-300 hover:bg-[var(--surface-2)] hover:scale-[1.045] active:scale-95">
+          <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="logo-live shrink-0 rounded-lg px-1.5 pb-2 pt-1.5 transition duration-300 hover:bg-[var(--surface-2)] hover:scale-[1.02] active:scale-95">
             <Logo horizontal />
           </button>
           <nav className="ml-1 hidden flex-nowrap items-center gap-0.5 lg:flex" aria-label={t("nav.main")}>
@@ -891,7 +877,7 @@ export function App() {
                             ))}
                           </div>
 
-                          <div className="mx-5 mb-1 mt-1 space-y-2.5 border-t border-[var(--border)] pt-3.5">
+                          <div className="mx-5 mt-1 space-y-2.5 border-t border-[var(--border)] pb-1 pt-3.5">
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-bold text-[var(--dim)]">{t("theme.label")}</span>
                               <ThemeToggle value={theme} onChange={setTheme} />
@@ -902,14 +888,19 @@ export function App() {
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => { setMenuOpen(false); setUser(null); }}
-                            className="flex w-full items-center gap-3 border-t border-[var(--border)] px-5 py-3.5 pb-safe text-left text-sm font-bold text-[var(--red)] transition hover:bg-[var(--red-soft)]"
-                          >
-                            <LogOut size={16} aria-hidden="true" /> {t("menu.logout")}
-                          </button>
+                          {/* Logout gets its own breathing room: a padded
+                              footer zone with the action as an inset row,
+                              never flush against the sheet's bottom edge. */}
+                          <div className="border-t border-[var(--border)] px-3 pb-4 pt-3">
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => { setMenuOpen(false); setUser(null); }}
+                              className="flex w-full items-center gap-3 rounded-2xl px-3 py-3 text-left text-sm font-bold text-[var(--red)] transition hover:bg-[var(--red-soft)] active:scale-[0.99]"
+                            >
+                              <LogOut size={16} aria-hidden="true" /> {t("menu.logout")}
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>

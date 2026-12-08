@@ -680,42 +680,108 @@ body {
 }
 
 /* ---- Living header logo ----
-   The wordmark is alive: a soft accent glow breathes behind the KYVΛ
-   mark and a light sheen sweeps across the letters in a slow loop,
-   while the whole mark settles with a barely-there float. Hovering (or
-   focusing) the header button lifts it a touch — it reacts. In dark
-   mode the ink itself is white (the --logo-main token), and the glow
-   reads as a halo on the dark glass. */
-@keyframes kyva-logo-glow {
-  0%, 100% { filter: drop-shadow(0 0 0 rgba(36, 107, 253, 0)); }
-  50% { filter: drop-shadow(0 0 7px rgba(36, 107, 253, 0.5)); }
+   The wordmark is alive, but the light lives INSIDE the letterforms:
+   a single accent glint travels through the KYVΛ glyphs themselves
+   (background-clip: text — no patch, no halo, nothing pasted behind
+   the letters, which was what made the old sheen read as a sticker),
+   and a hairline accent rule draws itself under the mark and rests.
+   Long quiet pauses between passes keep it sober and professional.
+   In dark mode the ink token is white, so the same sweep reads as a
+   light pass over white letters. */
+@keyframes kyva-logo-shimmer {
+  0% { background-position: 130% 0; }
+  42%, 100% { background-position: -130% 0; }
 }
-@keyframes kyva-logo-sheen {
-  0%, 55% { transform: translateX(-130%) skewX(-18deg); }
-  85%, 100% { transform: translateX(240%) skewX(-18deg); }
+@keyframes kyva-logo-rule {
+  0% { transform: scaleX(0); opacity: 0; }
+  14% { opacity: 1; }
+  30% { transform: scaleX(1); opacity: 1; }
+  58% { transform: scaleX(1); opacity: 0; }
+  100% { transform: scaleX(0); opacity: 0; }
 }
 .logo-live {
   position: relative;
-  overflow: hidden;
   isolation: isolate;
 }
 .logo-live .logo-mark {
   display: inline-block;
-  animation: kyva-logo-glow 3.8s ease-in-out infinite;
-  will-change: filter;
+  background-image: linear-gradient(100deg, var(--logo-main) 0%, var(--logo-main) 40%, var(--accent) 50%, var(--logo-main) 60%, var(--logo-main) 100%);
+  background-size: 260% 100%;
+  background-position: 130% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: kyva-logo-shimmer 5.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: background-position;
+}
+/* The Λ peak rides inside its own inline-block span in the Logo
+   markup; background-clip: text does not paint into transformed
+   inline-block descendants (the glyph would vanish), so inside the
+   living logo the peak flows as plain inline text and the shimmer
+   paints it with the rest of the wordmark. */
+.logo-live .logo-mark > span {
+  display: inline;
+  transform: none;
 }
 .logo-live::after {
   content: "";
   position: absolute;
-  top: -20%;
-  bottom: -20%;
-  left: 0;
-  width: 34%;
-  z-index: 1;
+  left: 6px;
+  right: 6px;
+  bottom: 1px;
+  height: 2px;
+  border-radius: 999px;
   pointer-events: none;
-  background: linear-gradient(90deg, transparent, rgba(120, 170, 255, 0.28), transparent);
-  animation: kyva-logo-sheen 4.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  background: linear-gradient(90deg, var(--accent), #20a47a);
+  transform: scaleX(0);
+  transform-origin: left center;
+  animation: kyva-logo-rule 5.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
+
+/* ---- KYVA CONNECTS stage (home) ----
+   A real demand and a real supply slide in from opposite sides while
+   a pulse of light keeps travelling the beam that joins them through
+   the KYVA VERIFIED node — the platform visibly making the match. */
+@keyframes kyva-connect-l {
+  from { opacity: 0; transform: translateX(-28px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes kyva-connect-r {
+  from { opacity: 0; transform: translateX(28px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.connect-l { animation: kyva-connect-l 0.85s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.connect-r { animation: kyva-connect-r 0.85s cubic-bezier(0.22, 1, 0.36, 1) both; }
+@keyframes kyva-connect-beam {
+  0% { transform: translateX(-5rem); opacity: 0; }
+  16% { opacity: 1; }
+  84% { opacity: 1; }
+  100% { transform: translateX(17rem); opacity: 0; }
+}
+.connect-beam-dot {
+  animation: kyva-connect-beam 3.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+@keyframes kyva-connect-beam-v {
+  0% { transform: translateY(-3rem); opacity: 0; }
+  20% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { transform: translateY(10rem); opacity: 0; }
+}
+.connect-beam-dot-v {
+  animation: kyva-connect-beam-v 2.7s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* ---- Plans hero: animated 95 / 5 split bar ---- */
+@keyframes kyva-split-pro {
+  from { width: 0%; }
+  to { width: 95%; }
+}
+@keyframes kyva-split-kyva {
+  from { width: 0%; }
+  to { width: 5%; }
+}
+.split-pro { animation: kyva-split-pro 1.5s cubic-bezier(0.22, 1, 0.36, 1) 0.35s both; }
+.split-kyva { animation: kyva-split-kyva 1.5s cubic-bezier(0.22, 1, 0.36, 1) 0.35s both; }
 
 /* ---- Splash loader: the K brand mark, staged ----
    The loader no longer uses the mascot: the official K logo tile
@@ -867,6 +933,7 @@ body {
   .shimmer { animation: none; }
   .splash-letter, .splash-kubi, .splash-bar, .splash-fade, .cine-img, .blur-in, .price-pop, .panel-in, .dot-ring, .bar-in, .type-caret { animation: none; }
   .splash-logo, .splash-ring, .splash-tile-sheen, .logo-live .logo-mark, .logo-live::after { animation: none; }
+  .connect-l, .connect-r, .connect-beam-dot, .connect-beam-dot-v, .split-pro, .split-kyva { animation: none; }
   .splash { transition: none; }
   .site-header, .header-inner, .header-logo, .header-accent { transition: none; }
   ::view-transition-old(root), ::view-transition-new(root), ::view-transition-group(*) { animation: none; }

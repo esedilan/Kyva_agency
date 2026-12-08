@@ -14,7 +14,7 @@ Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, Logo, PasswordCheckli
 ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel, passwordMeetsPolicy,
 VerifiedBadges, fmtDate, money, moneyShort, useParallax, type Profile
 } from "./ui";
-import { categoryImage, heroPros, kubiPoster, phone3d, shield3d } from "./catimg";
+import { categoryImage, heroPros, phone3d, shield3d } from "./catimg";
 import { t } from "./i18n";
 
 // ---------------- Discover home (search-first, Airbnb / Fever style) ----------------
@@ -367,39 +367,13 @@ export function Landing({ shell }: { shell: Shell }) {
           </li>
         </ul>
 
-        {/* PHOTO STRIP + FLOATING REAL CARDS — Upfluence-style editorial
-            shapes (card / arch / oval) of real categories, leaning at
-            their own angles and depths; a real live demand and a real
-            verified supply float over the strip on desktop and stack
-            above it on mobile. */}
+        {/* PHOTO STRIP — Upfluence-style editorial shapes (card / arch /
+            oval) of real categories, leaning at their own angles and
+            depths. The strip is pure photography now: the live demand /
+            verified supply cards moved OUT of the hero into their own
+            "KYVA conecta" stage below, where the connection between
+            them is the whole point. */}
         <div className="relative mx-auto mt-11 max-w-5xl pb-2">
-          <div className="mb-5 grid grid-cols-1 gap-4 min-[460px]:grid-cols-2 lg:hidden">
-            <div className="min-w-0">
-              <p className="mb-2 flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--green)]">
-                <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
-                </span>
-                {t("hero.demandLive")}
-              </p>
-              {heroRequest ? (
-                <HeroRequestCard request={heroRequest} onOpen={() => shell.go({ name: "requests" })} />
-              ) : (
-                <span className="shimmer block h-28 rounded-[22px]" aria-hidden="true" />
-              )}
-            </div>
-            <div className="min-w-0">
-              <p className="mb-2 flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--accent)]">
-                <BadgeCheck size={13} aria-hidden="true" /> {t("hero.supplyLive")}
-              </p>
-              {heroPro ? (
-                <HeroProCard profile={heroPro} onOpen={(id) => shell.go({ name: "professional", profileId: id })} />
-              ) : (
-                <span className="shimmer block h-28 rounded-[22px]" aria-hidden="true" />
-              )}
-            </div>
-          </div>
-
           <div className="relative" aria-label={t("hero.orbitLabel")}>
             <div className="flex items-end justify-center gap-2.5 sm:gap-4" aria-label={t("hero.stripLabel")}>
               {boot.data
@@ -430,30 +404,81 @@ export function Landing({ shell }: { shell: Shell }) {
                   ))}
             </div>
 
-            {heroPro && (
-              <div
-                className="absolute -left-2 top-0 z-10 hidden w-60 lg:block"
-                style={{ transform: `rotate(-4deg) translate3d(${tilt.x * 16}px, ${tilt.y * 12}px, 0)`, transition: "transform 0.35s ease-out" }}
+          </div>
+        </div>
+      </section>
+
+      {/* KYVA CONNECTS — the two real cards that used to float over the
+          hero photos now star in their own stage, where they belong:
+          a real live demand on one side and a real verified supply on
+          the other, sliding in from opposite edges while a pulse of
+          light keeps travelling the beam that joins them through the
+          KYVA VERIFIED node — KYVA AGENCY visibly making the match.
+          Both cards are the same live records, tappable as always. */}
+      <section aria-labelledby="connect-h" className="pt-12">
+        <Reveal>
+          <div className="text-center">
+            <h2 id="connect-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("connect.title")}</h2>
+            <p className="mx-auto mt-1 max-w-xl text-sm leading-relaxed text-[var(--dim)]">{t("connect.sub")}</p>
+          </div>
+        </Reveal>
+        <div className="relative mx-auto mt-8 grid max-w-5xl items-center gap-2 lg:grid-cols-[1fr_230px_1fr] lg:gap-0">
+          <div className="connect-l min-w-0">
+            <p className="mb-2 flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--green)]">
+              <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
+              </span>
+              {t("hero.demandLive")}
+            </p>
+            {heroRequest ? (
+              <HeroRequestCard request={heroRequest} onOpen={() => shell.go({ name: "requests" })} />
+            ) : boot.isPending ? (
+              <span className="shimmer block h-28 rounded-[22px]" aria-hidden="true" />
+            ) : (
+              <button
+                type="button"
+                onClick={() => shell.go({ name: "publish" })}
+                className="block w-full rounded-[22px] border-2 border-dashed border-[var(--border)] bg-[var(--surface)] p-4 text-left text-sm font-semibold leading-relaxed text-[var(--dim)] transition hover:border-[var(--accent)] hover:text-[var(--text)]"
               >
-                <p className="mb-2 flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--accent)]">
-                  <BadgeCheck size={13} aria-hidden="true" /> {t("hero.supplyLive")}
-                </p>
-                <HeroProCard profile={heroPro} onOpen={(id) => shell.go({ name: "professional", profileId: id })} className="kyva-float" />
-              </div>
+                {t("connect.noDemand")}
+              </button>
             )}
-            {heroRequest && (
-              <div
-                className="absolute -right-2 bottom-2 z-10 hidden w-60 lg:block"
-                style={{ transform: `rotate(3deg) translate3d(${tilt.x * -16}px, ${tilt.y * -12}px, 0)`, transition: "transform 0.35s ease-out" }}
-              >
-                <p className="mb-2 flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--green)]">
-                  <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
-                    <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
-                  </span>
-                  {t("hero.demandLive")}
-                </p>
-                <HeroRequestCard request={heroRequest} onOpen={() => shell.go({ name: "requests" })} className="kyva-float" />
+          </div>
+
+          {/* The beam + node: horizontal on desktop, vertical on mobile.
+              The light pulse never stops travelling it. */}
+          <div className="relative flex flex-col items-center py-1 lg:py-0" aria-hidden="true">
+            <span className="relative block h-24 w-[3px] overflow-hidden rounded-full bg-[linear-gradient(180deg,rgba(32,164,122,0.35),rgba(36,107,253,0.35))] lg:hidden">
+              <span className="connect-beam-dot-v absolute left-0 top-0 h-10 w-full bg-[linear-gradient(180deg,transparent,#246bfd,transparent)]" />
+            </span>
+            <span className="absolute left-0 right-0 top-1/2 hidden h-[3px] -translate-y-1/2 overflow-hidden rounded-full bg-[linear-gradient(90deg,rgba(32,164,122,0.35),rgba(36,107,253,0.35))] lg:block">
+              <span className="connect-beam-dot absolute left-0 top-0 h-full w-16 bg-[linear-gradient(90deg,transparent,#246bfd,transparent)]" />
+            </span>
+            <span className="relative z-10 my-2 grid h-[74px] w-[74px] shrink-0 place-items-center rounded-full bg-[var(--navy)] text-white shadow-[0_18px_38px_rgba(16,24,32,0.35)] ring-4 ring-[var(--bg)] lg:my-0">
+              <span className="absolute inset-0 animate-ping rounded-full bg-[var(--accent)] opacity-15" aria-hidden="true" />
+              <ShieldCheck size={30} className="relative text-[#7fe3c3]" aria-hidden="true" />
+            </span>
+            <span className="relative z-10 mt-2 rounded-full bg-[var(--bg)] px-2 text-center lg:absolute lg:top-[calc(50%+46px)]">
+              <span className="block text-[10px] font-extrabold uppercase tracking-[0.2em] text-[var(--text)]">KYVA VERIFIED</span>
+              <span className="mt-0.5 block text-[10px] font-semibold text-[var(--dim)]">{t("hero.axisNote")}</span>
+            </span>
+            <span className="relative mt-2 block h-10 w-[3px] overflow-hidden rounded-full bg-[linear-gradient(180deg,rgba(36,107,253,0.35),rgba(32,164,122,0.35))] lg:hidden">
+              <span className="connect-beam-dot-v absolute left-0 top-0 h-8 w-full bg-[linear-gradient(180deg,transparent,#20a47a,transparent)]" style={{ animationDelay: "0.9s" }} />
+            </span>
+          </div>
+
+          <div className="connect-r min-w-0">
+            <p className="mb-2 flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--accent)] lg:justify-end">
+              <BadgeCheck size={13} aria-hidden="true" /> {t("hero.supplyLive")}
+            </p>
+            {heroPro ? (
+              <HeroProCard profile={heroPro} onOpen={(id) => shell.go({ name: "professional", profileId: id })} />
+            ) : boot.isPending ? (
+              <span className="shimmer block h-28 rounded-[22px]" aria-hidden="true" />
+            ) : (
+              <div className="rounded-[22px] border-2 border-dashed border-[var(--border)] bg-[var(--surface)] p-4 text-sm font-semibold leading-relaxed text-[var(--dim)]">
+                {t("connect.noSupply")}
               </div>
             )}
           </div>
@@ -876,11 +901,17 @@ export function Landing({ shell }: { shell: Shell }) {
         <Reveal>
           <h2 id="faq-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("faq.title")}</h2>
         </Reveal>
+        {/* Text only, by the owner's call: the questions every visitor
+            actually arrives with — price, commission, what "verified"
+            means, refunds, publishing without a cédula, dual role and
+            the test-mode payments — and nothing else in the grid. */}
         <div className="mt-5 grid gap-3 lg:grid-cols-2">
           {[
             [t("faq.q1"), t("faq.a1")],
             [t("faq.q2"), t("faq.a2")],
             [t("faq.q3"), t("faq.a3")],
+            [t("faq.q6"), t("faq.a6")],
+            [t("faq.q7"), t("faq.a7")],
             [t("faq.q4"), t("faq.a4")],
             [t("faq.q5"), t("faq.a5")],
           ].map(([q, a], i) => (
@@ -893,17 +924,6 @@ export function Landing({ shell }: { shell: Shell }) {
               </details>
             </Reveal>
           ))}
-          {/* Official brand poster: KUBI + logotype, owner's artwork */}
-          <Reveal delay={70}>
-            <div className="relative h-full min-h-[180px] overflow-hidden rounded-[24px] shadow-[0_16px_36px_rgba(22,59,92,0.18)]">
-              <img
-                src={kubiPoster}
-                alt="KYVA AGENCY — póster oficial con KUBI, la mascota de KYVA: «El lugar donde la oferta encuentra su demanda. Conecta. Encuentra. Crece.»"
-                className="absolute inset-0 h-full w-full object-cover object-top"
-                loading="lazy"
-              />
-            </div>
-          </Reveal>
         </div>
       </section>
 
@@ -1023,11 +1043,100 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
 
   return (
     <div className="mx-auto max-w-6xl px-4 pb-8">
-      {focus === "professionals" && (
-        <div className="kyva-rise pb-1 pt-6">
-          <h1 className="text-[26px] font-extrabold tracking-tight text-[var(--text)] sm:text-3xl">{t("explore.prosTitle")}</h1>
-          <p className="mt-1 max-w-2xl text-sm leading-relaxed text-[var(--dim)]">{t("explore.prosSub")}</p>
-        </div>
+      {focus === "professionals" ? (
+        /* PROFESSIONALS HERO — this destination is profiles and only
+           profiles, so its hero is built out of them: monumental type
+           over the orbit glow, a living stack of REAL featured profiles'
+           avatars, the platform's real counters, and the trust rules
+           stated up front. Below it, the same search + filters + grid
+           of profile cards — nothing here is a request or an ad. */
+        <section aria-labelledby="pros-h" className="clip-x relative pb-2 pt-8 sm:pt-10">
+          <div
+            aria-hidden="true"
+            className="orbit-mask pointer-events-none absolute left-1/2 top-0 aspect-square w-[min(110vw,720px)] -translate-x-1/2 -translate-y-1/3 opacity-80"
+          >
+            <div
+              className="orbit-glow absolute left-1/2 top-1/2 h-full w-full rounded-full"
+              style={{ background: "radial-gradient(circle closest-side, rgba(36,107,253,0.3) 0%, rgba(36,107,253,0.13) 45%, transparent 75%)" }}
+            />
+            <span className="orbit-ring absolute left-1/2 top-1/2 aspect-square w-[62%] rounded-full border-2 border-[rgba(36,107,253,0.4)]" />
+            <span className="orbit-ring orbit-ring-2 absolute left-1/2 top-1/2 aspect-square w-[62%] rounded-full border-2 border-[rgba(36,107,253,0.4)]" />
+          </div>
+          <div className="iso-grid absolute inset-x-0 top-0 h-[300px]" aria-hidden="true" />
+          <div className="relative text-center">
+            <p className="kyva-rise inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--accent)] shadow-[0_6px_18px_rgba(16,24,32,0.08)]">
+              <Sparkles size={13} aria-hidden="true" /> {t("pros.kicker")}
+            </p>
+            <h1 id="pros-h" className="kyva-rise mt-5" style={{ animationDelay: "60ms" }}>
+              <span className="font-display block text-[44px] uppercase leading-[0.98] text-[var(--text)] sm:text-[72px] lg:text-[84px]">
+                {t("explore.prosTitle")}
+              </span>
+              <span className="serif-accent mt-1 block text-[22px] leading-tight text-[var(--dim)] sm:text-[30px]">
+                {t("pros.accent")}
+              </span>
+            </h1>
+            <p className="kyva-rise mx-auto mt-4 max-w-xl text-[15px] font-medium leading-relaxed text-[var(--dim)]" style={{ animationDelay: "120ms" }}>
+              {t("explore.prosSub")}
+            </p>
+            {boot.data && boot.data.featured.length > 0 && (
+              <div className="kyva-rise mt-6 flex flex-col items-center gap-3" style={{ animationDelay: "180ms" }}>
+                <div className="flex items-center">
+                  {boot.data.featured.slice(0, 6).map((p, i) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => shell.go({ name: "professional", profileId: p.id })}
+                      aria-label={`${p.businessName || p.ownerName} — ${p.category}`}
+                      className={`relative rounded-full ring-[3px] ring-[var(--bg)] transition duration-300 hover:z-10 hover:scale-110 ${i > 0 ? "-ml-3" : ""}`}
+                      style={{ zIndex: 6 - i }}
+                    >
+                      <Avatar name={p.businessName || p.ownerName} size={44} src={p.avatarUrl} />
+                      {p.credentialsReviewed && (
+                        <span className="absolute -bottom-0.5 -right-0.5 grid h-4.5 w-4.5 place-items-center rounded-full bg-[var(--green)] text-white ring-2 ring-[var(--bg)]" aria-hidden="true">
+                          <BadgeCheck size={11} aria-hidden="true" />
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+                <p className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-xs font-bold text-[var(--dim)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldCheck size={14} className="text-[var(--green)]" aria-hidden="true" />
+                    <CountUp value={boot.data.counts.verified} /> {t("hero.verifiedIds")}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="relative flex h-2 w-2" aria-hidden="true">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
+                    </span>
+                    <CountUp value={boot.data.counts.requests} /> {t("hero.openRequests")}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Check size={14} className="text-[var(--accent)]" aria-hidden="true" />
+                    <CountUp value={boot.data.counts.completedContracts} /> {t("hero.completed")}
+                  </span>
+                </p>
+              </div>
+            )}
+            <ul className="kyva-rise relative mt-6 flex flex-wrap items-center justify-center gap-x-7 gap-y-2.5" style={{ animationDelay: "240ms" }}>
+              <li className="flex items-center gap-2 text-xs font-bold text-[var(--dim)]">
+                <ShieldCheck size={15} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> {t("hero.trustCedula")}
+              </li>
+              <li className="flex items-center gap-2 text-xs font-bold text-[var(--dim)]">
+                <Zap size={15} className="shrink-0 text-[var(--accent)]" aria-hidden="true" /> {t("hero.trustNoCredits")}
+              </li>
+              <li className="flex items-center gap-2 text-xs font-bold text-[var(--dim)]">
+                <Lock size={15} className="shrink-0 text-[var(--accent)]" aria-hidden="true" /> {t("hero.trustNoDataSale")}
+              </li>
+            </ul>
+          </div>
+        </section>
+      ) : (
+        /* EXPLORE intro — one short paragraph that says what this
+           section is before the results begin. */
+        <p className="kyva-rise max-w-2xl pb-1 pt-6 text-[15px] font-medium leading-relaxed text-[var(--dim)]">
+          {t("explore.intro")}
+        </p>
       )}
       <div className="explore-sticky sticky top-[var(--kyva-header-h,57px)] z-30 -mx-4 px-4 pb-4 pt-4">
         <div className="relative">
@@ -2193,9 +2302,9 @@ export function Plans({ shell }: { shell: Shell }) {
     <div className="mx-auto max-w-6xl px-4 pb-10 pt-6 sm:pt-8">
       {/* PLANS HERO — a navy stage with the same visual language as the
           home hero and AI MATCH: breathing orbit glow, a rotating conic
-          sheen, blur-in display type, floating glass proof chips over
-          the 3D phone render, and a live benefits ticker along the
-          bottom edge. */}
+          sheen, blur-in display type, the two real membership passes
+          floating over the stage with the animated 95 / 5 split bar,
+          and a live benefits ticker along the bottom edge. */}
       <section aria-labelledby="plans-h" className="clip-x relative overflow-hidden rounded-[36px] text-white shadow-[0_36px_80px_rgba(9,13,25,0.45)]" style={{ background: "linear-gradient(135deg, #0a1120 0%, var(--navy) 46%, #1d4e79 100%)" }}>
         <span aria-hidden="true" className="plans-sheen pointer-events-none absolute -right-44 -top-44 h-[500px] w-[500px] rounded-full opacity-25" style={{ background: "conic-gradient(from 0deg, transparent 0deg, rgba(67,132,255,0.55) 40deg, transparent 95deg, rgba(32,164,122,0.45) 200deg, transparent 265deg)" }} />
         <span aria-hidden="true" className="orbit-glow pointer-events-none absolute -bottom-[55%] left-[4%] h-[560px] w-[560px] rounded-full" style={{ background: "radial-gradient(circle, rgba(36,107,253,0.5), rgba(36,107,253,0.12) 55%, transparent 70%)" }} />
@@ -2231,22 +2340,52 @@ export function Plans({ shell }: { shell: Shell }) {
               Explorar el marketplace y publicar solicitudes siempre es gratis.
             </p>
           </div>
-          <div className="relative">
-            <img
-              src={phone3d}
-              alt="Render 3D de un teléfono con la app de KYVA y paneles de cristal de chat, pago y verificación flotando alrededor"
-              className="kenburns h-56 w-full rounded-[28px] object-cover shadow-[0_30px_60px_rgba(0,0,0,0.45)] ring-1 ring-white/20 sm:h-64 lg:h-80"
-              loading="lazy"
-            />
-            <span className="glass-dark kyva-float absolute -left-2 top-4 inline-flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-extrabold sm:left-4" aria-hidden="true">
-              <MessageCircle size={15} className="text-[#3ddc97]" /> KYVA CONNECT en vivo
-            </span>
-            <span className="glass-dark kyva-float absolute -right-2 top-1/3 inline-flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-extrabold sm:right-4" style={{ animationDelay: "1.4s" }} aria-hidden="true">
-              <ShieldCheck size={15} className="text-[#7fb0ff]" /> KYVA VERIFIED
-            </span>
-            <span className="glass-dark kyva-float absolute bottom-4 left-4 inline-flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-extrabold" style={{ animationDelay: "2.6s" }} aria-hidden="true">
-              <CreditCard size={15} className="text-[#ffd479]" /> KYVA PAY · 95% al profesional
-            </span>
+          {/* No stock render here anymore: the visual IS the offer —
+              the two real membership passes, floating at a slight tilt
+              over the stage, and beneath them the animated 95 / 5 split
+              bar that shows where every paid contract's money goes.
+              Everything on the passes is the real plan content. */}
+          <div className="relative mx-auto w-full max-w-md lg:max-w-none">
+            <div className="glass-dark kyva-float ml-auto w-[88%] rotate-[2.5deg] rounded-[26px] p-5 pb-12 shadow-[0_26px_50px_rgba(0,0,0,0.4)]" style={{ animationDelay: "1.2s" }}>
+              <p className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-extrabold tracking-[0.22em] text-[#7fb0ff]">KYVA PROFESSIONAL</span>
+                <span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-extrabold text-white/80">Para ofrecer</span>
+              </p>
+              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(50)} <span className="text-xs font-bold text-white/55">MXN / mes</span></p>
+              <ul className="mt-3.5 space-y-1.5 text-xs font-semibold text-white/80">
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Perfil y servicios en el marketplace</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Recibes el 95% de cada contratación</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Reputación verificable, sin créditos por propuesta</li>
+              </ul>
+            </div>
+            <div className="glass-dark kyva-float relative z-10 -mt-7 w-[88%] -rotate-[1.5deg] rounded-[26px] p-5 shadow-[0_30px_60px_rgba(0,0,0,0.5)] ring-1 ring-white/25">
+              <p className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-extrabold tracking-[0.22em] text-[#3ddc97]">KYVA CLIENT</span>
+                <span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-extrabold text-white/80">Para contratar</span>
+              </p>
+              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(50)} <span className="text-xs font-bold text-white/55">MXN / mes</span></p>
+              <ul className="mt-3.5 space-y-1.5 text-xs font-semibold text-white/80">
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Publica solicitudes gratis y compara propuestas</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Chat privado KYVA CONNECT, cifrado de extremo a extremo</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Pagos con KYVA PAY y comprobante de todo</li>
+              </ul>
+            </div>
+            <div className="glass-dark relative z-10 mt-5 rounded-[26px] p-5">
+              <p className="flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.18em] text-white/70">
+                <Scale size={14} className="text-[#ffd479]" aria-hidden="true" /> Así se reparte cada contratación pagada
+              </p>
+              <div className="mt-3 flex h-4 gap-[3px] overflow-hidden rounded-full" role="img" aria-label="De cada contratación pagada, el 95% es para el profesional y el 5% es la comisión de KYVA">
+                <span className="split-pro block h-full rounded-full bg-[#20a47a]" />
+                <span className="split-kyva block h-full rounded-full bg-[#4384ff]" />
+              </div>
+              <div className="mt-2.5 flex items-start justify-between gap-3 text-xs font-bold">
+                <span className="text-[#7fe3c3]">95% · el profesional</span>
+                <span className="text-right text-[#9fc2ff]">5% · KYVA</span>
+              </div>
+              <p className="mt-2 text-[11px] font-medium leading-relaxed text-white/50">
+                Sin cargos ocultos: el desglose completo se muestra antes de pagar, y la comisión solo se conserva en contrataciones completadas.
+              </p>
+            </div>
           </div>
         </div>
         <div className="plans-ticker relative overflow-hidden border-t border-white/10 py-3" aria-hidden="true">

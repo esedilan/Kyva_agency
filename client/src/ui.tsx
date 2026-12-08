@@ -554,8 +554,12 @@ export function CountUp({ value, className = "" }: { value: number; className?: 
       }
       const t0 = performance.now();
       const dur = 1100;
-      const tick = (t: number) => {
-        const p = Math.min(1, (t - t0) / dur);
+      const tick = () => {
+        // Elapsed is read from performance.now() itself, never from the
+        // rAF callback timestamp: in virtual-clock capture environments
+        // (and on first-frame skew in real browsers) that timestamp can
+        // lag far behind, which used to paint huge negative counters.
+        const p = Math.min(1, Math.max(0, (performance.now() - t0) / dur));
         setDisplay(Math.round(value * (1 - Math.pow(1 - p, 3))));
         if (p < 1) raf = requestAnimationFrame(tick);
       };
