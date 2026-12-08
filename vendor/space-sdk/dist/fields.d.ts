@@ -1,4 +1,4 @@
-import { type RequestFields } from "./client/field-props.js";
+import { type RequestFields } from "./client/field-props";
 type ActionRequestFields<A> = A extends {
     request: {
         shape: infer Shape;

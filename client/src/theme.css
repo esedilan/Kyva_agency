@@ -41,6 +41,7 @@
   --faint: #9aa1ad;
   --border: #e5e7eb;
   --accent: #246bfd;
+  --on-accent: #ffffff;
   --accent-strong: #163b5c;
   --accent-soft: #e8effe;
   --navy: #101820;
@@ -75,6 +76,7 @@
   --faint: #79828f;
   --border: #2a303b;
   --accent: #4384ff;
+  --on-accent: #0a1428;
   --accent-strong: #a9c6ff;
   --accent-soft: #16294d;
   --green-soft: #12362a;

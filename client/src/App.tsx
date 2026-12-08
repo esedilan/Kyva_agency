@@ -18,11 +18,11 @@ import { Avatar, Logo, fmtDate, type SessionUser } from "./ui";
 import { getLang, setLang as setLangModule, t, type Lang, type ThemePref } from "./i18n";
 import { LanguageToggle, ThemeToggle, applyTheme, loadThemePref } from "./appearance";
 import {
-AdminLogin, Explore, Help, Landing, Login, Plans, ProfessionalPage, Register,
+AdminLogin, Explore, ForgotPassword, GuaranteePage, Help, Landing, Login, Plans, ProfessionalPage, Register,
 RequestDetail, RequestsBoard, SupportPage,
 } from "./views-public";
 import {
-Account, Admin, Bookings, Chat, Checkout, Contracts, Dashboard, Favorites,
+Account, Accounting, Admin, Bookings, Chat, Checkout, Contracts, Dashboard, Favorites,
 Membership, MyPayments, Notifications, ProfileEdit, PublishRequest,
 Verification, WalletView,
 } from "./views-app";
@@ -662,6 +662,8 @@ export function App() {
       contracts: t("menu.contracts"),
       bookings: t("menu.bookings"),
       wallet: t("menu.wallet"),
+      accounting: t("menu.accounting"),
+      guarantee: t("nav.guarantee"),
       favorites: t("menu.favorites"),
       payments: t("menu.payments"),
       membership: t("menu.membership"),
@@ -897,6 +899,7 @@ export function App() {
                               { label: t("menu.favorites"), Icon: Heart, r: { name: "favorites" } as Route },
                               { label: t("menu.payments"), Icon: FileText, r: { name: "payments" } as Route },
                               { label: t("menu.wallet"), Icon: Wallet, r: { name: "wallet" } as Route },
+                              { label: t("menu.accounting"), Icon: FileText, r: { name: "accounting" } as Route },
                               { label: t("menu.profile"), Icon: User, r: { name: "profileEdit" } as Route },
                               { label: t("menu.membership"), Icon: ShieldCheck, r: { name: "membership" } as Route },
                               { label: t("menu.verified"), Icon: ShieldCheck, r: { name: "verification" } as Route },
@@ -966,8 +969,10 @@ export function App() {
         {route.name === "request" && <RequestDetail shell={shell} requestId={route.requestId} />}
         {route.name === "plans" && <Plans shell={shell} />}
         {route.name === "support" && <SupportPage shell={shell} />}
+        {route.name === "guarantee" && <GuaranteePage shell={shell} />}
         {route.name === "help" && <Help shell={shell} />}
         {route.name === "login" && <Login shell={shell} />}
+        {route.name === "forgot" && <ForgotPassword shell={shell} />}
         {route.name === "register" && <Register shell={shell} />}
         {route.name === "publish" && <PublishRequest shell={shell} />}
         {route.name === "dashboard" && (user ? <Dashboard shell={shell} /> : <Login shell={shell} />)}
@@ -976,6 +981,7 @@ export function App() {
         {route.name === "bookings" && (user ? <Bookings shell={shell} /> : <Login shell={shell} />)}
         {route.name === "payments" && (user ? <MyPayments shell={shell} /> : <Login shell={shell} />)}
         {route.name === "wallet" && (user ? <WalletView shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "accounting" && (user ? <Accounting shell={shell} /> : <Login shell={shell} />)}
         {route.name === "favorites" && (user ? <Favorites shell={shell} /> : <Login shell={shell} />)}
         {route.name === "notifications" && (user ? <Notifications shell={shell} /> : <Login shell={shell} />)}
         {route.name === "membership" && (user ? <Membership shell={shell} /> : <Login shell={shell} />)}
@@ -1006,6 +1012,7 @@ export function App() {
           <nav aria-label={t("footer.trust")}>
             <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-white/50">{t("footer.trust")}</p>
             <ul className="mt-3 space-y-2 text-sm font-semibold">
+              <li><button type="button" onClick={() => go({ name: "guarantee" })} className="py-1 text-white/80 hover:text-white">{t("nav.guarantee")}</button></li>
               <li><button type="button" onClick={() => go({ name: "support" })} className="py-1 text-white/80 hover:text-white">{t("footer.support")}</button></li>
               <li><button type="button" onClick={() => go({ name: "verification" })} className="py-1 text-white/80 hover:text-white">{t("footer.verified")}</button></li>
               <li><button type="button" onClick={() => go({ name: "help" })} className="py-1 text-white/80 hover:text-white">{t("footer.payHelp")}</button></li>

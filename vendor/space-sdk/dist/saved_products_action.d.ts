@@ -1,5 +1,5 @@
-import { type SavedProductLists } from "./saved_product_lists.js";
-import { z, type PortableCtx } from "./server-contract.js";
+import { type SavedProductLists } from "./saved_product_lists";
+import { z, type PortableCtx } from "./server-contract";
 declare const savedProductsMessagesSchema: z.ZodObject<{
     currentPrice: z.ZodString;
     lastCheckedPrice: z.ZodString;
@@ -61,7 +61,7 @@ export interface SavedProductsActionCtx extends PortableCtx {
     invalidateQueries(): void;
 }
 /** Builds `savedProductsAction` for one runtime's `Ctx`. */
-export declare function savedProductsActionFor<TCtx extends SavedProductsActionCtx>(): (options: SavedProductsActionOptions) => import("./server-contract.js").ActionDefinition<TCtx, z.ZodObject<{}, z.core.$strict>, z.ZodObject<{
+export declare function savedProductsActionFor<TCtx extends SavedProductsActionCtx>(): (options: SavedProductsActionOptions) => import("./server-contract").ActionDefinition<TCtx, z.ZodObject<{}, z.core.$strict>, z.ZodObject<{
     lists: z.ZodArray<z.ZodObject<{
         list: z.ZodString;
         missing: z.ZodBoolean;

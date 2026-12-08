@@ -66,6 +66,12 @@ export const users = sqliteTable("users", {
   // KYVA WALLET client balance in MXN: credited from deposits net of the
   // 2% deposit fee. Informational ledger balance in test mode.
   walletBalanceMxn: integer("wallet_balance_mxn").notNull().default(0),
+  // Referral program: every account owns a shareable code; accounts that
+  // registered with someone else's code point back at their referrer.
+  // Rewards are real wallet money (see the referrals table), never
+  // expiring credits.
+  referralCode: text("referral_code").notNull().default(""),
+  referredById: integer("referred_by_id"),
   // Forced password setup: true while the account has NO usable password
   // (its stored hash is a locked sentinel that verifies nothing). The
   // KYVA ADMIN account ships in this state — there is no default admin
@@ -126,6 +132,10 @@ export const profiles = sqliteTable("profiles", {
   bannerBlobKey: text("banner_blob_key").notNull().default(""),
   // KYVA VIP: granted only by KYVA ADMIN to service providers.
   isVip: integer("is_vip", { mode: "boolean" }).notNull().default(false),
+  // KYVA PRO: curated by KYVA ADMIN on top of the triple verification
+  // (cédula + skill test + real performance). VIP is a separate,
+  // admin-granted distinction and never implies PRO.
+  isPro: integer("is_pro", { mode: "boolean" }).notNull().default(false),
   identityVerified: integer("identity_verified", { mode: "boolean" })
     .notNull()
     .default(false),
@@ -145,6 +155,13 @@ export const services = sqliteTable("services", {
   description: text("description").notNull().default(""),
   price: integer("price").notNull().default(0), // MXN
   deliveryTime: text("delivery_time").notNull().default(""),
+  // Tiered packages (Básico / Estándar / Premium…) and paid extras
+  // (entrega rápida, revisiones extra, archivos fuente…), stored as
+  // JSON arrays written by the professional: tiers are
+  // [{name, price, deliveryTime, features}], extras [{name, price}].
+  // Empty string = the service only has its base price.
+  tiers: text("tiers").notNull().default(""),
+  extras: text("extras").notNull().default(""),
   active: integer("active", { mode: "boolean" }).notNull().default(true),
   createdAt: ts("created_at"),
 });
@@ -279,6 +296,34 @@ export const contracts = sqliteTable("contracts", {
   // refund request is rejected, so a rejected refund never corrupts the
   // contract's lifecycle. Empty outside the refund flow.
   refundFromStatus: text("refund_from_status").notNull().default(""),
+  // KYVA ESCROW (pago protegido por hitos), double track decided at
+  // payment time: `immediate` — a professional with a verified track
+  // record (cédula comprobada + completed contracts, or a completed
+  // contract with this same client) keeps the guaranteed instant 95%
+  // settlement; `escrow` — a new relationship: the settlement is born
+  // `held` and is released when the client approves the delivery, or
+  // automatically 48 h after delivery without a client response.
+  paymentMode: text("payment_mode", { enum: ["immediate", "escrow"] })
+    .notNull()
+    .default("immediate"),
+  escrowStatus: text("escrow_status", {
+    enum: ["none", "held", "released", "auto_released"],
+  })
+    .notNull()
+    .default("none"),
+  // When the professional marked the contract delivered (escrow's 48 h
+  // auto-release clock starts here). Null until delivery.
+  deliveredAt: integer("delivered_at", { mode: "timestamp_ms" }),
+  // One-click contract clauses chosen free at creation: an NDA and the
+  // assignment of intellectual property to the client upon payment.
+  includeNda: integer("include_nda", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  ipTransfer: integer("ip_transfer", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  // Set when this contract is one monthly charge of a recurring plan.
+  recurringPlanId: integer("recurring_plan_id"),
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });
@@ -309,6 +354,11 @@ export const payments = sqliteTable("payments", {
   // professional; subscriptions → 100% to KYVA (commission = full amount).
   commissionMxn: integer("commission_mxn").notNull().default(0),
   proNetMxn: integer("pro_net_mxn").notNull().default(0),
+  // Referral discount applied to this charge (MXN): the invited client
+  // pays amount − discount on their first hire; KYVA funds the
+  // difference out of its own side, so the professional's 95% net and
+  // the agreed price never shrink. 0 on every non-referral payment.
+  referralDiscountMxn: integer("referral_discount_mxn").notNull().default(0),
   createdAt: ts("created_at"),
 });
 
@@ -340,7 +390,11 @@ export const payouts = sqliteTable("payouts", {
   grossMxn: integer("gross_mxn").notNull(), // full contract amount paid
   commissionMxn: integer("commission_mxn").notNull().default(0), // KYVA 5%
   netMxn: integer("net_mxn").notNull().default(0), // professional 95% — the guaranteed amount
-  status: text("status", { enum: ["guaranteed", "reversed"] })
+  // `held` is the KYVA ESCROW state: the obligation exists and is
+  // folio-bearing from payment, but it only becomes `guaranteed`
+  // (payable) when the client approves the delivery or the 48 h
+  // auto-release fires. `reversed` remains refund-only.
+  status: text("status", { enum: ["guaranteed", "held", "reversed"] })
     .notNull()
     .default("guaranteed"),
   reference: text("reference").notNull(), // settlement folio (KYVA-LIQ-…)
@@ -623,5 +677,134 @@ export const abuseEvents = sqliteTable("abuse_events", {
 export const appSettings = sqliteTable("app_settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull().default(""),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- Password recovery ("¿Se te olvidó la contraseña?") ----------
+// One row per reset request. The flow is support-assisted because KYVA
+// has no automated outbound email channel: the user registers a request
+// (status `pending`), KYVA ADMIN verifies the person's identity through
+// the account's contact channel and issues a personal 6-digit code —
+// only its SHA-256 hash is stored here, with a 30-minute expiry — and
+// the user redeems it once with a new password that must pass the same
+// policy as registration. `attempts` counts failed redemptions; at 5
+// the request is cancelled. Admin accounts never appear here: the
+// administrator's only door is the /admin activation flow.
+
+export const passwordResets = sqliteTable("password_resets", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  // SHA-256 hex of the 6-digit code; empty until KYVA ADMIN issues one.
+  codeHash: text("code_hash").notNull().default(""),
+  // When the issued code stops working (issue time + 30 minutes).
+  codeExpiresAt: integer("code_expires_at", { mode: "timestamp_ms" }),
+  attempts: integer("attempts").notNull().default(0),
+  status: text("status", {
+    enum: ["pending", "code_issued", "completed", "cancelled"],
+  })
+    .notNull()
+    .default("pending"),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- Skill tests (pruebas de habilidad) + triple verification ----------
+// One graded attempt per row. The questions live server-side; the
+// client only ever receives the questions WITHOUT the correct answers,
+// and grading happens in the submit action. A professional's visible
+// level derives from three independent proofs: cédula profesional
+// comprobada (verifications + profiles.credentials_reviewed), a passed
+// skill test in their category (this table) and real performance
+// (completed contracts + ratings from the contracts/reviews tables).
+// KYVA PRO adds profiles.is_pro, curated by KYVA ADMIN.
+
+export const skillTests = sqliteTable("skill_tests", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  category: text("category").notNull(),
+  score: integer("score").notNull().default(0), // 0–100
+  passed: integer("passed", { mode: "boolean" }).notNull().default(false),
+  createdAt: ts("created_at"),
+});
+
+// ---------- Referral program (dinero real en wallet) ----------
+// One row per invited account. When the invited user COMPLETES their
+// first hire, both sides are credited real money in their KYVA WALLET
+// balance (users.wallet_balance_mxn) — not expiring credits — and the
+// invited user also gets a one-time discount on that first hire,
+// funded by KYVA (see payments.referral_discount_mxn).
+
+export const referrals = sqliteTable("referrals", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  referrerId: integer("referrer_id")
+    .notNull()
+    .references(() => users.id),
+  referredId: integer("referred_id")
+    .notNull()
+    .unique()
+    .references(() => users.id),
+  status: text("status", { enum: ["invited", "rewarded"] })
+    .notNull()
+    .default("invited"),
+  // The invited user's one-time first-hire discount: true once spent.
+  discountUsed: integer("discount_used", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  rewardMxn: integer("reward_mxn").notNull().default(0), // credited to EACH side
+  rewardedAt: integer("rewarded_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+});
+
+// ---------- Saved searches & demand alerts ----------
+// A professional saves demand searches (kind=demand: open requests in
+// their specialty/city) and a client saves supply searches
+// (kind=supply: new professionals). Matches are computed from real
+// rows; matching events also raise notifications.
+
+export const savedSearches = sqliteTable("saved_searches", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  kind: text("kind", { enum: ["demand", "supply"] }).notNull(),
+  query: text("query").notNull().default(""),
+  category: text("category").notNull().default(""),
+  location: text("location").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+// ---------- Recurring plans (contratos recurrentes) ----------
+// A monthly plan with one professional (e.g. 4 sessions a month,
+// monthly maintenance). Creation charges the first month immediately
+// through the same KYVA PAY settlement flow as any contract; each due
+// charge creates its own contract + payment + settlement, and
+// cancelling is one step that stops every future charge (the current
+// paid month is never clawed back).
+
+export const recurringPlans = sqliteTable("recurring_plans", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  clientId: integer("client_id")
+    .notNull()
+    .references(() => users.id),
+  professionalId: integer("professional_id")
+    .notNull()
+    .references(() => users.id),
+  title: text("title").notNull(),
+  detail: text("detail").notNull().default(""), // e.g. "4 sesiones al mes"
+  amountMxn: integer("amount_mxn").notNull(),
+  method: text("method", { enum: ["card", "spei"] })
+    .notNull()
+    .default("card"),
+  status: text("status", { enum: ["active", "cancelled"] })
+    .notNull()
+    .default("active"),
+  nextChargeAt: integer("next_charge_at", { mode: "timestamp_ms" }).notNull(),
+  lastChargeAt: integer("last_charge_at", { mode: "timestamp_ms" }),
+  chargesCount: integer("charges_count").notNull().default(0),
+  createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });

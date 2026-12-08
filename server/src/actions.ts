@@ -205,6 +205,13 @@ async function sha256Hex(text: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** CSPRNG 6-digit recovery code (leading zeros kept). */
+function randomSixDigitCode(): string {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return String((buf[0] ?? 0) % 1_000_000).padStart(6, "0");
+}
+
 // ---------- account-state guard ----------
 // getSession already drops suspended accounts, but a suspended user
 // who kept their account id could still call write actions directly.
@@ -250,6 +257,383 @@ function splitServicePayment(amount: number): { commission: number; proNet: numb
 // Clients can fund their KYVA WALLET; every deposit carries a transparent
 // 2% deposit fee for KYVA and the net lands in the wallet balance.
 const WALLET_DEPOSIT_FEE_RATE = 0.02;
+
+// ---------- KYVA ESCROW + referrals + shared settlement ----------
+// One settlement path for every contract charge (checkout, recurring
+// plans): the payment row, the professional's settlement row and the
+// contract state are always written together, with the escrow double
+// track decided from real history at charge time.
+
+const ESCROW_AUTO_RELEASE_MS = 48 * 3600_000;
+const REFERRAL_REWARD_MXN = 100; // credited to EACH side, real wallet money
+const REFERRAL_DISCOUNT_MXN = 100; // invited user's first-hire discount
+
+type ContractRow = typeof schema.contracts.$inferSelect;
+
+const moneyFmt = (n: number) => `$${n.toLocaleString("es-MX")} MXN`;
+
+/** Credits real money to a user's KYVA WALLET balance. */
+async function creditWallet(db: Db, userId: number, amount: number): Promise<number> {
+  const rows = await db.select().from(schema.users).where(eq(schema.users.id, userId)).limit(1);
+  const balance = (rows[0]?.walletBalanceMxn ?? 0) + amount;
+  await db.update(schema.users).set({ walletBalanceMxn: balance }).where(eq(schema.users.id, userId));
+  return balance;
+}
+
+/**
+ * Escrow track decision, from real rows only: the IMMEDIATE track
+ * (settlement born guaranteed, as KYVA has always done) applies when
+ * the professional has a verified track record — cédula profesional
+ * comprobada AND at least one completed contract — or when this exact
+ * client–professional pair already completed a contract together.
+ * Every new relationship starts on the ESCROW track.
+ */
+async function isImmediateTrack(db: Db, clientId: number, professionalId: number): Promise<boolean> {
+  const pair = await db
+    .select({ id: schema.contracts.id })
+    .from(schema.contracts)
+    .where(
+      and(
+        eq(schema.contracts.clientId, clientId),
+        eq(schema.contracts.professionalId, professionalId),
+        eq(schema.contracts.status, "completed"),
+      ),
+    )
+    .limit(1);
+  if (pair.length > 0) return true;
+  const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, professionalId)).limit(1);
+  if (!prof[0]?.credentialsReviewed) return false;
+  return (await completedContractsCount(db, professionalId)) >= 1;
+}
+
+/**
+ * The shared KYVA PAY settlement: records the payment (with the
+ * referral discount when the payer is an invited user on their first
+ * hire — KYVA funds it, the professional's 95% is computed on the full
+ * agreed amount), creates the professional's settlement (guaranteed on
+ * the immediate track, held on the escrow track), moves the contract
+ * to `paid` and notifies both parties with the full breakdown.
+ */
+async function settleContractPayment(
+  db: Db,
+  contract: ContractRow,
+  payerId: number,
+  method: "card" | "spei",
+): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutId: number; payoutReference: string; mode: "immediate" | "escrow"; discountApplied: number }> {
+  const immediate = await isImmediateTrack(db, contract.clientId, contract.professionalId);
+  const mode: "immediate" | "escrow" = immediate ? "immediate" : "escrow";
+  const { commission, proNet } = splitServicePayment(contract.amount);
+  // Referral discount: an invited user who has not spent it yet gets
+  // REFERRAL_DISCOUNT_MXN off this first hire. KYVA funds the discount:
+  // the payment row records the full agreed amount and the discount
+  // separately, so the split and the professional's net never shrink.
+  let discountApplied = 0;
+  let referralRow: typeof schema.referrals.$inferSelect | undefined;
+  const refRows = await db.select().from(schema.referrals).where(eq(schema.referrals.referredId, payerId)).limit(1);
+  if (refRows[0] && !refRows[0].discountUsed && contract.amount > REFERRAL_DISCOUNT_MXN) {
+    discountApplied = REFERRAL_DISCOUNT_MXN;
+    referralRow = refRows[0];
+  }
+  const reference = ref("KYVA-PAY");
+  const [pay] = await db
+    .insert(schema.payments)
+    .values({
+      userId: payerId,
+      counterpartyId: contract.professionalId,
+      kind: "service",
+      contractId: contract.id,
+      amount: contract.amount,
+      method,
+      status: "confirmed_test",
+      reference,
+      commissionMxn: commission,
+      proNetMxn: proNet,
+      referralDiscountMxn: discountApplied,
+    })
+    .returning({ id: schema.payments.id });
+  if (referralRow) {
+    await db.update(schema.referrals).set({ discountUsed: true }).where(eq(schema.referrals.id, referralRow.id));
+  }
+  const payoutReference = ref("KYVA-LIQ");
+  const [payout] = await db
+    .insert(schema.payouts)
+    .values({
+      paymentId: pay!.id,
+      professionalId: contract.professionalId,
+      contractId: contract.id,
+      grossMxn: contract.amount,
+      commissionMxn: commission,
+      netMxn: proNet,
+      status: mode === "immediate" ? "guaranteed" : "held",
+      reference: payoutReference,
+    })
+    .returning({ id: schema.payouts.id });
+  await db
+    .update(schema.contracts)
+    .set({
+      status: "paid",
+      paymentMode: mode,
+      escrowStatus: mode === "immediate" ? "none" : "held",
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.contracts.id, contract.id));
+  if (mode === "immediate") {
+    await notify(db, contract.professionalId, "payment", `Pago confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Puedes verla en KYVA WALLET.`);
+    await notify(db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`);
+  } else {
+    await notify(db, contract.professionalId, "payment", `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.`);
+    await notify(db, payerId, "payment", `Pago protegido registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`);
+  }
+  return { paymentId: pay!.id, reference, commission, proNet, payoutId: payout!.id, payoutReference, mode, discountApplied };
+}
+
+/** Releases a held escrow settlement to the professional (idempotent). */
+async function releaseEscrow(db: Db, contract: ContractRow, auto: boolean): Promise<boolean> {
+  if (contract.escrowStatus !== "held") return false;
+  const pay = (
+    await db
+      .select()
+      .from(schema.payments)
+      .where(and(eq(schema.payments.contractId, contract.id), eq(schema.payments.status, "confirmed_test")))
+      .limit(1)
+  )[0];
+  if (!pay) return false;
+  await db
+    .update(schema.payouts)
+    .set({ status: "guaranteed", updatedAt: new Date() })
+    .where(and(eq(schema.payouts.paymentId, pay.id), eq(schema.payouts.status, "held")));
+  await db
+    .update(schema.contracts)
+    .set({ escrowStatus: auto ? "auto_released" : "released", updatedAt: new Date() })
+    .where(eq(schema.contracts.id, contract.id));
+  const net = pay.proNetMxn > 0 ? pay.proNetMxn : splitServicePayment(pay.amount).proNet;
+  await notify(db, contract.professionalId, "payment", auto
+    ? `KYVA ESCROW liberó tu liquidación de “${contract.title}”: pasaron 48 horas desde la entrega sin respuesta del cliente, así que tu neto de ${moneyFmt(net)} (95%) quedó GARANTIZADO a tu nombre.`
+    : `El cliente aprobó la entrega de “${contract.title}”: tu liquidación retenida de ${moneyFmt(net)} (95%) quedó GARANTIZADA a tu nombre en KYVA WALLET.`);
+  await notify(db, contract.clientId, "payment", auto
+    ? `KYVA ESCROW liberó automáticamente el pago de “${contract.title}” al cumplirse 48 horas desde la entrega sin tu respuesta. Si algo salió mal, aún puedes abrir una disputa en KYVA RESOLVE.`
+    : `Liberaste el pago protegido de “${contract.title}”: el profesional ya tiene garantizado su 95% (${moneyFmt(net)}).`);
+  return true;
+}
+
+/**
+ * Fires every due escrow auto-release (delivery + 48 h without a
+ * client response). Runs lazily at the top of the reads that show
+ * escrow state, so the release is real without a background daemon.
+ */
+async function processEscrowAutoReleases(db: Db): Promise<void> {
+  const held = await db
+    .select()
+    .from(schema.contracts)
+    .where(and(eq(schema.contracts.escrowStatus, "held"), eq(schema.contracts.status, "delivered")));
+  const now = Date.now();
+  for (const c of held) {
+    if (c.deliveredAt && now - c.deliveredAt.getTime() >= ESCROW_AUTO_RELEASE_MS) {
+      await releaseEscrow(db, c, true);
+    }
+  }
+}
+
+/**
+ * Referral reward: when an invited user completes their FIRST hire,
+ * both the referrer and the invited user are credited real money in
+ * their KYVA WALLET balance and notified. Runs once per referral row.
+ */
+async function maybeRewardReferral(db: Db, clientId: number): Promise<void> {
+  const rows = await db.select().from(schema.referrals).where(eq(schema.referrals.referredId, clientId)).limit(1);
+  const r = rows[0];
+  if (!r || r.status !== "invited") return;
+  const completed = await db
+    .select({ id: schema.contracts.id })
+    .from(schema.contracts)
+    .where(and(eq(schema.contracts.clientId, clientId), eq(schema.contracts.status, "completed")));
+  if (completed.length === 0) return;
+  await db
+    .update(schema.referrals)
+    .set({ status: "rewarded", rewardMxn: REFERRAL_REWARD_MXN, rewardedAt: new Date() })
+    .where(eq(schema.referrals.id, r.id));
+  await creditWallet(db, r.referrerId, REFERRAL_REWARD_MXN);
+  await creditWallet(db, clientId, REFERRAL_REWARD_MXN);
+  const guest = await db.select().from(schema.users).where(eq(schema.users.id, clientId)).limit(1);
+  await notify(db, r.referrerId, "referral", `¡Tu invitado ${guest[0]?.name ?? ""} completó su primera contratación en KYVA! Te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET (no son créditos: no vencen).`);
+  await notify(db, clientId, "referral", `Completaste tu primera contratación en KYVA: te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET por haber llegado con invitación. ¡Gracias por confiar en KYVA!`);
+}
+
+/** Generates the account's shareable referral code on first use. */
+async function ensureReferralCode(db: Db, userId: number): Promise<string> {
+  const rows = await db.select().from(schema.users).where(eq(schema.users.id, userId)).limit(1);
+  const u = rows[0];
+  if (!u) return "";
+  if (u.referralCode) return u.referralCode;
+  const code = `KYVA-${randomToken(3).toUpperCase()}`;
+  await db.update(schema.users).set({ referralCode: code }).where(eq(schema.users.id, userId));
+  return code;
+}
+
+// ---------- Saved searches: matching + alerts ----------
+
+type SavedSearchRow = typeof schema.savedSearches.$inferSelect;
+
+function savedSearchMatchesRequest(s: SavedSearchRow, r: typeof schema.requests.$inferSelect): boolean {
+  if (s.category && r.category !== s.category) return false;
+  if (s.location && !textMatches(r.location, s.location) && !textMatches(s.location, r.location)) return false;
+  if (s.query && !textMatches(`${r.title} ${r.description} ${r.specialty}`, s.query)) return false;
+  return true;
+}
+
+function savedSearchMatchesProfile(s: SavedSearchRow, p: ProfileRow): boolean {
+  if (s.category && p.category !== s.category) return false;
+  if (s.location && !textMatches(p.location, s.location) && !textMatches(s.location, p.location)) return false;
+  if (s.query && !textMatches(`${p.headline} ${p.specialties} ${p.businessName}`, s.query)) return false;
+  return true;
+}
+
+/** Notifies every user whose saved demand search matches a new request. */
+async function notifyDemandSearches(db: Db, request: typeof schema.requests.$inferSelect): Promise<void> {
+  const searches = await db.select().from(schema.savedSearches).where(eq(schema.savedSearches.kind, "demand"));
+  const notified = new Set<number>();
+  for (const s of searches) {
+    if (s.userId === request.clientId || notified.has(s.userId)) continue;
+    if (savedSearchMatchesRequest(s, request)) {
+      notified.add(s.userId);
+      await notify(db, s.userId, "search_alert", `Alerta de demanda: nueva solicitud que coincide con tu búsqueda guardada — “${request.title}” (${request.category}${request.location ? `, ${request.location}` : ""}).`);
+    }
+  }
+}
+
+// ---------- Skill tests: question bank (answers never leave the server) ----------
+// Five questions per marketplace category, written to check real
+// working knowledge of the trade. The client receives the questions
+// and options only; grading compares against `correct` here.
+
+interface SkillQuestion {
+  q: string;
+  options: string[];
+  correct: number;
+}
+
+const SKILL_TEST_BANK: Record<string, SkillQuestion[]> = {
+  "Legal": [
+    { q: "En México, ¿qué documento protege a un prestador de servicios si el cliente no paga?", options: ["Un recibo simple", "Un contrato de prestación de servicios firmado por ambas partes", "Un mensaje de WhatsApp", "Una factura sin firma"], correct: 1 },
+    { q: "¿Qué es la prescripción de una acción legal?", options: ["El plazo máximo para ejercer un derecho ante un juez", "Una receta médica legal", "El registro de una marca", "La firma de un notario"], correct: 0 },
+    { q: "Un cliente quiere demandar por incumplimiento de contrato. ¿Cuál es el primer paso profesional recomendado?", options: ["Publicar el caso en redes sociales", "Revisar el contrato, reunir evidencia y agotar la vía de conciliación o requerimiento formal", "Presentar la demanda sin revisar documentos", "Cobrar sin analizar el caso"], correct: 1 },
+    { q: "¿Qué autoridad expide la cédula profesional en México?", options: ["El SAT", "La Secretaría de Educación Pública, a través de la Dirección General de Profesiones", "El IMSS", "El gobierno municipal"], correct: 1 },
+    { q: "¿Cuál es la diferencia clave entre un contrato civil y uno mercantil?", options: ["El mercantil no necesita firma", "La naturaleza de las partes y del acto: el mercantil regula actos de comercio y comerciantes", "El civil siempre es verbal", "No hay ninguna diferencia"], correct: 1 },
+  ],
+  "Salud y psicología": [
+    { q: "Un paciente expresa ideación suicida activa durante la sesión. ¿Qué debe hacer el profesional?", options: ["Ignorarlo para no alarmar", "Evaluar el riesgo, activar el plan de seguridad y canalizar a servicios de emergencia si hay riesgo inminente", "Terminar la terapia de inmediato", "Compartirlo con la familia sin consentimiento siempre"], correct: 1 },
+    { q: "¿Qué protege el secreto profesional en psicología?", options: ["Solo el nombre del paciente", "Toda la información compartida en sesión, salvo excepciones legales como riesgo grave para el paciente o terceros", "Nada, todo puede compartirse", "Solo las notas escritas"], correct: 1 },
+    { q: "¿Cuál es la primera fase de una primera sesión terapéutica bien conducida?", options: ["Aplicar una técnica avanzada", "Encuadre: explicar el proceso, límites, confidencialidad y objetivos", "Diagnosticar en cinco minutos", "Cobrar y despedir"], correct: 1 },
+    { q: "¿Qué instrumento se usa comúnmente para tamizar síntomas de depresión?", options: ["El PHQ-9", "El termómetro clínico", "El test de Rorschach exclusivamente", "La escala de Glasgow"], correct: 0 },
+    { q: "¿Cuándo debe un psicólogo canalizar a un paciente con otro profesional?", options: ["Nunca", "Cuando el caso rebasa su competencia, formación o el paciente requiere atención especializada o médica", "Cuando el paciente paga poco", "Solo si el paciente lo pide dos veces"], correct: 1 },
+  ],
+  "Diseño": [
+    { q: "¿Qué formato es el adecuado para entregar un logotipo que se imprimirá en gran formato?", options: ["JPG a 72 dpi", "Vectorial (AI, EPS o SVG) en CMYK", "PNG con fondo", "GIF animado"], correct: 1 },
+    { q: "¿Qué es la jerarquía visual en una composición?", options: ["El orden de capas en Photoshop", "La organización de elementos para guiar la mirada según su importancia", "Usar muchos colores", "El tamaño del archivo"], correct: 1 },
+    { q: "¿Para qué sirve el espacio en blanco (espacio negativo) en diseño?", options: ["Es un error de maquetación", "Da respiro visual, agrupa elementos y mejora la legibilidad", "Para ahorrar tinta solamente", "Para rellenar huecos sin pensar"], correct: 1 },
+    { q: "Un cliente pide el archivo editable de un diseño. ¿Qué es lo profesional?", options: ["Negarse siempre", "Acordarlo desde la cotización: los archivos fuente se entregan si el paquete o el extra contratado los incluye", "Entregarlo gratis siempre sin acuerdo", "Borrar los archivos"], correct: 1 },
+    { q: "¿Qué resolución mínima se recomienda para una imagen impresa de calidad?", options: ["72 dpi", "150 dpi", "300 dpi", "96 dpi"], correct: 2 },
+  ],
+  "Tecnología": [
+    { q: "¿Qué hace HTTPS que no hace HTTP?", options: ["Carga más rápido siempre", "Cifra la comunicación entre el navegador y el servidor", "Elimina la necesidad de contraseñas", "Bloquea los virus"], correct: 1 },
+    { q: "Un sitio tarda mucho en cargar. ¿Cuál es una primera causa probable a revisar?", options: ["El color del logotipo", "Imágenes sin optimizar y scripts pesados que bloquean la carga", "El nombre de dominio", "La hora del día"], correct: 1 },
+    { q: "¿Qué es una copia de seguridad (backup) bien implementada?", options: ["Guardar todo en la misma computadora", "Copias periódicas, verificadas y al menos una fuera del equipo principal", "Un pantallazo de los archivos", "Confiar en que nunca fallará"], correct: 1 },
+    { q: "¿Qué significa que una página sea 'responsive'?", options: ["Que responde correos", "Que se adapta correctamente a pantallas de distintos tamaños", "Que carga en menos de un segundo", "Que tiene chat en vivo"], correct: 1 },
+    { q: "Antes de entregar un desarrollo a un cliente, ¿qué práctica es indispensable?", options: ["No probar nada para entregar rápido", "Pruebas en los flujos principales, revisión en móvil y escritorio y entrega de accesos documentados", "Borrar el código fuente", "Cambiar las contraseñas sin avisar"], correct: 1 },
+  ],
+  "Hogar y construcción": [
+    { q: "Antes de demoler un muro interior, ¿qué debe verificarse primero?", options: ["El color de la pintura", "Si es muro de carga y dónde pasan instalaciones eléctricas e hidráulicas", "La opinión de los vecinos", "Nada, se demuele directo"], correct: 1 },
+    { q: "¿Qué documento define alcances, materiales y tiempos de una remodelación?", options: ["Un presupuesto verbal", "El contrato o presupuesto firmado con catálogo de conceptos", "Una foto del lugar", "El recibo de la tienda"], correct: 1 },
+    { q: "¿Por qué se deja una junta de dilatación en pisos de gran formato?", options: ["Por estética solamente", "Para absorber movimientos por cambios de temperatura y evitar fisuras", "Para gastar menos pegamento", "No es necesaria nunca"], correct: 1 },
+    { q: "En una instalación de gas, ¿qué prueba se realiza antes de darla por terminada?", options: ["Ninguna", "Prueba de hermeticidad para detectar fugas", "Encender todos los aparatos a la vez", "Pintar la tubería"], correct: 1 },
+    { q: "¿Qué es un anticipo razonable y profesional al iniciar una obra?", options: ["El 100% antes de empezar", "Un porcentaje acordado por contrato (comúnmente 30–50%) contra firma y calendario de pagos por avance", "Nada, trabajar gratis hasta el final siempre", "Lo que el cliente quiera sin contrato"], correct: 1 },
+  ],
+  "Oficios técnicos": [
+    { q: "Antes de intervenir una instalación eléctrica, ¿cuál es la medida de seguridad básica?", options: ["Trabajar con las manos mojadas", "Cortar la energía desde el interruptor general y verificar ausencia de tensión", "Usar guantes de tela", "Avisar a los vecinos"], correct: 1 },
+    { q: "Una fuga de agua aparece tras la reparación. ¿Qué hace un técnico profesional?", options: ["Desaparecer", "Atender la garantía del trabajo, revisar la causa y corregirla", "Cobrar otra visita completa sin revisar", "Culpar al cliente sin diagnóstico"], correct: 1 },
+    { q: "¿Qué calibre de cable corresponde típicamente a un circuito de contactos en vivienda (México, 127 V)?", options: ["Calibre 22", "Calibre 12 AWG para contactos de uso general", "Calibre 18", "Cualquiera funciona igual"], correct: 1 },
+    { q: "¿Para qué sirve una válvula check en una instalación hidráulica?", options: ["Para decorar la tubería", "Para impedir el retorno del agua en sentido contrario", "Para aumentar la presión", "Para filtrar la arena"], correct: 1 },
+    { q: "¿Qué debe incluir un diagnóstico profesional antes de cotizar una reparación?", options: ["Solo el precio final", "La causa probable, las piezas o trabajos necesarios, el costo y el tiempo estimado", "Una promesa sin revisar el equipo", "El cobro por adelantado total"], correct: 1 },
+  ],
+  "Finanzas y contabilidad": [
+    { q: "¿Qué es el CFDI en México?", options: ["Un tipo de crédito bancario", "El Comprobante Fiscal Digital por Internet: la factura electrónica válida ante el SAT", "Un estado de cuenta", "Un contrato laboral"], correct: 1 },
+    { q: "Un cliente freelance no sabe si debe darse de alta. ¿Qué es lo correcto?", options: ["Decirle que nunca se dé de alta", "Explicarle que al percibir ingresos por honorarios debe registrarse ante el SAT y emitir CFDI por sus servicios", "Cobrarle sin factura siempre", "Ignorar el tema fiscal"], correct: 1 },
+    { q: "¿Qué régimen fiscal mexicano está pensado para pequeños contribuyentes con ingresos limitados?", options: ["RESICO (Régimen Simplificado de Confianza)", "Régimen general de ley solamente", "El régimen de dividendos", "Ninguno"], correct: 0 },
+    { q: "¿Qué documento respalda contablemente el pago de una nómina?", options: ["Un mensaje de texto", "El CFDI de nómina timbrado", "Una captura de pantalla", "El contrato verbal"], correct: 1 },
+    { q: "¿Con qué periodicidad se presenta la declaración de impuestos de una persona física con actividad empresarial en México?", options: ["Cada cinco años", "Pagos provisionales mensuales y declaración anual", "Solo cuando el SAT llama", "Nunca"], correct: 1 },
+  ],
+  "Marketing": [
+    { q: "¿Qué mide la tasa de conversión de una campaña?", options: ["Los clics totales", "El porcentaje de usuarios que realizan la acción buscada frente al total alcanzado", "El número de seguidores", "El gasto diario"], correct: 1 },
+    { q: "Antes de pautar, ¿qué debe definirse primero?", options: ["El color del anuncio", "El objetivo de la campaña, el público y el presupuesto con su métrica de éxito", "La hora de publicación solamente", "Nada, pautar y ver qué pasa"], correct: 1 },
+    { q: "¿Qué es el pixel de seguimiento en una campaña digital?", options: ["Un tipo de imagen", "Un código que registra acciones de los visitantes para medir y optimizar anuncios", "Un filtro de fotos", "Un formato de video"], correct: 1 },
+    { q: "Un cliente quiere resultados orgánicos y pagados. ¿Cuál es la diferencia esencial?", options: ["No hay diferencia", "El orgánico se construye con contenido y posicionamiento en el tiempo; el pagado compra visibilidad inmediata mientras dura la inversión", "El pagado es gratis", "El orgánico siempre es más rápido"], correct: 1 },
+    { q: "¿Qué práctica viola las políticas publicitarias de las plataformas?", options: ["Segmentar por ciudad", "Prometer resultados garantizados engañosos o usar datos personales sensibles para discriminar", "Usar imágenes de calidad", "Probar dos versiones del anuncio"], correct: 1 },
+  ],
+  "Fotografía y video": [
+    { q: "¿Qué controla la apertura (f/) en una cámara?", options: ["El color de la foto", "La cantidad de luz que entra y la profundidad de campo", "La velocidad de la tarjeta", "El zoom digital"], correct: 1 },
+    { q: "Para un evento con poca luz y sujetos en movimiento, ¿qué ajuste ayuda más?", options: ["ISO muy bajo siempre", "Subir el ISO y usar una velocidad de obturación suficientemente rápida, aceptando algo de ruido", "Usar solo el flash del celular", "Cerrar la apertura al máximo"], correct: 1 },
+    { q: "¿Qué ventaja tiene fotografiar en RAW frente a JPG?", options: ["Archivos más pequeños", "Mayor información capturada para edición de exposición y color", "Se ve mejor sin editar siempre", "No necesita respaldo"], correct: 1 },
+    { q: "¿Qué debe acordarse antes de una sesión contratada?", options: ["Nada, improvisar todo", "Fecha, duración, número de fotos finales, tiempos de entrega, derechos de uso y anticipo", "Solo el precio por mensaje", "El vestuario del fotógrafo"], correct: 1 },
+    { q: "En video, ¿qué es la regla de los 180 grados?", options: ["Girar la cámara en cada toma", "Mantener el eje de acción para que la dirección de miradas y movimientos sea coherente entre tomas", "Grabar todo en cámara lenta", "Usar solo planos cerrados"], correct: 1 },
+  ],
+  "Educación": [
+    { q: "Un alumno no comprende un tema tras explicarlo dos veces. ¿Qué hace un buen docente?", options: ["Repetir lo mismo más fuerte", "Diagnosticar qué parte no se entiende y cambiar la estrategia: ejemplos, analogías o práctica guiada", "Saltar el tema", "Bajarle la calificación"], correct: 1 },
+    { q: "¿Qué es la evaluación formativa?", options: ["El examen final", "La valoración continua durante el aprendizaje para ajustar la enseñanza antes de la evaluación final", "La boleta de calificaciones", "Una sanción"], correct: 1 },
+    { q: "¿Cuál es una buena forma de abrir una clase o tutoría?", options: ["Empezar sin contexto", "Activar conocimientos previos y presentar el objetivo de la sesión", "Aplicar un examen sorpresa siempre", "Leer el libro en voz alta toda la sesión"], correct: 1 },
+    { q: "¿Qué debe incluir un plan de regularización para un alumno?", options: ["Solo más tarea", "Diagnóstico, metas por sesión, materiales, práctica y forma de medir el avance", "Promesas de calificación garantizada", "Más horas sin estructura"], correct: 1 },
+    { q: "¿Cómo se trata la información de un menor en tutorías?", options: ["Se comparte libremente", "Con confidencialidad y comunicación responsable con sus padres o tutores", "Se publica en redes", "No importa"], correct: 1 },
+  ],
+  "Eventos": [
+    { q: "¿Qué es un cronograma (run sheet) de evento?", options: ["La lista de invitados", "El documento minuto a minuto con actividades, responsables y tiempos del día del evento", "El menú de alimentos", "El contrato del salón"], correct: 1 },
+    { q: "¿Qué porcentaje de imprevisto se recomienda contemplar en un presupuesto de evento?", options: ["0%", "Entre 10% y 15% para gastos no previstos", "50%", "No se presupuesta"], correct: 1 },
+    { q: "Tres días antes del evento, ¿qué confirmación es crítica?", options: ["El color de las servilletas solamente", "Confirmar con cada proveedor: horarios de montaje, accesos, contactos y plan de contingencia", "Ninguna, todo saldrá bien", "Cambiar la fecha"], correct: 1 },
+    { q: "¿Qué regula el contrato con un salón de eventos?", options: ["Solo el precio", "Fecha, horario, aforo, servicios incluidos, política de cancelación y responsabilidades", "La música del evento", "El vestuario de los invitados"], correct: 1 },
+    { q: "Llueve el día de un evento al aire libre. Un organizador profesional…", options: ["Cancela sin avisar", "Activa el plan B previamente acordado (carpa, sede alterna, ajuste de montaje) y comunica a tiempo", "Espera a que escampe sin plan", "Culpa al cliente"], correct: 1 },
+  ],
+  "Limpieza": [
+    { q: "¿Por qué no deben mezclarse cloro y amoniaco (o limpiadores ácidos)?", options: ["Porque pierden efecto solamente", "Porque generan gases tóxicos peligrosos para la salud", "Porque manchan el piso", "No pasa nada"], correct: 1 },
+    { q: "¿Cuál es el orden correcto de una limpieza profunda de una vivienda?", options: ["Trapear primero y sacudir después", "De arriba hacia abajo y de adentro hacia afuera: polvo y superficies altas primero, pisos al final", "Empezar por los pisos siempre", "El orden no importa"], correct: 1 },
+    { q: "¿Qué debe definirse antes de contratar un servicio de limpieza recurrente?", options: ["Solo el precio", "Alcance por visita, frecuencia, productos incluidos o a cargo del cliente, acceso y garantía del servicio", "El horario exacto sin acuerdo", "Nada"], correct: 1 },
+    { q: "Para limpiar una pantalla o superficie delicada, ¿qué es lo adecuado?", options: ["Estropajo metálico", "Paños de microfibra y el producto recomendado por el fabricante", "Cloro directo", "Lija fina"], correct: 1 },
+    { q: "Un objeto se daña durante el servicio. ¿Qué hace un proveedor profesional?", options: ["Ocultarlo", "Informarlo de inmediato al cliente y acordar la solución según lo pactado", "Negarlo siempre", "Irse sin decir nada"], correct: 1 },
+  ],
+  "Transporte": [
+    { q: "Antes de una mudanza, ¿qué información define correctamente la cotización?", options: ["Solo la distancia", "Volumen e inventario, pisos y accesos en origen y destino, distancia y servicios extra (empaque, maniobras)", "El clima", "El modelo del camión solamente"], correct: 1 },
+    { q: "¿Qué documento protege la mercancía durante un flete?", options: ["Una foto del camión", "La carta porte / documento de embarque con inventario y condiciones", "Un mensaje de voz", "El recibo de gasolina"], correct: 1 },
+    { q: "¿Qué revisión básica debe hacerse al vehículo antes de un servicio largo?", options: ["Solo lavarlo", "Niveles, llantas, frenos, luces y documentación vigente", "Ninguna", "Revisar la radio"], correct: 1 },
+    { q: "Un cliente pide transportar mercancía frágil de alto valor. ¿Qué se recomienda?", options: ["Llevarla sin declarar", "Embalaje reforzado, inventario firmado y declarar el valor para la cobertura correspondiente", "Cobrar lo mismo sin cuidados", "Rechazar sin explicación siempre"], correct: 1 },
+    { q: "¿Qué hace un transportista profesional ante un retraso importante?", options: ["Apagar el teléfono", "Comunicarlo al cliente cuanto antes con la nueva hora estimada y la causa", "Llegar cuando sea sin avisar", "Cancelar el servicio en silencio"], correct: 1 },
+  ],
+  "Consultoría": [
+    { q: "¿Cuál es el primer paso serio de una consultoría de negocio?", options: ["Vender la solución más cara", "Un diagnóstico con datos: situación actual, problemas y causas antes de proponer", "Cambiar todo el personal", "Diseñar un logotipo"], correct: 1 },
+    { q: "¿Qué es un indicador clave de desempeño (KPI)?", options: ["Una opinión del dueño", "Una métrica medible ligada a un objetivo del negocio, con línea base y meta", "Un organigrama", "Un eslogan"], correct: 1 },
+    { q: "¿Qué debe contener una propuesta de consultoría profesional?", options: ["Solo el precio", "Alcance, entregables, metodología, tiempos, inversión y criterios de éxito", "Promesas sin sustento", "La biografía del consultor solamente"], correct: 1 },
+    { q: "El cliente pide garantizar resultados de ventas. Un consultor ético…", options: ["Lo garantiza todo por escrito", "Explica qué depende de su trabajo y qué de factores externos, y acuerda metas e indicadores verificables", "Cobra el doble por la garantía", "No responde"], correct: 1 },
+    { q: "¿Para qué sirve un análisis FODA?", options: ["Para hacer el logotipo", "Para identificar fortalezas, oportunidades, debilidades y amenazas y decidir con esa foto completa", "Para calcular impuestos", "Para contratar personal"], correct: 1 },
+  ],
+  "Belleza y bienestar": [
+    { q: "Antes de aplicar un tinte por primera vez a una clienta, ¿qué prueba es recomendable?", options: ["Ninguna", "Prueba de sensibilidad/alergia en una pequeña zona según el fabricante", "Probar en todo el cabello directo", "Preguntar en redes sociales"], correct: 1 },
+    { q: "¿Qué práctica de higiene es básica entre cada servicio?", options: ["Usar las mismas herramientas todo el día", "Desinfectar o esterilizar herramientas y cambiar consumibles por cliente", "Solo lavarse las manos al final", "Compartir toallas sin lavar"], correct: 1 },
+    { q: "Una clienta llega con una reacción alérgica previa a un producto. ¿Qué procede?", options: ["Aplicarlo igual", "No aplicar ese producto, registrar la información y sugerir alternativas seguras o valoración médica", "Cobrar y aplicar menos cantidad", "Ignorar el antecedente"], correct: 1 },
+    { q: "¿Qué define un buen acuerdo de cita y cancelación?", options: ["No tener reglas", "Horario, anticipo si aplica, tolerancia y política de reprogramación comunicados desde la reserva", "Cancelar sin avisar", "Cobrar todo por adelantado sin política"], correct: 1 },
+    { q: "¿Qué es la ficha técnica de una clienta de coloración?", options: ["Su foto de perfil", "El registro de fórmulas, tiempos y resultados de cada servicio para repetir o ajustar con precisión", "La lista de precios", "Su dirección"], correct: 1 },
+  ],
+};
+
+const SKILL_TEST_PASS_SCORE = 80; // 4 of 5 correct
+
+/** Notifies every client whose saved supply search matches a profile. */
+async function notifySupplySearches(db: Db, profile: ProfileRow): Promise<void> {
+  const searches = await db.select().from(schema.savedSearches).where(eq(schema.savedSearches.kind, "supply"));
+  const notified = new Set<number>();
+  for (const s of searches) {
+    if (s.userId === profile.userId || notified.has(s.userId)) continue;
+    if (savedSearchMatchesProfile(s, profile)) {
+      notified.add(s.userId);
+      await notify(db, s.userId, "search_alert", `Alerta: hay un profesional nuevo para tu búsqueda guardada — ${profile.businessName || profile.headline} (${profile.category}${profile.location ? `, ${profile.location}` : ""}).`);
+    }
+  }
+}
 
 // ---------- Social sign-in (Google OAuth 2.0 / OpenID Connect) ----------
 // The full authorization-code flow is implemented in code: KYVA ADMIN
@@ -569,12 +953,71 @@ const profileShape = z.object({
   avatarUrl: z.string(),
   bannerUrl: z.string(),
   isVip: z.boolean(),
+  // Triple-verification level: "" (none) | "cedula" | "habilidad" |
+  // "experto" (cédula + skill test) | "pro" (triple proof + real
+  // performance, or KYVA ADMIN curation). Computed from real rows.
+  skillLevel: z.string(),
+  isPro: z.boolean(),
+  skillTestPassed: z.boolean(),
+  completedContracts: z.number(),
   rating: z.number().nullable(),
   reviewCount: z.number(),
   serviceCount: z.number(),
 });
 
 type ProfileRow = typeof schema.profiles.$inferSelect;
+
+/** Real completed contracts of a professional (status completed only). */
+async function completedContractsCount(db: Db, professionalUserId: number): Promise<number> {
+  const rows = await db
+    .select({ id: schema.contracts.id })
+    .from(schema.contracts)
+    .where(and(eq(schema.contracts.professionalId, professionalUserId), eq(schema.contracts.status, "completed")));
+  return rows.length;
+}
+
+/** Latest skill-test attempt of a user in a category (null if none). */
+async function latestSkillTest(db: Db, userId: number, category: string) {
+  const rows = await db
+    .select()
+    .from(schema.skillTests)
+    .where(and(eq(schema.skillTests.userId, userId), eq(schema.skillTests.category, category)))
+    .orderBy(desc(schema.skillTests.id))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/**
+ * The triple-verification level, computed only from real rows:
+ * cédula profesional comprobada (credentialsReviewed) + a passed skill
+ * test in the profile's category + real performance (completed
+ * contracts and verified ratings). KYVA PRO is the top: it requires
+ * all three proofs with strong performance, or KYVA ADMIN's curation
+ * flag (profiles.isPro) on a profile that at least holds the first two.
+ */
+function computeSkillLevel(args: {
+  credentialsReviewed: boolean;
+  testPassed: boolean;
+  completed: number;
+  rating: number | null;
+  reviewCount: number;
+  isPro: boolean;
+}): string {
+  if (args.isPro && args.credentialsReviewed && args.testPassed) return "pro";
+  if (
+    args.credentialsReviewed &&
+    args.testPassed &&
+    args.completed >= 3 &&
+    args.reviewCount >= 2 &&
+    (args.rating ?? 0) >= 4.5
+  ) {
+    return "pro";
+  }
+  if (args.credentialsReviewed && args.testPassed) return "experto";
+  if (args.testPassed) return "habilidad";
+  if (args.credentialsReviewed) return "cedula";
+  return "";
+}
 
 async function toProfile(db: Db, p: ProfileRow, ctx?: Ctx) {
   const owner = await db
@@ -590,6 +1033,17 @@ async function toProfile(db: Db, p: ProfileRow, ctx?: Ctx) {
   const o = owner[0];
   const avatarUrl = ctx && o ? await blobUrl(ctx, o.avatarBlobKey) : "";
   const bannerUrl = ctx ? await blobUrl(ctx, p.bannerBlobKey) : "";
+  const completedContracts = await completedContractsCount(db, p.userId);
+  const test = await latestSkillTest(db, p.userId, p.category);
+  const skillTestPassed = test?.passed ?? false;
+  const skillLevel = computeSkillLevel({
+    credentialsReviewed: p.credentialsReviewed,
+    testPassed: skillTestPassed,
+    completed: completedContracts,
+    rating,
+    reviewCount,
+    isPro: p.isPro,
+  });
   return {
     id: p.id,
     userId: p.userId,
@@ -615,6 +1069,10 @@ async function toProfile(db: Db, p: ProfileRow, ctx?: Ctx) {
     avatarUrl,
     bannerUrl,
     isVip: p.isVip,
+    skillLevel,
+    isPro: skillLevel === "pro",
+    skillTestPassed,
+    completedContracts,
     rating,
     reviewCount,
     serviceCount: svcs.length,
@@ -1048,6 +1506,17 @@ const categoryShape = z.object({
   requestCount: z.number(),
 });
 
+const tierShape = z.object({
+  name: z.string().trim().min(1).max(60),
+  price: z.number().int().min(0).max(10000000),
+  deliveryTime: z.string().trim().max(80),
+  features: z.string().trim().max(400),
+});
+const extraShape = z.object({
+  name: z.string().trim().min(1).max(80),
+  price: z.number().int().min(0).max(10000000),
+});
+
 const serviceShape = z.object({
   id: z.number(),
   profileId: z.number(),
@@ -1056,7 +1525,64 @@ const serviceShape = z.object({
   price: z.number(),
   deliveryTime: z.string(),
   active: z.boolean(),
+  tiers: z.array(tierShape),
+  extras: z.array(extraShape),
 });
+
+type ServiceTier = z.infer<typeof tierShape>;
+type ServiceExtra = z.infer<typeof extraShape>;
+
+/** Parses the JSON tiers/extras stored on a service row; corrupt or
+ * legacy values degrade to empty arrays instead of breaking reads. */
+function parseTiers(raw: string): ServiceTier[] {
+  try {
+    const v = JSON.parse(raw || "[]") as unknown;
+    if (!Array.isArray(v)) return [];
+    return v
+      .filter((t): t is ServiceTier => !!t && typeof t === "object")
+      .map((t) => ({
+        name: String(t.name ?? "").slice(0, 60) || "Paquete",
+        price: Math.max(0, Math.round(Number(t.price) || 0)),
+        deliveryTime: String(t.deliveryTime ?? "").slice(0, 80),
+        features: String(t.features ?? "").slice(0, 400),
+      }))
+      .slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
+function parseExtras(raw: string): ServiceExtra[] {
+  try {
+    const v = JSON.parse(raw || "[]") as unknown;
+    if (!Array.isArray(v)) return [];
+    return v
+      .filter((t): t is ServiceExtra => !!t && typeof t === "object")
+      .map((t) => ({
+        name: String(t.name ?? "").slice(0, 80) || "Extra",
+        price: Math.max(0, Math.round(Number(t.price) || 0)),
+      }))
+      .slice(0, 6);
+  } catch {
+    return [];
+  }
+}
+
+type ServiceRow = typeof schema.services.$inferSelect;
+
+function toService(s: ServiceRow) {
+  return {
+    id: s.id,
+    profileId: s.profileId,
+    title: s.title,
+    description: s.description,
+    price: s.price,
+    deliveryTime: s.deliveryTime,
+    active: s.active,
+    tiers: parseTiers(s.tiers),
+    extras: parseExtras(s.extras),
+  };
+}
 
 const requestShape = z.object({
   id: z.number(),
@@ -1245,13 +1771,7 @@ export const Actions = {
         svcRows.map(async (s) => {
           const prof = allProfiles.find((p) => p.id === s.profileId);
           return {
-            id: s.id,
-            profileId: s.profileId,
-            title: s.title,
-            description: s.description,
-            price: s.price,
-            deliveryTime: s.deliveryTime,
-            active: s.active,
+            ...toService(s),
             professionalName: prof?.businessName || prof?.headline || "",
             category: prof?.category ?? "",
             location: prof?.location ?? "",
@@ -1295,6 +1815,10 @@ export const Actions = {
       // before submitting. Humans take seconds; scripted form-fillers
       // submit in well under a second. 0 = not reported (allowed).
       formElapsedMs: z.number().int().min(0).max(3_600_000).optional().default(0),
+      // Optional referral code of the user who invited this account.
+      // An unknown code is ignored (never blocks registration); a valid
+      // one opens the referral row that later pays both sides.
+      referralCode: z.string().trim().max(24).optional().default(""),
     }),
     response: z.object({ user: userShape }),
     async handler(ctx, args) {
@@ -1319,6 +1843,17 @@ export const Actions = {
       const dup = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
       if (dup.length > 0) throw new Error("Ya existe una cuenta con este correo. Inicia sesión.");
       assertPasswordStrength(args.password, email);
+      // Resolve the inviter (if any) BEFORE inserting, so a self-code
+      // or an unknown code simply means "no referral".
+      let referrerId: number | null = null;
+      if (args.referralCode.trim()) {
+        const ref = await db
+          .select()
+          .from(schema.users)
+          .where(eq(schema.users.referralCode, args.referralCode.trim().toUpperCase()))
+          .limit(1);
+        if (ref[0]) referrerId = ref[0].id;
+      }
       const [u] = await db
         .insert(schema.users)
         .values({
@@ -1328,11 +1863,18 @@ export const Actions = {
           accountType: args.accountType,
           phone: args.phone,
           location: args.location,
+          referredById: referrerId ?? undefined,
           // First-time default appearance: light mode. The user can
           // switch to dark or auto at any time; the choice then syncs.
           themePref: "light",
         })
         .returning();
+      // Every account owns its shareable code from birth.
+      await ensureReferralCode(db, u!.id);
+      if (referrerId !== null && referrerId !== u!.id) {
+        await db.insert(schema.referrals).values({ referrerId, referredId: u!.id, status: "invited" });
+        await notify(db, referrerId, "referral", `${args.name} se registró en KYVA con tu invitación. Cuando complete su primera contratación, ambos recibirán ${moneyFmt(REFERRAL_REWARD_MXN)} reales en su KYVA WALLET.`);
+      }
       ctx.invalidateQueries();
       return { user: toUser(u!) };
     },
@@ -1633,6 +2175,182 @@ export const Actions = {
     },
   }),
 
+  // ---------- Password recovery ("¿Se te olvidó la contraseña?") ----------
+  // Support-assisted by design: KYVA has no automated outbound email
+  // channel, so the code never pretends to travel by email. The user
+  // registers a request here; KYVA ADMIN verifies their identity through
+  // the account's contact channel and issues a personal 6-digit code
+  // (adminIssueResetCode); the user redeems it in resetPassword. Only
+  // the code's SHA-256 hash is ever stored, it expires 30 minutes after
+  // issue, it is single-use, and 5 failed redemptions cancel it.
+
+  requestPasswordReset: defineAction({
+    description: "Registers a password-recovery request for an account email. Always answers ok (no account enumeration): a row is created and KYVA ADMIN notified only when a non-admin, active account owns that email; earlier open requests for the same account are cancelled.",
+    request: z.object({
+      email: z.string().trim().email().max(120),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      const email = args.email.toLowerCase();
+      await enforceRateLimit(db, `email:${email}`, "password_reset_request", 3, 60);
+      await enforceRateLimit(db, "platform:password_reset", "password_reset_request", 60, 60);
+      const rows = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
+      const u = rows[0];
+      // Administrator accounts recover ONLY through the /admin door, and
+      // suspended accounts through support review — neither gets a row
+      // here, but the answer stays identical either way.
+      if (u && u.accountType !== "admin" && u.status === "active") {
+        await db
+          .update(schema.passwordResets)
+          .set({ status: "cancelled", updatedAt: new Date() })
+          .where(and(eq(schema.passwordResets.userId, u.id), inArray(schema.passwordResets.status, ["pending", "code_issued"])));
+        await db.insert(schema.passwordResets).values({ userId: u.id });
+        const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+        for (const a of admins) {
+          await notify(db, a.id, "security", `Solicitud de recuperación de contraseña: ${u.name} (${u.email}) pidió restablecer su contraseña. Verifica su identidad antes de generar su código en KYVA ADMIN.`);
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  adminListPasswordResets: defineAction({
+    description: "Admin lists the open password-recovery requests (pending and code-issued), newest first, with the account's name and email so identity can be verified through the account's contact channel before issuing a code.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      resets: z.array(z.object({
+        id: z.number(),
+        userId: z.number(),
+        name: z.string(),
+        email: z.string(),
+        status: z.string(),
+        createdAt: z.string(),
+        codeExpiresAt: z.string(),
+        attempts: z.number(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db
+        .select()
+        .from(schema.passwordResets)
+        .where(inArray(schema.passwordResets.status, ["pending", "code_issued"]))
+        .orderBy(desc(schema.passwordResets.id))
+        .limit(50);
+      const resets = [];
+      for (const r of rows) {
+        const owners = await db.select().from(schema.users).where(eq(schema.users.id, r.userId)).limit(1);
+        const owner = owners[0];
+        if (!owner) continue;
+        resets.push({
+          id: r.id,
+          userId: r.userId,
+          name: owner.name,
+          email: owner.email,
+          status: r.status,
+          createdAt: r.createdAt.toISOString(),
+          codeExpiresAt: r.codeExpiresAt ? r.codeExpiresAt.toISOString() : "",
+          attempts: r.attempts,
+        });
+      }
+      return { resets };
+    },
+  }),
+
+  adminIssueResetCode: defineAction({
+    description: "Admin issues (or re-issues) the 6-digit recovery code for an open reset request after verifying the person's identity: only the code's SHA-256 hash is stored, it expires in 30 minutes, and the plaintext code is returned exactly once, in this response, for the admin to hand to the person.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      resetId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true), code: z.string(), expiresAt: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; code: string; expiresAt: string }> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      await enforceRateLimit(db, `user:${args.adminId}`, "admin_issue_reset_code", 20, 60);
+      const rows = await db.select().from(schema.passwordResets).where(eq(schema.passwordResets.id, args.resetId)).limit(1);
+      const r = rows[0];
+      if (!r || (r.status !== "pending" && r.status !== "code_issued")) {
+        throw new Error("Esa solicitud ya no está abierta. Pide a la persona que registre una nueva desde «¿Se te olvidó la contraseña?».");
+      }
+      const code = randomSixDigitCode();
+      const expiresAt = new Date(Date.now() + 30 * 60_000);
+      await db
+        .update(schema.passwordResets)
+        .set({ codeHash: await sha256Hex(code), codeExpiresAt: expiresAt, attempts: 0, status: "code_issued", updatedAt: new Date() })
+        .where(eq(schema.passwordResets.id, r.id));
+      ctx.invalidateQueries();
+      return { ok: true as const, code, expiresAt: expiresAt.toISOString() };
+    },
+  }),
+
+  resetPassword: defineAction({
+    description: "Redeems a recovery code: verifies the code's hash against the account's open reset request (30-minute expiry, single use, cancelled after 5 failed attempts), enforces the full registration password policy, requires a password different from the current one, stores a fresh v3 PBKDF2 hash and clears the password-wrapped chat key backup so the next sign-in mints a fresh KYVA CONNECT key pair.",
+    request: z.object({
+      email: z.string().trim().email().max(120),
+      code: z.string().trim().regex(/^\d{6}$/, "El código debe tener 6 dígitos."),
+      newPassword: z.string().min(8).max(72),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.toLowerCase();
+      await enforceRateLimit(db, `email:${email}`, "password_reset_redeem", 10, 60);
+      const invalidMsg = "Ese código no es válido o ya venció. Pide a soporte KYVA que genere uno nuevo.";
+      const rows = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
+      const u = rows[0];
+      if (!u || u.accountType === "admin") throw new Error(invalidMsg);
+      const open = await db
+        .select()
+        .from(schema.passwordResets)
+        .where(and(eq(schema.passwordResets.userId, u.id), eq(schema.passwordResets.status, "code_issued")))
+        .orderBy(desc(schema.passwordResets.id))
+        .limit(1);
+      const r = open[0];
+      if (!r || !r.codeHash || !r.codeExpiresAt) throw new Error(invalidMsg);
+      if (r.codeExpiresAt.getTime() < Date.now()) {
+        await db.update(schema.passwordResets).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.passwordResets.id, r.id));
+        throw new Error(invalidMsg);
+      }
+      if (r.attempts >= 5) {
+        await db.update(schema.passwordResets).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.passwordResets.id, r.id));
+        throw new Error("Demasiados intentos fallidos: el código quedó invalidado. Pide a soporte KYVA que genere uno nuevo.");
+      }
+      const presented = await sha256Hex(args.code);
+      if (!safeEqual(presented, r.codeHash)) {
+        await db
+          .update(schema.passwordResets)
+          .set({ attempts: r.attempts + 1, updatedAt: new Date(), ...(r.attempts + 1 >= 5 ? { status: "cancelled" as const } : {}) })
+          .where(eq(schema.passwordResets.id, r.id));
+        throw new Error("El código no coincide. Revisa los 6 dígitos e inténtalo de nuevo.");
+      }
+      // Same policy as registration, plus the new password must differ
+      // from the current one (checked against the stored hash).
+      assertPasswordStrength(args.newPassword, u.email);
+      if (await verifyPassword(args.newPassword, u.passwordHash)) {
+        throw new Error("La contraseña nueva debe ser distinta de la anterior.");
+      }
+      await db
+        .update(schema.users)
+        .set({ passwordHash: await hashPassword(args.newPassword), chatKeyBackup: "" })
+        .where(eq(schema.users.id, u.id));
+      await db.update(schema.passwordResets).set({ status: "completed", codeHash: "", updatedAt: new Date() }).where(eq(schema.passwordResets.id, r.id));
+      await db
+        .update(schema.passwordResets)
+        .set({ status: "cancelled", updatedAt: new Date() })
+        .where(and(eq(schema.passwordResets.userId, u.id), inArray(schema.passwordResets.status, ["pending", "code_issued"])));
+      await notify(db, u.id, "security", "La contraseña de tu cuenta KYVA se restableció correctamente. Si no fuiste tú, contacta a soporte KYVA de inmediato.");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
   chatKeyStatus: defineAction({
     description: "Returns the account's published KYVA CONNECT end-to-end-encryption public key (empty until the user's device publishes one). Only the public key ever reaches the server.",
     request: z.object({ userId: z.number().int().positive() }),
@@ -1746,6 +2464,10 @@ export const Actions = {
       } else {
         const [p] = await db.insert(schema.profiles).values({ userId: args.userId, ...values }).returning({ id: schema.profiles.id });
         id = p!.id;
+        // A NEW professional on the marketplace: clients who saved a
+        // matching supply search get their "new professional" alert.
+        const fresh = (await db.select().from(schema.profiles).where(eq(schema.profiles.id, id)).limit(1))[0];
+        if (fresh) await notifySupplySearches(db, fresh);
       }
       ctx.invalidateQueries();
       return { profileId: id };
@@ -2110,10 +2832,7 @@ export const Actions = {
       }
       return {
         profile,
-        services: svcs.map((s) => ({
-          id: s.id, profileId: s.profileId, title: s.title, description: s.description,
-          price: s.price, deliveryTime: s.deliveryTime, active: s.active,
-        })),
+        services: svcs.map(toService),
         reviews,
         isFavorite,
       };
@@ -2162,13 +2881,15 @@ export const Actions = {
   }),
 
   createService: defineAction({
-    description: "Publishes a new service on the professional's profile.",
+    description: "Publishes a new service on the professional's profile, optionally with tiered packages (up to 3 levels) and paid extras (up to 6). Clients whose saved supply searches match the professional are alerted.",
     request: z.object({
       userId: z.number().int().positive(),
       title: z.string().trim().min(5).max(140),
       description: z.string().trim().max(800),
       price: z.number().int().min(0).max(10000000),
       deliveryTime: z.string().trim().max(80),
+      tiers: z.array(tierShape).max(3).default([]),
+      extras: z.array(extraShape).max(6).default([]),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
@@ -2178,10 +2899,45 @@ export const Actions = {
       await assertAccountActive(db, args.userId);
       const [s] = await db
         .insert(schema.services)
-        .values({ profileId: prof[0].id, title: args.title, description: args.description, price: args.price, deliveryTime: args.deliveryTime })
+        .values({
+          profileId: prof[0].id, title: args.title, description: args.description, price: args.price, deliveryTime: args.deliveryTime,
+          tiers: JSON.stringify(args.tiers), extras: JSON.stringify(args.extras),
+        })
         .returning({ id: schema.services.id });
+      await notifySupplySearches(db, prof[0]);
       ctx.invalidateQueries();
       return { id: s!.id };
+    },
+  }),
+
+  updateService: defineAction({
+    description: "Edits one of the professional's own services: base data plus its tiered packages and extras.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      serviceId: z.number().int().positive(),
+      title: z.string().trim().min(5).max(140),
+      description: z.string().trim().max(800),
+      price: z.number().int().min(0).max(10000000),
+      deliveryTime: z.string().trim().max(80),
+      tiers: z.array(tierShape).max(3).default([]),
+      extras: z.array(extraShape).max(6).default([]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1);
+      const svc = await db.select().from(schema.services).where(eq(schema.services.id, args.serviceId)).limit(1);
+      if (!prof[0] || !svc[0] || svc[0].profileId !== prof[0].id) throw new Error("Servicio no encontrado.");
+      await assertAccountActive(db, args.userId);
+      await db
+        .update(schema.services)
+        .set({
+          title: args.title, description: args.description, price: args.price, deliveryTime: args.deliveryTime,
+          tiers: JSON.stringify(args.tiers), extras: JSON.stringify(args.extras),
+        })
+        .where(eq(schema.services.id, args.serviceId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 
@@ -2214,12 +2970,7 @@ export const Actions = {
       const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1);
       if (!prof[0]) return { services: [] };
       const rows = await db.select().from(schema.services).where(eq(schema.services.profileId, prof[0].id)).orderBy(desc(schema.services.id));
-      return {
-        services: rows.map((s) => ({
-          id: s.id, profileId: s.profileId, title: s.title, description: s.description,
-          price: s.price, deliveryTime: s.deliveryTime, active: s.active,
-        })),
-      };
+      return { services: rows.map(toService) };
     },
   }),
 
@@ -2266,6 +3017,10 @@ export const Actions = {
           await notify(db, m.userId, "request_match", `Nueva solicitud en ${args.category}: “${args.title}”.`);
         }
       }
+      // Saved-search alerts: professionals who saved a matching demand
+      // search (specialty + city) get their alert too.
+      const reqRow = (await db.select().from(schema.requests).where(eq(schema.requests.id, r!.id)).limit(1))[0];
+      if (reqRow) await notifyDemandSearches(db, reqRow);
       ctx.invalidateQueries();
       return { id: r!.id, matchedProfessionals: matches.length };
     },
@@ -2445,6 +3200,9 @@ export const Actions = {
       userId: z.number().int().positive(),
       proposalId: z.number().int().positive(),
       action: z.enum(["accept", "reject", "changes"]),
+      // Free one-click clauses recorded on the contract when accepting.
+      includeNda: z.boolean().default(false),
+      ipTransfer: z.boolean().default(false),
     }),
     response: z.object({ contractId: z.number().nullable(), conversationId: z.number().nullable() }),
     async handler(ctx, args) {
@@ -2471,6 +3229,9 @@ export const Actions = {
       }
       await db.update(schema.proposals).set({ status: "accepted" }).where(eq(schema.proposals.id, prop.id));
       await db.update(schema.requests).set({ status: "in_progress" }).where(eq(schema.requests.id, req.id));
+      const scopeParts = [prop.scope];
+      if (args.includeNda) scopeParts.push("Cláusula KYVA incluida sin costo: acuerdo de confidencialidad (NDA) — ambas partes se obligan a no divulgar la información compartida durante esta contratación.");
+      if (args.ipTransfer) scopeParts.push("Cláusula KYVA incluida sin costo: la propiedad intelectual del trabajo entregado se cede al cliente al confirmarse el pago.");
       const [contract] = await db
         .insert(schema.contracts)
         .values({
@@ -2478,9 +3239,11 @@ export const Actions = {
           clientId: req.clientId,
           professionalId: prop.professionalId,
           title: prop.serviceName,
-          scope: prop.scope,
+          scope: scopeParts.filter(Boolean).join("\n"),
           amount: prop.price,
           status: "pending_payment",
+          includeNda: args.includeNda,
+          ipTransfer: args.ipTransfer,
         })
         .returning({ id: schema.contracts.id });
       const [conv] = await db
@@ -2494,10 +3257,14 @@ export const Actions = {
   }),
 
   hireService: defineAction({
-    description: "Hires a published service directly: creates a pending-payment contract and a conversation with the professional.",
+    description: "Hires a published service directly: creates a pending-payment contract and a conversation with the professional. The price can come from a chosen package tier plus selected extras; the free one-click NDA and IP-assignment clauses are recorded on the contract.",
     request: z.object({
       clientId: z.number().int().positive(),
       serviceId: z.number().int().positive(),
+      tierIndex: z.number().int().min(-1).max(2).default(-1), // -1 = base price
+      extraIndexes: z.array(z.number().int().min(0).max(5)).max(6).default([]),
+      includeNda: z.boolean().default(false),
+      ipTransfer: z.boolean().default(false),
     }),
     response: z.object({ contractId: z.number(), conversationId: z.number() }),
     async handler(ctx, args) {
@@ -2508,22 +3275,45 @@ export const Actions = {
       const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.id, svc[0].profileId)).limit(1);
       if (!prof[0]) throw new Error("Perfil no encontrado.");
       if (prof[0].userId === args.clientId) throw new Error("No puedes contratar tu propio servicio.");
+      // Price composition is recomputed server-side from the stored
+      // tiers/extras — the client only names indexes, never amounts.
+      const tiers = parseTiers(svc[0].tiers);
+      const extras = parseExtras(svc[0].extras);
+      let amount = svc[0].price;
+      let title = svc[0].title;
+      const scopeParts: string[] = [svc[0].description];
+      if (args.tierIndex >= 0) {
+        const tier = tiers[args.tierIndex];
+        if (!tier) throw new Error("Ese paquete ya no está disponible.");
+        amount = tier.price;
+        title = `${svc[0].title} · ${tier.name}`;
+        scopeParts.push(`Paquete ${tier.name}${tier.deliveryTime ? ` — ${tier.deliveryTime}` : ""}${tier.features ? `: ${tier.features}` : ""}`);
+      }
+      const chosenExtras = [...new Set(args.extraIndexes)].map((i) => extras[i]).filter((e): e is ServiceExtra => !!e);
+      if (chosenExtras.length > 0) {
+        amount += chosenExtras.reduce((a, e) => a + e.price, 0);
+        scopeParts.push(`Extras incluidos: ${chosenExtras.map((e) => `${e.name} (${moneyFmt(e.price)})`).join(", ")}.`);
+      }
+      if (args.includeNda) scopeParts.push("Cláusula KYVA incluida sin costo: acuerdo de confidencialidad (NDA) — ambas partes se obligan a no divulgar la información compartida durante esta contratación.");
+      if (args.ipTransfer) scopeParts.push("Cláusula KYVA incluida sin costo: la propiedad intelectual del trabajo entregado se cede al cliente al confirmarse el pago.");
       const [contract] = await db
         .insert(schema.contracts)
         .values({
           clientId: args.clientId,
           professionalId: prof[0].userId,
-          title: svc[0].title,
-          scope: svc[0].description,
-          amount: svc[0].price,
+          title,
+          scope: scopeParts.filter(Boolean).join("\n"),
+          amount,
           status: "pending_payment",
+          includeNda: args.includeNda,
+          ipTransfer: args.ipTransfer,
         })
         .returning({ id: schema.contracts.id });
       const [conv] = await db
         .insert(schema.conversations)
         .values({ clientId: args.clientId, professionalId: prof[0].userId, contractId: contract!.id })
         .returning({ id: schema.conversations.id });
-      await notify(db, prof[0].userId, "contract", `Nueva contratación directa: “${svc[0].title}” por $${svc[0].price.toLocaleString("es-MX")} MXN.`);
+      await notify(db, prof[0].userId, "contract", `Nueva contratación directa: “${title}” por ${moneyFmt(amount)}.`);
       ctx.invalidateQueries();
       return { contractId: contract!.id, conversationId: conv!.id };
     },
@@ -2992,6 +3782,13 @@ export const Actions = {
           professionalName: z.string(),
           role: z.string(),
           hasReview: z.boolean(),
+          paymentMode: z.string(),
+          escrowStatus: z.string(),
+          deliveredAt: z.string(),
+          includeNda: z.boolean(),
+          ipTransfer: z.boolean(),
+          recurringPlanId: z.number(),
+          referralDiscountMxn: z.number(),
           createdAt: z.string(),
           updatedAt: z.string(),
         }),
@@ -2999,6 +3796,9 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // KYVA ESCROW: fire every due 48 h auto-release before reading,
+      // so the states shown are never stale.
+      await processEscrowAutoReleases(db);
       const rows = await db
         .select()
         .from(schema.contracts)
@@ -3009,6 +3809,12 @@ export const Actions = {
         const client = await db.select().from(schema.users).where(eq(schema.users.id, c.clientId)).limit(1);
         const pro = await db.select().from(schema.users).where(eq(schema.users.id, c.professionalId)).limit(1);
         const rev = await db.select().from(schema.reviews).where(eq(schema.reviews.contractId, c.id)).limit(1);
+        const pay = await db
+          .select()
+          .from(schema.payments)
+          .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.kind, "service")))
+          .orderBy(desc(schema.payments.id))
+          .limit(1);
         out.push({
           id: c.id,
           title: c.title,
@@ -3021,6 +3827,13 @@ export const Actions = {
           professionalName: pro[0]?.name ?? "",
           role: c.clientId === args.userId ? "client" : "professional",
           hasReview: rev.length > 0,
+          paymentMode: c.paymentMode,
+          escrowStatus: c.escrowStatus,
+          deliveredAt: c.deliveredAt ? c.deliveredAt.toISOString() : "",
+          includeNda: c.includeNda,
+          ipTransfer: c.ipTransfer,
+          recurringPlanId: c.recurringPlanId ?? 0,
+          referralDiscountMxn: pay[0]?.referralDiscountMxn ?? 0,
           createdAt: c.createdAt.toISOString(),
           updatedAt: c.updatedAt.toISOString(),
         });
@@ -3030,13 +3843,13 @@ export const Actions = {
   }),
 
   payContract: defineAction({
-    description: "KYVA PAY test-mode checkout: records the service payment, confirms the contract and — in the same flow — creates the professional's guaranteed settlement (payouts ledger) for exactly the 95% net with its own folio, then notifies both parties. No real money moves in the test environment; in live mode the same settlement is the Stripe Connect destination transfer.",
+    description: "KYVA PAY test-mode checkout: records the service payment, confirms the contract and — in the same flow — creates the professional's settlement (payouts ledger) for exactly the 95% net with its own folio, then notifies both parties. Double track: a professional with a verified track record (or a repeat client) settles immediately as guaranteed; a new relationship settles as KYVA ESCROW held, released on delivery approval or automatically 48 h after delivery. An invited user on their first hire gets the KYVA-funded referral discount. No real money moves in the test environment; in live mode the same settlement is the Stripe Connect destination transfer.",
     request: z.object({
       contractId: z.number().int().positive(),
       userId: z.number().int().positive(),
       method: z.enum(["card", "spei"]),
     }),
-    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutId: z.number(), payoutReference: z.string() }),
+    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutId: z.number(), payoutReference: z.string(), mode: z.string(), discountApplied: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -3050,54 +3863,30 @@ export const Actions = {
         .from(schema.payments)
         .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.status, "confirmed_test")));
       if (existing.length > 0) throw new Error("Este pago ya fue registrado (protección contra pagos duplicados).");
-      // Stripe Connect split model: 5% platform commission to KYVA,
-      // 95% net to the professional. Recorded on the payment row so the
-      // ledger, the wallet and KYVA ADMIN all read the same numbers.
-      const { commission, proNet } = splitServicePayment(c.amount);
-      const reference = ref("KYVA-PAY");
-      const [pay] = await db
-        .insert(schema.payments)
-        .values({
-          userId: args.userId,
-          counterpartyId: c.professionalId,
-          kind: "service",
-          contractId: c.id,
-          amount: c.amount,
-          method: args.method,
-          status: "confirmed_test",
-          reference,
-          commissionMxn: commission,
-          proNetMxn: proNet,
-        })
-        .returning({ id: schema.payments.id });
-      // THE GUARANTEE: the professional's settlement is born in the same
-      // flow as the payment — there is no state in which a contract is
-      // paid but the professional's 95% is not registered in their name
-      // with its own folio. KYVA keeps only the 5% commission; the net
-      // is owed to the professional from this second and KYVA WALLET /
-      // KYVA ADMIN read it from this ledger row.
-      const payoutReference = ref("KYVA-LIQ");
-      const [payout] = await db
-        .insert(schema.payouts)
-        .values({
-          paymentId: pay!.id,
-          professionalId: c.professionalId,
-          contractId: c.id,
-          grossMxn: c.amount,
-          commissionMxn: commission,
-          netMxn: proNet,
-          status: "guaranteed",
-          reference: payoutReference,
-        })
-        .returning({ id: schema.payouts.id });
-      await db
-        .update(schema.contracts)
-        .set({ status: "paid", updatedAt: new Date() })
-        .where(eq(schema.contracts.id, c.id));
-      await notify(db, c.professionalId, "payment", `Pago confirmado (entorno de pruebas): $${c.amount.toLocaleString("es-MX")} MXN por “${c.title}”. Tu liquidación neta de $${proNet.toLocaleString("es-MX")} MXN (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es $${commission.toLocaleString("es-MX")} MXN. Puedes verla en KYVA WALLET.`);
-      await notify(db, args.userId, "payment", `Pago registrado (entorno de pruebas): $${c.amount.toLocaleString("es-MX")} MXN por “${c.title}”. Comprobante ${reference}. La liquidación del profesional (95%, $${proNet.toLocaleString("es-MX")} MXN) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% ($${commission.toLocaleString("es-MX")} MXN).`);
+      const settled = await settleContractPayment(db, c, args.userId, args.method);
       ctx.invalidateQueries();
-      return { paymentId: pay!.id, reference, commission, proNet, payoutId: payout!.id, payoutReference };
+      return { ...settled };
+    },
+  }),
+
+  releaseEscrow: defineAction({
+    description: "KYVA ESCROW: the client releases the held settlement of a paid contract to the professional (delivery approval). Also fires automatically 48 h after delivery without a client response; this action is the manual, immediate path.",
+    request: z.object({
+      contractId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1);
+      const c = rows[0];
+      if (!c || c.clientId !== args.userId) throw new Error("Contratación no encontrada.");
+      if (c.escrowStatus !== "held") throw new Error("Esta contratación no tiene un pago retenido por liberar.");
+      if (c.status === "disputed" || c.status === "refund_requested") throw new Error("El pago está en revisión (disputa o reembolso): KYVA debe resolver el caso antes de liberar.");
+      await releaseEscrow(db, c, false);
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 
@@ -3130,16 +3919,30 @@ export const Actions = {
       if (t.byClient === false && isClient) throw new Error("Solo el profesional puede realizar esta acción.");
       // A refund request remembers the exact status it came from, so
       // KYVA ADMIN can restore it verbatim if the refund is rejected.
+      // Delivery stamps deliveredAt: KYVA ESCROW's 48-hour auto-release
+      // clock runs from that exact moment.
       await db
         .update(schema.contracts)
         .set({
           status: t.to,
           updatedAt: new Date(),
           ...(args.action === "refund" ? { refundFromStatus: c.status } : {}),
+          ...(args.action === "deliver" ? { deliveredAt: new Date() } : {}),
         })
         .where(eq(schema.contracts.id, c.id));
       const otherId = isClient ? c.professionalId : c.clientId;
       await notify(db, otherId, "contract", `${t.note} (“${c.title}”)`);
+      if (args.action === "complete") {
+        // Confirming receipt IS the delivery approval: a held escrow
+        // settlement is released to the professional in the same step.
+        if (c.escrowStatus === "held") {
+          const fresh = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, c.id)).limit(1))[0];
+          if (fresh) await releaseEscrow(db, fresh, false);
+        }
+        // The client's first completed hire pays the referral reward
+        // to both sides when the client arrived invited.
+        await maybeRewardReferral(db, c.clientId);
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -3386,6 +4189,8 @@ export const Actions = {
       totalReceived: z.number(),
       totalGuaranteed: z.number(),
       guaranteedCount: z.number(),
+      totalHeld: z.number(),
+      heldCount: z.number(),
       totalGross: z.number(),
       totalCommission: z.number(),
       pendingContracts: z.number(),
@@ -3417,6 +4222,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      await processEscrowAutoReleases(db);
       const rows = await db
         .select()
         .from(schema.payments)
@@ -3436,6 +4242,8 @@ export const Actions = {
       let totalCommission = 0;
       let totalGuaranteed = 0;
       let guaranteedCount = 0;
+      let totalHeld = 0;
+      let heldCount = 0;
       for (const p of rows) {
         const client = await db.select().from(schema.users).where(eq(schema.users.id, p.userId)).limit(1);
         const contract = p.contractId
@@ -3455,6 +4263,10 @@ export const Actions = {
         if (po && po.status === "guaranteed") {
           totalGuaranteed += po.netMxn;
           guaranteedCount += 1;
+        }
+        if (po && po.status === "held") {
+          totalHeld += po.netMxn;
+          heldCount += 1;
         }
         received.push({
           id: p.id, amount: p.amount, commissionMxn: eff.commission, proNetMxn: eff.proNet,
@@ -3478,6 +4290,8 @@ export const Actions = {
         totalReceived: totalNet,
         totalGuaranteed,
         guaranteedCount,
+        totalHeld,
+        heldCount,
         totalGross,
         totalCommission,
         pendingContracts: myContracts.filter((c) => c.status === "pending_payment").length,
@@ -5195,6 +6009,610 @@ export const Actions = {
         .update(schema.supportEntries)
         .set({ status: args.status, updatedAt: new Date() })
         .where(eq(schema.supportEntries.id, entry.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // ---------- Skill tests (pruebas de habilidad) ----------
+
+  getSkillTest: defineAction({
+    description: "Returns the 5-question skill test for a marketplace category. Questions and options only — the correct answers never leave the server.",
+    request: z.object({ category: z.string().trim().min(2).max(60) }),
+    response: z.object({
+      category: z.string(),
+      questions: z.array(z.object({ q: z.string(), options: z.array(z.string()) })),
+    }),
+    async handler(_ctx, args) {
+      const bank = SKILL_TEST_BANK[args.category];
+      if (!bank) throw new Error("Todavía no hay una prueba de habilidad para esta categoría.");
+      return {
+        category: args.category,
+        questions: bank.map((item) => ({ q: item.q, options: item.options })),
+      };
+    },
+  }),
+
+  submitSkillTest: defineAction({
+    description: "Grades a skill-test submission server-side, stores the attempt and returns the score, whether it passed (>= 80%) and the professional's resulting triple-verification level.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      category: z.string().trim().min(2).max(60),
+      answers: z.array(z.number().int().min(0).max(3)).length(5),
+    }),
+    response: z.object({
+      score: z.number(),
+      passed: z.boolean(),
+      level: z.string(),
+      correct: z.array(z.boolean()),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "skill_test", 10, 1440);
+      const bank = SKILL_TEST_BANK[args.category];
+      if (!bank) throw new Error("Todavía no hay una prueba de habilidad para esta categoría.");
+      const correctFlags = bank.map((item, i) => args.answers[i] === item.correct);
+      const correct = correctFlags.reduce((a, f) => a + (f ? 1 : 0), 0);
+      const score = Math.round((correct / bank.length) * 100);
+      const passed = score >= SKILL_TEST_PASS_SCORE;
+      await db.insert(schema.skillTests).values({ userId: args.userId, category: args.category, score, passed });
+      const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1))[0];
+      let level = "";
+      if (prof) {
+        const { rating, reviewCount } = await ratingFor(db, args.userId);
+        level = computeSkillLevel({
+          credentialsReviewed: prof.credentialsReviewed,
+          testPassed: passed || (await latestSkillTest(db, args.userId, prof.category))?.passed === true,
+          completed: await completedContractsCount(db, args.userId),
+          rating,
+          reviewCount,
+          isPro: prof.isPro,
+        });
+        await notify(db, args.userId, "verification", passed
+          ? `Aprobaste la prueba de habilidad de ${args.category} con ${score}/100. Tu nivel de verificación subió: ahora es “${level || "habilidad"}”.`
+          : `Tu resultado en la prueba de habilidad de ${args.category} fue ${score}/100 (se aprueba con ${SKILL_TEST_PASS_SCORE}). Puedes intentarlo de nuevo cuando quieras.`);
+      }
+      ctx.invalidateQueries();
+      return { score, passed, level, correct: correctFlags };
+    },
+  }),
+
+  mySkillTests: defineAction({
+    description: "Lists the user's skill-test attempts and their current triple-verification state (cédula, test, performance, level).",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      attempts: z.array(z.object({ id: z.number(), category: z.string(), score: z.number(), passed: z.boolean(), createdAt: z.string() })),
+      level: z.string(),
+      hasCedula: z.boolean(),
+      testPassed: z.boolean(),
+      completedContracts: z.number(),
+      isPro: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.skillTests)
+        .where(eq(schema.skillTests.userId, args.userId))
+        .orderBy(desc(schema.skillTests.id));
+      const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1))[0];
+      let level = "";
+      let testPassed = false;
+      let completed = 0;
+      if (prof) {
+        const test = await latestSkillTest(db, args.userId, prof.category);
+        testPassed = test?.passed ?? false;
+        completed = await completedContractsCount(db, args.userId);
+        const { rating, reviewCount } = await ratingFor(db, args.userId);
+        level = computeSkillLevel({
+          credentialsReviewed: prof.credentialsReviewed,
+          testPassed,
+          completed,
+          rating,
+          reviewCount,
+          isPro: prof.isPro,
+        });
+      }
+      return {
+        attempts: rows.map((r) => ({ id: r.id, category: r.category, score: r.score, passed: r.passed, createdAt: r.createdAt.toISOString() })),
+        level,
+        hasCedula: prof?.credentialsReviewed ?? false,
+        testPassed,
+        completedContracts: completed,
+        isPro: level === "pro",
+      };
+    },
+  }),
+
+  // ---------- Referral program ----------
+
+  referralInfo: defineAction({
+    description: "Referral program state: the user's shareable code, who they invited with each referral's status, the real wallet money earned, and whether their own first-hire discount is still pending (when they arrived invited).",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      code: z.string(),
+      rewardMxn: z.number(),
+      discountMxn: z.number(),
+      invited: z.array(z.object({ id: z.number(), name: z.string(), status: z.string(), createdAt: z.string(), rewardedAt: z.string() })),
+      totalEarned: z.number(),
+      myDiscountPending: z.boolean(),
+      walletBalance: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const code = await ensureReferralCode(db, args.userId);
+      const rows = await db
+        .select()
+        .from(schema.referrals)
+        .where(eq(schema.referrals.referrerId, args.userId))
+        .orderBy(desc(schema.referrals.id));
+      const invited = [];
+      let totalEarned = 0;
+      for (const r of rows) {
+        const u = await db.select().from(schema.users).where(eq(schema.users.id, r.referredId)).limit(1);
+        if (r.status === "rewarded") totalEarned += r.rewardMxn;
+        invited.push({
+          id: r.id,
+          name: u[0]?.name ?? "",
+          status: r.status,
+          createdAt: r.createdAt.toISOString(),
+          rewardedAt: r.rewardedAt ? r.rewardedAt.toISOString() : "",
+        });
+      }
+      const mine = await db.select().from(schema.referrals).where(eq(schema.referrals.referredId, args.userId)).limit(1);
+      const me = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
+      return {
+        code,
+        rewardMxn: REFERRAL_REWARD_MXN,
+        discountMxn: REFERRAL_DISCOUNT_MXN,
+        invited,
+        totalEarned,
+        myDiscountPending: !!mine[0] && !mine[0].discountUsed,
+        walletBalance: me[0]?.walletBalanceMxn ?? 0,
+      };
+    },
+  }),
+
+  // ---------- Saved searches & alerts ----------
+
+  saveSearch: defineAction({
+    description: "Saves a search for alerts: kind=demand (a professional watching open requests of their specialty in their city) or kind=supply (a client watching new professionals). Matching events notify the owner; current matches are computed by searchAlerts.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      kind: z.enum(["demand", "supply"]),
+      query: z.string().trim().max(120).default(""),
+      category: z.string().trim().max(60).default(""),
+      location: z.string().trim().max(120).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "save_search", 30, 60);
+      if (!args.query && !args.category && !args.location) {
+        throw new Error("Define al menos una palabra clave, una categoría o una ciudad para guardar la búsqueda.");
+      }
+      const mine = await db.select().from(schema.savedSearches).where(eq(schema.savedSearches.userId, args.userId));
+      const dup = mine.find((s) => s.kind === args.kind && s.query === args.query && s.category === args.category && s.location === args.location);
+      if (dup) return { id: dup.id };
+      if (mine.length >= 20) throw new Error("Ya tienes 20 búsquedas guardadas. Elimina alguna para guardar otra.");
+      const [s] = await db
+        .insert(schema.savedSearches)
+        .values({ userId: args.userId, kind: args.kind, query: args.query, category: args.category, location: args.location })
+        .returning({ id: schema.savedSearches.id });
+      ctx.invalidateQueries();
+      return { id: s!.id };
+    },
+  }),
+
+  listSavedSearches: defineAction({
+    description: "Lists the user's saved searches with their live match counts (open requests for demand, professionals for supply).",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      searches: z.array(z.object({
+        id: z.number(), kind: z.string(), query: z.string(), category: z.string(), location: z.string(),
+        matches: z.number(), createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.savedSearches)
+        .where(eq(schema.savedSearches.userId, args.userId))
+        .orderBy(desc(schema.savedSearches.id));
+      const openReqs = await db.select().from(schema.requests).where(eq(schema.requests.status, "open"));
+      const allProfiles = await db.select().from(schema.profiles);
+      return {
+        searches: rows.map((s) => ({
+          id: s.id, kind: s.kind, query: s.query, category: s.category, location: s.location,
+          matches: s.kind === "demand"
+            ? openReqs.filter((r) => r.clientId !== args.userId && savedSearchMatchesRequest(s, r)).length
+            : allProfiles.filter((p) => p.userId !== args.userId && savedSearchMatchesProfile(s, p)).length,
+          createdAt: s.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  deleteSavedSearch: defineAction({
+    description: "Deletes one of the user's own saved searches.",
+    request: z.object({ userId: z.number().int().positive(), searchId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.savedSearches).where(eq(schema.savedSearches.id, args.searchId)).limit(1);
+      if (!rows[0] || rows[0].userId !== args.userId) throw new Error("Búsqueda no encontrada.");
+      await db.delete(schema.savedSearches).where(eq(schema.savedSearches.id, args.searchId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  searchAlerts: defineAction({
+    description: "Current real matches for the user's saved searches: open requests matching their demand searches and professionals matching their supply searches.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      requests: z.array(requestShape),
+      professionals: z.array(profileShape),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const searches = await db.select().from(schema.savedSearches).where(eq(schema.savedSearches.userId, args.userId));
+      const demand = searches.filter((s) => s.kind === "demand");
+      const supply = searches.filter((s) => s.kind === "supply");
+      let requests: Array<z.infer<typeof requestShape>> = [];
+      let professionals: Array<z.infer<typeof profileShape>> = [];
+      if (demand.length > 0) {
+        const openReqs = await db
+          .select()
+          .from(schema.requests)
+          .where(eq(schema.requests.status, "open"))
+          .orderBy(desc(schema.requests.id));
+        const matched = openReqs.filter((r) => r.clientId !== args.userId && demand.some((s) => savedSearchMatchesRequest(s, r)));
+        requests = await Promise.all(matched.slice(0, 12).map((r) => toRequest(db, r)));
+      }
+      if (supply.length > 0) {
+        const allProfiles = await db.select().from(schema.profiles).orderBy(desc(schema.profiles.id));
+        const matched = allProfiles.filter((p) => p.userId !== args.userId && supply.some((s) => savedSearchMatchesProfile(s, p)));
+        professionals = await Promise.all(matched.slice(0, 12).map((p) => toProfile(db, p, ctx)));
+      }
+      return { requests, professionals };
+    },
+  }),
+
+  // ---------- Recurring plans ----------
+
+  createRecurringPlan: defineAction({
+    description: "Creates a monthly recurring plan with a professional (e.g. 4 sessions a month, monthly maintenance): the first month is charged immediately through the same KYVA PAY settlement flow as any contract (escrow double track included), and each following charge is due every 30 days until the client cancels.",
+    request: z.object({
+      clientId: z.number().int().positive(),
+      professionalId: z.number().int().positive(),
+      title: z.string().trim().min(5).max(140),
+      detail: z.string().trim().max(200).default(""),
+      amountMxn: z.number().int().min(50).max(1000000),
+      method: z.enum(["card", "spei"]).default("card"),
+      includeNda: z.boolean().default(false),
+      ipTransfer: z.boolean().default(false),
+    }),
+    response: z.object({ planId: z.number(), contractId: z.number(), reference: z.string(), mode: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.clientId);
+      await enforceRateLimit(db, `user:${args.clientId}`, "recurring_plan", 5, 60);
+      if (args.professionalId === args.clientId) throw new Error("No puedes crear un plan recurrente contigo mismo.");
+      const proUser = await db.select().from(schema.users).where(eq(schema.users.id, args.professionalId)).limit(1);
+      if (!proUser[0] || proUser[0].status !== "active") throw new Error("Profesional no encontrado.");
+      const now = new Date();
+      const [plan] = await db
+        .insert(schema.recurringPlans)
+        .values({
+          clientId: args.clientId,
+          professionalId: args.professionalId,
+          title: args.title,
+          detail: args.detail,
+          amountMxn: args.amountMxn,
+          method: args.method,
+          status: "active",
+          nextChargeAt: new Date(now.getTime() + 30 * 864e5),
+          lastChargeAt: now,
+          chargesCount: 1,
+        })
+        .returning({ id: schema.recurringPlans.id });
+      const scopeParts = [args.detail];
+      if (args.includeNda) scopeParts.push("Cláusula KYVA incluida sin costo: acuerdo de confidencialidad (NDA) — ambas partes se obligan a no divulgar la información compartida durante esta contratación.");
+      if (args.ipTransfer) scopeParts.push("Cláusula KYVA incluida sin costo: la propiedad intelectual del trabajo entregado se cede al cliente al confirmarse el pago.");
+      const [contractIdRow] = await db
+        .insert(schema.contracts)
+        .values({
+          clientId: args.clientId,
+          professionalId: args.professionalId,
+          title: args.title,
+          scope: scopeParts.filter(Boolean).join("\n"),
+          amount: args.amountMxn,
+          status: "pending_payment",
+          includeNda: args.includeNda,
+          ipTransfer: args.ipTransfer,
+          recurringPlanId: plan!.id,
+        })
+        .returning({ id: schema.contracts.id });
+      const contract = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, contractIdRow!.id)).limit(1))[0];
+      const settled = await settleContractPayment(db, contract!, args.clientId, args.method);
+      await notify(db, args.professionalId, "contract", `Nuevo plan recurrente: “${args.title}” por ${moneyFmt(args.amountMxn)} al mes${args.detail ? ` (${args.detail})` : ""}. El primer mes ya quedó cobrado con KYVA PAY.`);
+      ctx.invalidateQueries();
+      return { planId: plan!.id, contractId: contract!.id, reference: settled.reference, mode: settled.mode };
+    },
+  }),
+
+  listRecurringPlans: defineAction({
+    description: "Lists the user's recurring plans (as client or professional). Due monthly charges are processed first — each creates its own contract + payment + settlement — so an active plan really does charge automatically every 30 days; cancelled plans never charge again.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      plans: z.array(z.object({
+        id: z.number(), title: z.string(), detail: z.string(), amountMxn: z.number(), method: z.string(),
+        status: z.string(), role: z.string(), otherName: z.string(), chargesCount: z.number(),
+        nextChargeAt: z.string(), lastChargeAt: z.string(), createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      // Automatic monthly charges: any active plan whose due date has
+      // arrived is charged now, exactly like its first month.
+      const due = await db
+        .select()
+        .from(schema.recurringPlans)
+        .where(and(eq(schema.recurringPlans.clientId, args.userId), eq(schema.recurringPlans.status, "active")));
+      const now = Date.now();
+      for (const plan of due) {
+        if (plan.nextChargeAt.getTime() <= now) {
+          const monthLabel = new Date().toLocaleDateString("es-MX", { month: "long", year: "numeric" });
+          const [contractIdRow] = await db
+            .insert(schema.contracts)
+            .values({
+              clientId: plan.clientId,
+              professionalId: plan.professionalId,
+              title: `${plan.title} · ${monthLabel}`,
+              scope: plan.detail,
+              amount: plan.amountMxn,
+              status: "pending_payment",
+              recurringPlanId: plan.id,
+            })
+            .returning({ id: schema.contracts.id });
+          const contract = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, contractIdRow!.id)).limit(1))[0];
+          await settleContractPayment(db, contract!, plan.clientId, plan.method);
+          await db
+            .update(schema.recurringPlans)
+            .set({
+              chargesCount: plan.chargesCount + 1,
+              lastChargeAt: new Date(),
+              nextChargeAt: new Date(plan.nextChargeAt.getTime() + 30 * 864e5),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.recurringPlans.id, plan.id));
+        }
+      }
+      const rows = await db
+        .select()
+        .from(schema.recurringPlans)
+        .where(or(eq(schema.recurringPlans.clientId, args.userId), eq(schema.recurringPlans.professionalId, args.userId)))
+        .orderBy(desc(schema.recurringPlans.id));
+      const out = [];
+      for (const p of rows) {
+        const otherId = p.clientId === args.userId ? p.professionalId : p.clientId;
+        const other = await db.select().from(schema.users).where(eq(schema.users.id, otherId)).limit(1);
+        out.push({
+          id: p.id, title: p.title, detail: p.detail, amountMxn: p.amountMxn, method: p.method,
+          status: p.status, role: p.clientId === args.userId ? "client" : "professional",
+          otherName: other[0]?.name ?? "", chargesCount: p.chargesCount,
+          nextChargeAt: p.nextChargeAt.toISOString(),
+          lastChargeAt: p.lastChargeAt ? p.lastChargeAt.toISOString() : "",
+          createdAt: p.createdAt.toISOString(),
+        });
+      }
+      return { plans: out };
+    },
+  }),
+
+  cancelRecurringPlan: defineAction({
+    description: "Cancels a recurring plan in one step: no future monthly charges are made; the already-paid current month is never clawed back.",
+    request: z.object({ userId: z.number().int().positive(), planId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      const rows = await db.select().from(schema.recurringPlans).where(eq(schema.recurringPlans.id, args.planId)).limit(1);
+      const plan = rows[0];
+      if (!plan || (plan.clientId !== args.userId && plan.professionalId !== args.userId)) throw new Error("Plan no encontrado.");
+      if (plan.status !== "active") throw new Error("Este plan ya está cancelado.");
+      await db.update(schema.recurringPlans).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.recurringPlans.id, plan.id));
+      const otherId = plan.clientId === args.userId ? plan.professionalId : plan.clientId;
+      await notify(db, otherId, "contract", `El plan recurrente “${plan.title}” fue cancelado: no se harán más cargos mensuales. El mes ya pagado se mantiene sin cambios.`);
+      await notify(db, args.userId, "contract", `Cancelaste el plan recurrente “${plan.title}”. No se harán más cargos; el mes en curso ya pagado se mantiene.`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // ---------- Mi contabilidad (panel fiscal del profesional) ----------
+
+  accounting: defineAction({
+    description: "Mi contabilidad: the professional's fiscal panel computed only from real ledger rows — monthly gross income, KYVA commissions, guaranteed and held settlements, wallet deposits with their 2% fee, referral credits, and a per-entry list ready to export for their accountant.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      months: z.array(z.object({
+        month: z.string(),
+        grossIncome: z.number(),
+        commission: z.number(),
+        netIncome: z.number(),
+        heldIncome: z.number(),
+        depositsGross: z.number(),
+        depositsFee: z.number(),
+        depositsNet: z.number(),
+        referralCredits: z.number(),
+        subscriptionsPaid: z.number(),
+      })),
+      entries: z.array(z.object({
+        date: z.string(), kind: z.string(), concept: z.string(),
+        gross: z.number(), commission: z.number(), net: z.number(), reference: z.string(),
+      })),
+      totals: z.object({
+        grossIncome: z.number(), commission: z.number(), netIncome: z.number(),
+        heldIncome: z.number(), referralCredits: z.number(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await processEscrowAutoReleases(db);
+      const monthKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+      interface MonthAgg { grossIncome: number; commission: number; netIncome: number; heldIncome: number; depositsGross: number; depositsFee: number; depositsNet: number; referralCredits: number; subscriptionsPaid: number }
+      const blank = (): MonthAgg => ({ grossIncome: 0, commission: 0, netIncome: 0, heldIncome: 0, depositsGross: 0, depositsFee: 0, depositsNet: 0, referralCredits: 0, subscriptionsPaid: 0 });
+      const byMonth = new Map<string, MonthAgg>();
+      const agg = (key: string): MonthAgg => {
+        const m = byMonth.get(key) ?? blank();
+        byMonth.set(key, m);
+        return m;
+      };
+      const entries: Array<{ date: string; kind: string; concept: string; gross: number; commission: number; net: number; reference: string }> = [];
+      // Income: confirmed service payments where the user is the pro.
+      const income = await db
+        .select()
+        .from(schema.payments)
+        .where(and(eq(schema.payments.counterpartyId, args.userId), eq(schema.payments.kind, "service"), eq(schema.payments.status, "confirmed_test")))
+        .orderBy(desc(schema.payments.id));
+      const payoutRows = await db.select().from(schema.payouts).where(eq(schema.payouts.professionalId, args.userId));
+      const payoutByPayment = new Map(payoutRows.map((p) => [p.paymentId, p]));
+      for (const p of income) {
+        const eff = p.commissionMxn > 0 || p.proNetMxn > 0 ? { commission: p.commissionMxn, proNet: p.proNetMxn } : splitServicePayment(p.amount);
+        const contract = p.contractId
+          ? (await db.select().from(schema.contracts).where(eq(schema.contracts.id, p.contractId)).limit(1))[0]
+          : undefined;
+        const po = payoutByPayment.get(p.id);
+        const m = agg(monthKey(p.createdAt));
+        m.grossIncome += p.amount;
+        m.commission += eff.commission;
+        if (po?.status === "held") m.heldIncome += eff.proNet;
+        else m.netIncome += eff.proNet;
+        entries.push({
+          date: p.createdAt.toISOString(), kind: po?.status === "held" ? "Ingreso retenido (KYVA ESCROW)" : "Ingreso por contratación",
+          concept: contract?.title ?? "Contratación", gross: p.amount, commission: eff.commission, net: eff.proNet,
+          reference: po?.reference ?? p.reference,
+        });
+      }
+      // Wallet deposits (the user funding their own wallet).
+      const deps = await db.select().from(schema.walletDeposits).where(eq(schema.walletDeposits.userId, args.userId)).orderBy(desc(schema.walletDeposits.id));
+      for (const d of deps) {
+        const m = agg(monthKey(d.createdAt));
+        m.depositsGross += d.grossMxn;
+        m.depositsFee += d.feeMxn;
+        m.depositsNet += d.netMxn;
+        entries.push({ date: d.createdAt.toISOString(), kind: "Depósito a KYVA WALLET", concept: "Fondeo de wallet (cargo por depósito 2%)", gross: d.grossMxn, commission: d.feeMxn, net: d.netMxn, reference: d.reference });
+      }
+      // Subscriptions the user paid (100% to KYVA).
+      const subs = await db
+        .select()
+        .from(schema.payments)
+        .where(and(eq(schema.payments.userId, args.userId), eq(schema.payments.kind, "subscription"), eq(schema.payments.status, "confirmed_test")));
+      for (const p of subs) {
+        agg(monthKey(p.createdAt)).subscriptionsPaid += p.amount;
+        entries.push({ date: p.createdAt.toISOString(), kind: "Membresía KYVA", concept: p.plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL", gross: p.amount, commission: 0, net: -p.amount, reference: p.reference });
+      }
+      // Referral credits (real wallet money, both directions of the row).
+      const refs = await db
+        .select()
+        .from(schema.referrals)
+        .where(or(eq(schema.referrals.referrerId, args.userId), eq(schema.referrals.referredId, args.userId)));
+      for (const r of refs) {
+        if (r.status !== "rewarded" || !r.rewardedAt) continue;
+        agg(monthKey(r.rewardedAt)).referralCredits += r.rewardMxn;
+        entries.push({
+          date: r.rewardedAt.toISOString(), kind: "Crédito por referido",
+          concept: r.referrerId === args.userId ? "Recompensa por invitar (primera contratación del invitado)" : "Recompensa de bienvenida por invitación",
+          gross: r.rewardMxn, commission: 0, net: r.rewardMxn, reference: `KYVA-REF-${r.id}`,
+        });
+      }
+      entries.sort((a, b) => b.date.localeCompare(a.date));
+      // Last 12 calendar months, newest first.
+      const months = [];
+      const now = new Date();
+      for (let i = 0; i < 12; i++) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        const key = monthKey(d);
+        months.push({ month: key, ...(byMonth.get(key) ?? blank()) });
+      }
+      const totals = months.reduce(
+        (a, m) => ({
+          grossIncome: a.grossIncome + m.grossIncome,
+          commission: a.commission + m.commission,
+          netIncome: a.netIncome + m.netIncome,
+          heldIncome: a.heldIncome + m.heldIncome,
+          referralCredits: a.referralCredits + m.referralCredits,
+        }),
+        { grossIncome: 0, commission: 0, netIncome: 0, heldIncome: 0, referralCredits: 0 },
+      );
+      return { months, entries: entries.slice(0, 300), totals };
+    },
+  }),
+
+  // ---------- KYVA PRO curation (KYVA ADMIN) ----------
+
+  adminProCuration: defineAction({
+    description: "KYVA ADMIN: every professional profile with its computed triple-verification level, performance counters and PRO curation flag, for the KYVA PRO curation panel.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      profiles: z.array(z.object({
+        profileId: z.number(), userId: z.number(), name: z.string(), category: z.string(),
+        level: z.string(), hasCedula: z.boolean(), testPassed: z.boolean(),
+        completedContracts: z.number(), rating: z.number().nullable(), reviewCount: z.number(), isPro: z.boolean(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.profiles).orderBy(desc(schema.profiles.id));
+      const out = [];
+      for (const p of rows) {
+        const owner = await db.select().from(schema.users).where(eq(schema.users.id, p.userId)).limit(1);
+        const test = await latestSkillTest(db, p.userId, p.category);
+        const completed = await completedContractsCount(db, p.userId);
+        const { rating, reviewCount } = await ratingFor(db, p.userId);
+        const level = computeSkillLevel({
+          credentialsReviewed: p.credentialsReviewed,
+          testPassed: test?.passed ?? false,
+          completed,
+          rating,
+          reviewCount,
+          isPro: p.isPro,
+        });
+        out.push({
+          profileId: p.id, userId: p.userId, name: p.businessName || owner[0]?.name || "", category: p.category,
+          level, hasCedula: p.credentialsReviewed, testPassed: test?.passed ?? false,
+          completedContracts: completed, rating, reviewCount, isPro: level === "pro",
+        });
+      }
+      return { profiles: out };
+    },
+  }),
+
+  adminSetPro: defineAction({
+    description: "KYVA ADMIN curates KYVA PRO: grants or revokes the PRO curation flag on a professional profile. The flag only takes visible effect when the profile also holds the cédula and a passed skill test (the level computation enforces it).",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      profileId: z.number().int().positive(),
+      isPro: z.boolean(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.id, args.profileId)).limit(1))[0];
+      if (!prof) throw new Error("Perfil no encontrado.");
+      await db.update(schema.profiles).set({ isPro: args.isPro }).where(eq(schema.profiles.id, prof.id));
+      await notify(db, prof.userId, "verification", args.isPro
+        ? "KYVA ADMIN te incluyó en la curaduría KYVA PRO. Tu insignia PRO se muestra mientras mantengas tu cédula comprobada y tu prueba de habilidad aprobada."
+        : "KYVA ADMIN retiró tu curaduría KYVA PRO. Tu nivel de verificación sigue siendo el que marcan tu cédula, tu prueba de habilidad y tu desempeño.");
       ctx.invalidateQueries();
       return { ok: true as const };
     },

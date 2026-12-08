@@ -251,6 +251,36 @@ export function Chip({ children, tone = "neutral" }: { children: ReactNode; tone
   );
 }
 
+/**
+ * Triple-verification level badge: KYVA PRO (gold), Triple verificación
+ * (cédula + skill test) and Habilidad verificada (skill test). The
+ * level is computed server-side from real rows only.
+ */
+export function LevelBadge({ profile, size = "md" }: { profile: Profile; size?: "sm" | "md" }) {
+  const level = profile.skillLevel;
+  if (!level || level === "cedula") return null;
+  const pad = size === "sm" ? "px-2 py-0.5 text-[10px]" : "px-2.5 py-1 text-[11px]";
+  if (level === "pro") {
+    return (
+      <span className={`inline-flex items-center gap-1 rounded-full bg-[#e8a33d] font-extrabold tracking-wide text-[#3a2703] ${pad}`}>
+        <Crown size={size === "sm" ? 11 : 13} aria-hidden="true" /> {t("level.pro")}
+      </span>
+    );
+  }
+  if (level === "experto") {
+    return (
+      <span className={`inline-flex items-center gap-1 rounded-full bg-[var(--navy)] font-bold text-white ${pad}`}>
+        <ShieldCheck size={size === "sm" ? 11 : 13} aria-hidden="true" /> {t("level.experto")}
+      </span>
+    );
+  }
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] font-bold text-[var(--accent-strong)] ${pad}`}>
+      <BadgeCheck size={size === "sm" ? 11 : 13} aria-hidden="true" /> {t("level.habilidad")}
+    </span>
+  );
+}
+
 export function VerifiedBadges({ profile, size = 14 }: { profile: Profile; size?: number }) {
   const items: Array<{ ok: boolean; label: string; Icon: typeof ShieldCheck }> = [
     { ok: profile.identityVerified, label: t("badge.identity"), Icon: ShieldCheck },
@@ -1003,10 +1033,16 @@ export function ProCard({
         {/* Fixed-height badge row: present on every card (empty when the
             professional is verified) so all cards in a grid line up at
             exactly the same height. */}
-        <span className="mt-2 flex h-6 items-center">
+        <span className="mt-2 flex h-6 items-center gap-1.5">
           {!profile.credentialsReviewed && (
             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--amber-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--amber)]">
               <TriangleAlert size={11} aria-hidden="true" /> {t("alert.nocedulaChip")}
+            </span>
+          )}
+          <LevelBadge profile={profile} size="sm" />
+          {profile.completedContracts > 0 && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--faint)]">
+              {profile.completedContracts} {t("level.completed")}
             </span>
           )}
         </span>

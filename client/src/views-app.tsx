@@ -5,14 +5,14 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Bell, Briefcase, CalendarClock, Camera, Check, CircleDollarSign, CreditCard, Crown, FileCheck2,
-HandHeart, Heart, ImagePlus, Landmark, Lock, MessageCircle, Pencil, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
+ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, CreditCard, Crown, FileCheck2,
+GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, MessageCircle, Pencil, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import type { Shell } from "./types";
 import {
-Avatar, Chip, EmptyState, FIELDS, PasswordChecklist, PasswordField, RatingSummary, ShareButtons, Stars, VerifiedBadges,
+Avatar, Chip, EmptyState, FIELDS, LevelBadge, PasswordChecklist, PasswordField, RatingSummary, ShareButtons, Stars, VerifiedBadges,
 contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort,
 passwordMeetsPolicy, proposalStatus, urgencyLabel,
 } from "./ui";
@@ -442,6 +442,7 @@ function ClientDashboard({ shell }: { shell: Shell }) {
           <button type="button" onClick={() => shell.go({ name: "contracts" })} className="mt-4 inline-flex items-center gap-1 text-sm font-bold text-[var(--accent)]">Ver todas mis contrataciones <ArrowRight size={15} aria-hidden="true" /></button>
         )}
       </section>
+      <ReferralsPanel shell={shell} />
     </div>
   );
 }
@@ -568,6 +569,7 @@ function ProDashboard({ shell }: { shell: Shell }) {
           })}
         </ul>
       </section>
+      <ReferralsPanel shell={shell} />
     </div>
   );
 }
@@ -746,6 +748,91 @@ function WorkspacePanel({ contractId, userId, role }: { contractId: number; user
   );
 }
 
+// ---------------- Recurring plans (contratos recurrentes) ----------------
+
+function RecurringPlansPanel({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const plans = useQuery({ queryKey: ["recurringPlans", userId], queryFn: () => api.listRecurringPlans({ userId }) });
+  const [notice, setNotice] = useState("");
+  const cancel = useMutation({
+    mutationFn: async (planId: number) => await api.cancelRecurringPlan({ userId, planId }),
+    onSuccess: () => { setNotice("Plan cancelado: no se harán más cargos mensuales."); qc.invalidateQueries({ queryKey: ["recurringPlans", userId] }); qc.invalidateQueries({ queryKey: ["contracts", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo cancelar el plan."),
+  });
+  const list = plans.data?.plans ?? [];
+  if (plans.data && list.length === 0) return null;
+  return (
+    <section aria-labelledby="rec-h" className="mt-10">
+      <h2 id="rec-h" className="text-xl font-extrabold text-[var(--text)]">Planes recurrentes</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">Planes mensuales con cobro automático cada 30 días vía KYVA PAY. Cancelar es un solo paso y el mes ya pagado nunca se retira.</p>
+      {notice && <p className="mt-3 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      <ul className="mt-4 space-y-3">
+        {list.map((p) => (
+          <li key={p.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+            <span className="min-w-0 flex-1">
+              <span className="block font-extrabold text-[var(--text)]">{p.title}</span>
+              <span className="block text-sm text-[var(--dim)]">
+                {p.role === "client" ? `Profesional: ${p.otherName}` : `Cliente: ${p.otherName}`} · {money(p.amountMxn)}/mes{p.detail ? ` · ${p.detail}` : ""} · {p.chargesCount} {p.chargesCount === 1 ? "cargo" : "cargos"}
+                {p.status === "active" ? ` · Próximo cargo: ${fmtDate(p.nextChargeAt)}` : ""}
+              </span>
+            </span>
+            <Chip tone={p.status === "active" ? "green" : "neutral"}>{p.status === "active" ? "Activo" : "Cancelado"}</Chip>
+            {p.status === "active" && (
+              <button type="button" disabled={cancel.isPending} onClick={() => cancel.mutate(p.id)} className="rounded-lg px-3 py-2 text-sm font-semibold text-[var(--red)] disabled:opacity-50">
+                Cancelar plan
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+// ---------------- Referral program ----------------
+
+export function ReferralsPanel({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const info = useQuery({ queryKey: ["referralInfo", userId], queryFn: () => api.referralInfo({ userId }) });
+  if (!info.data) return null;
+  const d = info.data;
+  return (
+    <section aria-labelledby="ref-h" className="mt-9 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 id="ref-h" className="text-xl font-extrabold text-[var(--text)]">Invita y gana dinero real</h2>
+          <p className="mt-1 max-w-xl text-sm leading-relaxed text-[var(--dim)]">
+            Comparte tu código. Cuando tu invitado complete su primera contratación, ambos reciben {money(d.rewardMxn)} reales
+            en su KYVA WALLET — no son créditos, no vencen — y tu invitado además recibe un descuento de {money(d.discountMxn)} en esa primera contratación, cubierto por KYVA.
+          </p>
+        </div>
+        <div className="rounded-2xl bg-[var(--navy)] px-5 py-4 text-white">
+          <p className="text-[11px] font-bold uppercase tracking-wide text-white/60">Tu código</p>
+          <p className="mt-0.5 text-xl font-extrabold tracking-wide">{d.code}</p>
+        </div>
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <ShareButtons text={`Únete a KYVA AGENCY con mi código de invitación ${d.code}: regístrate, y en tu primera contratación ambos ganamos ${money(d.rewardMxn)} reales en KYVA WALLET y tú un descuento de ${money(d.discountMxn)}.`} />
+        <p className="text-sm font-semibold text-[var(--dim)]">
+          Ganado hasta hoy: <span className="font-extrabold text-[var(--text)]">{money(d.totalEarned)}</span>
+          {d.myDiscountPending && <span className="ml-2 rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-xs font-bold text-[#14704f]">Tienes un descuento de referido pendiente para tu primera contratación</span>}
+        </p>
+      </div>
+      {d.invited.length > 0 && (
+        <ul className="mt-4 space-y-2">
+          {d.invited.map((r) => (
+            <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5 text-sm">
+              <span className="font-bold text-[var(--text)]">{r.name}</span>
+              <Chip tone={r.status === "rewarded" ? "green" : "blue"}>{r.status === "rewarded" ? `Recompensa acreditada · ${fmtDate(r.rewardedAt)}` : "Registrado · falta su primera contratación"}</Chip>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export function Contracts({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
   const qc = useQueryClient();
@@ -759,6 +846,11 @@ export function Contracts({ shell }: { shell: Shell }) {
       await api.updateContractStatus({ contractId: args.contractId, userId, action: args.action }),
     onSuccess: () => { setNotice("Estado actualizado. Avisamos a la otra parte."); qc.invalidateQueries({ queryKey: ["contracts", userId] }); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar."),
+  });
+  const release = useMutation({
+    mutationFn: async (contractId: number) => await api.releaseEscrow({ contractId, userId }),
+    onSuccess: () => { setNotice("Pago liberado: la liquidación del profesional ya quedó garantizada a su nombre."); qc.invalidateQueries({ queryKey: ["contracts", userId] }); qc.invalidateQueries({ queryKey: ["wallet", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo liberar el pago."),
   });
   const sendReview = useMutation({
     mutationFn: async (contractId: number) =>
@@ -828,6 +920,46 @@ export function Contracts({ shell }: { shell: Shell }) {
                   <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">El profesional recibe (95%), a su cuenta bancaria vía Stripe Connect</dt><dd className="font-bold text-[var(--text)]">{money(selected.amount - Math.round(selected.amount * 0.05))}</dd></div>
                 </dl>
                 <p className="mt-2.5 text-xs leading-relaxed text-[var(--faint)]">Entorno de pruebas: ningún cargo real. El mismo desglose quedó registrado en el comprobante de pago de ambas partes.</p>
+              </div>
+            )}
+            {selected.escrowStatus === "held" && (
+              <div className="mt-4 rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-4 py-3.5" role="status">
+                <p className="flex items-center gap-2 text-sm font-extrabold text-[var(--accent-strong)]">
+                  <Lock size={16} aria-hidden="true" /> Pago protegido con KYVA ESCROW · retenido
+                </p>
+                <p className="mt-1.5 text-sm leading-relaxed text-[var(--accent-strong)]">
+                  {selected.role === "client"
+                    ? selected.deliveredAt
+                      ? `El profesional ya entregó. Si todo está correcto, libera el pago ahora; si no haces nada, se liberará automáticamente el ${fmtDateTime(new Date(new Date(selected.deliveredAt).getTime() + 48 * 3600_000).toISOString())} (48 horas después de la entrega). Si algo salió mal, abre una disputa antes de que se libere.`
+                      : "Tu dinero está retenido y protegido: el profesional recibe su 95% solo cuando apruebes la entrega, o automáticamente 48 horas después de que la marque entregada si no respondes."
+                    : "Tu liquidación del 95% está retenida con folio propio: se libera en cuanto el cliente apruebe la entrega, o automáticamente 48 horas después de que la marques entregada. En cuanto se libere quedará garantizada en tu KYVA WALLET."}
+                </p>
+                {selected.role === "client" && (
+                  <button type="button" disabled={release.isPending} onClick={() => release.mutate(selected.id)} className="mt-3 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-[var(--on-accent)] disabled:opacity-50">
+                    Liberar el pago ahora
+                  </button>
+                )}
+              </div>
+            )}
+            {(selected.escrowStatus === "released" || selected.escrowStatus === "auto_released") && (
+              <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[#14704f]" role="status">
+                <BadgeCheck size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+                {selected.escrowStatus === "auto_released"
+                  ? "El pago protegido se liberó automáticamente al cumplirse las 48 horas desde la entrega sin respuesta del cliente. La liquidación del profesional ya está garantizada."
+                  : "El cliente aprobó la entrega y el pago protegido se liberó: la liquidación del profesional ya está garantizada con su folio."}
+              </p>
+            )}
+            {selected.paymentMode === "immediate" && selected.status !== "pending_payment" && selected.status !== "cancelled" && selected.status !== "refunded" && (
+              <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm font-semibold leading-relaxed text-[var(--dim)]" role="status">
+                <ShieldCheck size={16} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" />
+                Vía inmediata: este profesional tiene historial verificado en KYVA, así que su liquidación del 95% quedó garantizada desde el pago, sin retención.
+              </p>
+            )}
+            {(selected.includeNda || selected.ipTransfer) && (
+              <div className="mt-4 flex flex-wrap gap-2">
+                {selected.includeNda && <Chip tone="blue"><Lock size={12} aria-hidden="true" /> NDA incluido (gratis)</Chip>}
+                {selected.ipTransfer && <Chip tone="blue"><FileCheck2 size={12} aria-hidden="true" /> Cesión de propiedad intelectual al pagar (gratis)</Chip>}
+                {selected.referralDiscountMxn > 0 && <Chip tone="green">Descuento de referido aplicado: {money(selected.referralDiscountMxn)} cubiertos por KYVA</Chip>}
               </div>
             )}
             {selected.status === "refund_requested" && (
@@ -916,6 +1048,7 @@ export function Contracts({ shell }: { shell: Shell }) {
           </article>
         )}
       </div>
+      <RecurringPlansPanel shell={shell} />
     </div>
   );
 }
@@ -1787,8 +1920,13 @@ export function WalletView({ shell }: { shell: Shell }) {
     <div className="mx-auto max-w-4xl px-4 py-8">
       <PageTitle title="KYVA WALLET" sub="Tus ingresos como profesional: pagos recibidos, liquidaciones y comprobantes." />
       <p className="mt-4 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[#14704f]">
-        Garantía KYVA: en el momento en que un cliente paga tu contratación, tu liquidación del 95% queda registrada a tu nombre con folio propio (KYVA-LIQ). No depende de que nadie la apruebe después: KYVA retiene únicamente su comisión del 5% y tu neto es tuyo desde ese segundo. KYVA no custodia fondos: con el cobro en vivo, Stripe Connect transfiere cada liquidación a tu cuenta bancaria.
+        Garantía KYVA: en el momento en que un cliente paga tu contratación, tu liquidación del 95% queda registrada a tu nombre con folio propio (KYVA-LIQ). Con historial verificado queda garantizada desde ese segundo; en relaciones nuevas queda retenida con KYVA ESCROW y se libera al aprobarse la entrega o 48 horas después. KYVA retiene únicamente su comisión del 5%. KYVA no custodia fondos: con el cobro en vivo, Stripe Connect transfiere cada liquidación a tu cuenta bancaria.
       </p>
+      {(wallet.data?.totalHeld ?? 0) > 0 && (
+        <p className="mt-3 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]" role="status">
+          Tienes {money(wallet.data?.totalHeld ?? 0)} retenidos en KYVA ESCROW ({wallet.data?.heldCount ?? 0} contrataciones nuevas): se liberan cuando el cliente apruebe la entrega o 48 horas después de que la marques entregada.
+        </p>
+      )}
       <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-[var(--radius)] bg-[var(--navy)] p-5 text-white">
           <p className="text-xs font-bold text-white/60">Tu dinero garantizado · 95%</p>
@@ -1807,6 +1945,11 @@ export function WalletView({ shell }: { shell: Shell }) {
           <p className="text-xs font-bold text-[var(--faint)]">Contrataciones por cobrar</p>
           <p className="mt-1 text-3xl font-extrabold text-[var(--text)]">{wallet.data?.pendingContracts ?? 0}</p>
         </div>
+      </div>
+
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-5 py-4">
+        <p className="text-sm font-semibold text-[var(--dim)]"><span className="font-extrabold text-[var(--text)]">Mi contabilidad:</span> ingresos, comisiones, depósitos y retiros por mes, listos para tu contador y exportables.</p>
+        <button type="button" onClick={() => shell.go({ name: "accounting" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Abrir mi contabilidad</button>
       </div>
 
       <section aria-labelledby="wallet-payout-h" className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
@@ -1900,6 +2043,8 @@ export function WalletView({ shell }: { shell: Shell }) {
               <span className="block font-extrabold text-[var(--text)]">+{money(p.proNetMxn)}</span>
               {p.payoutStatus === "guaranteed" ? (
                 <Chip tone="green">Liquidación garantizada</Chip>
+              ) : p.payoutStatus === "held" ? (
+                <Chip tone="amber">Retenida · KYVA ESCROW</Chip>
               ) : p.payoutStatus === "reversed" ? (
                 <Chip tone="red">Revertida por reembolso</Chip>
               ) : (
@@ -1909,6 +2054,118 @@ export function WalletView({ shell }: { shell: Shell }) {
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+// ---------------- Mi contabilidad (panel fiscal) ----------------
+
+export function Accounting({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const acc = useQuery({ queryKey: ["accounting", userId], queryFn: () => api.accounting({ userId }) });
+  const [month, setMonth] = useState("");
+  const months = acc.data?.months ?? [];
+  const selected = months.find((m) => m.month === month) ?? months[0];
+  const entries = (acc.data?.entries ?? []).filter((e) => !selected || e.date.startsWith(selected.month));
+  const monthLabel = (key: string) => {
+    const [y = "", m = ""] = key.split("-");
+    const d = new Date(Number(y), Number(m) - 1, 1);
+    return d.toLocaleDateString("es-MX", { month: "long", year: "numeric" });
+  };
+  const download = (filename: string, content: string, type: string) => {
+    const url = URL.createObjectURL(new Blob([content], { type }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+  const exportCsv = () => {
+    const esc = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
+    const lines = [
+      ["Fecha", "Tipo", "Concepto", "Bruto (MXN)", "Comisión KYVA (MXN)", "Neto (MXN)", "Folio"].map(esc).join(","),
+      ...entries.map((e) => [fmtDate(e.date), e.kind, e.concept, e.gross, e.commission, e.net, e.reference].map(esc).join(",")),
+    ];
+    download(`kyva-contabilidad-${selected?.month ?? "periodo"}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
+  };
+  const exportReport = () => {
+    if (!selected) return;
+    const rows = entries.map((e) => `<tr><td>${fmtDate(e.date)}</td><td>${e.kind}</td><td>${e.concept}</td><td style="text-align:right">${money(e.gross)}</td><td style="text-align:right">${money(e.commission)}</td><td style="text-align:right">${money(e.net)}</td><td>${e.reference}</td></tr>`).join("");
+    const html = `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>KYVA · Mi contabilidad · ${monthLabel(selected.month)}</title><style>body{font-family:Arial,sans-serif;color:#111318;margin:32px}h1{font-size:20px}table{border-collapse:collapse;width:100%;margin-top:16px}th,td{border:1px solid #ccc;padding:6px 8px;font-size:12px;text-align:left}th{background:#eef0f3}.tot{margin-top:16px;font-size:13px;line-height:1.7}</style></head><body><h1>KYVA AGENCY — Mi contabilidad</h1><p>Profesional: ${shell.user!.name} · Periodo: ${monthLabel(selected.month)} · Generado: ${fmtDate(new Date().toISOString())}</p><div class="tot">Ingresos brutos: <b>${money(selected.grossIncome)}</b> · Comisión KYVA (5%): <b>${money(selected.commission)}</b> · Ingreso neto garantizado: <b>${money(selected.netIncome)}</b> · Retenido en KYVA ESCROW: <b>${money(selected.heldIncome)}</b> · Depósitos a wallet: <b>${money(selected.depositsGross)}</b> (cargo 2%: ${money(selected.depositsFee)}, acreditado: ${money(selected.depositsNet)}) · Créditos por referidos: <b>${money(selected.referralCredits)}</b> · Membresías pagadas: <b>${money(selected.subscriptionsPaid)}</b></div><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto</th><th>Bruto</th><th>Comisión</th><th>Neto</th><th>Folio</th></tr></thead><tbody>${rows || '<tr><td colspan="7">Sin movimientos en este mes.</td></tr>'}</tbody></table><p style="font-size:11px;color:#666">Documento generado desde los registros reales de KYVA (entorno de pruebas de KYVA PAY: ningún cargo es real todavía). Entrégalo a tu contador junto con tus CFDI.</p></body></html>`;
+    download(`kyva-contabilidad-${selected.month}.html`, html, "text/html;charset=utf-8");
+  };
+  return (
+    <div className="mx-auto max-w-5xl px-4 py-8">
+      <PageTitle title="Mi contabilidad" sub="Tus ingresos, comisiones, depósitos y retiros por mes, calculados de los registros reales de KYVA. Listo para tu contador." />
+      {acc.isPending && <p className="mt-6 text-sm text-[var(--dim)]">Cargando tu contabilidad…</p>}
+      {acc.data && selected && (
+        <>
+          <div className="mt-5 flex flex-wrap items-center gap-3">
+            <div>
+              <label htmlFor="acc-month" className={labelCls}>Mes</label>
+              <select id="acc-month" value={selected.month} onChange={(e) => setMonth(e.target.value)} className="mt-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm font-bold text-[var(--text)]">
+                {months.map((m) => <option key={m.month} value={m.month}>{monthLabel(m.month)}</option>)}
+              </select>
+            </div>
+            <div className="ml-auto flex flex-wrap gap-2">
+              <button type="button" onClick={exportCsv} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">Descargar Excel (CSV)</button>
+              <button type="button" onClick={exportReport} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Descargar reporte para PDF</button>
+            </div>
+          </div>
+          <p className="mt-2 text-xs text-[var(--faint)]">El reporte se descarga como página imprimible: ábrelo en tu navegador y elige “Guardar como PDF” al imprimir. El CSV se abre directo en Excel.</p>
+          <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+            {[
+              { label: "Ingresos brutos del mes", value: money(selected.grossIncome) },
+              { label: "Comisión KYVA (5%)", value: money(selected.commission) },
+              { label: "Tu ingreso neto garantizado", value: money(selected.netIncome) },
+              { label: "Retenido en KYVA ESCROW", value: money(selected.heldIncome) },
+              { label: "Depósitos a tu wallet", value: `${money(selected.depositsNet)} acreditados` },
+              { label: "Cargo por depósitos (2%)", value: money(selected.depositsFee) },
+              { label: "Créditos por referidos", value: money(selected.referralCredits) },
+              { label: "Membresías que pagaste", value: money(selected.subscriptionsPaid) },
+            ].map((c) => (
+              <div key={c.label} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+                <p className="text-xl font-extrabold text-[var(--text)]">{c.value}</p>
+                <p className="mt-0.5 text-xs font-semibold text-[var(--faint)]">{c.label}</p>
+              </div>
+            ))}
+          </div>
+          <div className="mt-5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wide text-[var(--faint)]">
+                  <th className="px-4 py-3 font-extrabold">Fecha</th>
+                  <th className="hidden px-4 py-3 font-extrabold md:table-cell">Tipo</th>
+                  <th className="px-4 py-3 font-extrabold">Concepto</th>
+                  <th className="hidden px-4 py-3 text-right font-extrabold sm:table-cell">Bruto</th>
+                  <th className="hidden px-4 py-3 text-right font-extrabold lg:table-cell">Comisión</th>
+                  <th className="px-4 py-3 text-right font-extrabold">Neto</th>
+                  <th className="hidden px-4 py-3 font-extrabold lg:table-cell">Folio</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entries.map((e, i) => (
+                  <tr key={i} className="border-b border-[var(--border)] last:border-0">
+                    <td className="whitespace-nowrap px-4 py-2.5 text-[var(--dim)]">{fmtDate(e.date)}</td>
+                    <td className="hidden px-4 py-2.5 font-semibold text-[var(--text)] md:table-cell">{e.kind}</td>
+                    <td className="px-4 py-2.5 text-[var(--dim)]">{e.concept}<span className="block text-xs text-[var(--faint)] md:hidden">{e.kind} · {e.reference}</span></td>
+                    <td className="hidden px-4 py-2.5 text-right font-semibold text-[var(--text)] sm:table-cell">{money(e.gross)}</td>
+                    <td className="hidden px-4 py-2.5 text-right text-[var(--dim)] lg:table-cell">{e.commission ? `−${money(e.commission)}` : "—"}</td>
+                    <td className="px-4 py-2.5 text-right font-extrabold text-[var(--text)]">{money(e.net)}</td>
+                    <td className="hidden px-4 py-2.5 text-xs text-[var(--faint)] lg:table-cell">{e.reference}</td>
+                  </tr>
+                ))}
+                {entries.length === 0 && (
+                  <tr><td colSpan={7} className="px-4 py-6 text-center text-[var(--dim)]">Sin movimientos en {monthLabel(selected.month)}. Cuando cobres contrataciones o fondees tu wallet, aparecerán aquí con su folio.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          <p className="mt-4 text-xs leading-relaxed text-[var(--faint)]">
+            Últimos 12 meses en total: bruto {money(acc.data.totals.grossIncome)} · comisión KYVA {money(acc.data.totals.commission)} · tu neto garantizado {money(acc.data.totals.netIncome)} · retenido en escrow {money(acc.data.totals.heldIncome)} · referidos {money(acc.data.totals.referralCredits)}. KYVA PAY opera en entorno de pruebas: los importes son registros con folio, ningún cargo es real todavía.
+          </p>
+        </>
+      )}
     </div>
   );
 }
@@ -2099,14 +2356,16 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   const contract = contracts.data?.contracts.find((c) => c.id === contractId);
   const total = kind === "contract" ? (contract?.amount ?? 0) : amount;
   const displayTitle = kind === "contract" ? (contract?.title ?? title) : title;
+  const referral = useQuery({ queryKey: ["referralInfo", userId], queryFn: () => api.referralInfo({ userId }), enabled: kind === "contract" });
+  const discountPending = kind === "contract" && (referral.data?.myDiscountPending ?? false) && total > (referral.data?.discountMxn ?? 100);
   const [method, setMethod] = useState<"card" | "spei">("card");
   const [card, setCard] = useState({ number: "", name: "", expiry: "", cvc: "" });
-  const [done, setDone] = useState<{ reference: string } | null>(null);
+  const [done, setDone] = useState<{ reference: string; mode?: string; discountApplied?: number } | null>(null);
   const [error, setError] = useState("");
 
   const payContract = useMutation({
     mutationFn: async () => await api.payContract({ contractId: contractId!, userId, method }),
-    onSuccess: (r) => setDone({ reference: r.reference }),
+    onSuccess: (r) => setDone({ reference: r.reference, mode: r.mode, discountApplied: r.discountApplied }),
     onError: (e) => setError(e instanceof Error ? e.message : "El pago no pudo procesarse."),
   });
   const subscribe = useMutation({
@@ -2123,8 +2382,11 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
           <h1 className="mt-4 text-2xl font-extrabold text-[var(--text)]">{kind === "contract" ? "Pago confirmado" : "Membresía activa"}</h1>
           <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
             {kind === "contract"
-              ? "El pago quedó registrado con KYVA PAY y el profesional fue notificado. Tu comprobante está en Mis pagos."
+              ? done.mode === "escrow"
+                ? "Tu pago quedó protegido con KYVA ESCROW: el profesional recibe su 95% cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes. El detalle está en tu contratación."
+                : "El pago quedó registrado con KYVA PAY y la liquidación del profesional quedó garantizada al instante (historial verificado). Tu comprobante está en Mis pagos."
               : "Tu membresía quedó activa por 30 días. El comprobante está en Mis pagos y la vigencia en Mi membresía."}
+            {kind === "contract" && (done.discountApplied ?? 0) > 0 && ` Se aplicó tu descuento de referido de ${money(done.discountApplied ?? 0)}, cubierto por KYVA: tu total a pagar fue ${money(total - (done.discountApplied ?? 0))}.`}
           </p>
           <p className="mt-3 text-sm font-bold text-[var(--text)]">Referencia: {done.reference}</p>
           <p className="mt-1 text-xs text-[var(--faint)]">Operación registrada en el entorno de pruebas de KYVA PAY: no se realizó ningún cargo real.</p>
@@ -2174,7 +2436,13 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
         {kind === "contract" && (
           <p className="mb-4 flex items-start gap-2 rounded-xl bg-[var(--green-soft)] px-3.5 py-2.5 text-xs font-semibold leading-relaxed text-[#14704f]">
             <ShieldCheck size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
-            Garantía KYVA: en el momento en que tu pago se confirma, el 95% queda registrado como liquidación garantizada a nombre del profesional, con folio propio que ambos pueden consultar en todo momento. KYVA retiene únicamente su comisión del 5%: el dinero del profesional no depende de trámites posteriores.
+            Garantía KYVA con doble vía: si el profesional tiene historial verificado, su 95% queda garantizado al instante con folio propio. Si es una relación nueva, tu pago queda retenido con KYVA ESCROW y solo se libera cuando apruebes la entrega — o automáticamente 48 horas después de la entrega si no respondes. KYVA retiene únicamente su comisión del 5%.
+          </p>
+        )}
+        {discountPending && (
+          <p className="mb-4 flex items-start gap-2 rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-xs font-semibold leading-relaxed text-[var(--accent-strong)]">
+            <BadgeCheck size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+            Tienes un descuento de referido de {money(referral.data?.discountMxn ?? 100)} para esta, tu primera contratación: se aplica al pagar y KYVA cubre la diferencia — el profesional recibe su 95% completo. Tu total a pagar será {money(total - (referral.data?.discountMxn ?? 100))}.
           </p>
         )}
 
@@ -2236,6 +2504,89 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   );
 }
 
+// ---------------- Service tiers & extras editor ----------------
+
+type TierDraft = { name: string; price: string; deliveryTime: string; features: string };
+type ExtraDraft = { name: string; price: string };
+
+function TierExtraEditor({ tiers, setTiers, extras, setExtras, idPrefix }: {
+  tiers: TierDraft[];
+  setTiers: (t: TierDraft[]) => void;
+  extras: ExtraDraft[];
+  setExtras: (e: ExtraDraft[]) => void;
+  idPrefix: string;
+}) {
+  const updTier = (i: number, patch: Partial<TierDraft>) => setTiers(tiers.map((t, x) => (x === i ? { ...t, ...patch } : t)));
+  const updExtra = (i: number, patch: Partial<ExtraDraft>) => setExtras(extras.map((t, x) => (x === i ? { ...t, ...patch } : t)));
+  return (
+    <div className="grid gap-4">
+      <fieldset className="rounded-2xl border border-[var(--border)] p-4">
+        <legend className="px-1 text-sm font-extrabold text-[var(--text)]">Paquetes por nivel (opcional, hasta 3)</legend>
+        <p className="text-xs leading-relaxed text-[var(--faint)]">Ejemplo: Básico / Estándar / Premium. El cliente elige el nivel al contratar y paga ese precio.</p>
+        <div className="mt-3 grid gap-3">
+          {tiers.map((tier, i) => (
+            <div key={i} className="grid gap-2 rounded-xl bg-[var(--surface-2)] p-3">
+              <div className="grid gap-2 sm:grid-cols-[1fr_130px_1fr]">
+                <div>
+                  <label htmlFor={`${idPrefix}-tier-name-${i}`} className="sr-only">Nombre del paquete {i + 1}</label>
+                  <input id={`${idPrefix}-tier-name-${i}`} {...FIELDS.createService.tiers.name} value={tier.name} onChange={(e) => updTier(i, { name: e.target.value })} placeholder="Nombre (Ej. Premium)" className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)]" />
+                </div>
+                <div>
+                  <label htmlFor={`${idPrefix}-tier-price-${i}`} className="sr-only">Precio del paquete {i + 1} (MXN)</label>
+                  <input id={`${idPrefix}-tier-price-${i}`} type="number" inputMode="numeric" value={tier.price} onChange={(e) => updTier(i, { price: e.target.value })} placeholder="Precio MXN" className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)]" />
+                </div>
+                <div>
+                  <label htmlFor={`${idPrefix}-tier-time-${i}`} className="sr-only">Entrega del paquete {i + 1}</label>
+                  <input id={`${idPrefix}-tier-time-${i}`} {...FIELDS.createService.tiers.deliveryTime} value={tier.deliveryTime} onChange={(e) => updTier(i, { deliveryTime: e.target.value })} placeholder="Entrega (Ej. 48 h)" className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)]" />
+                </div>
+              </div>
+              <div>
+                <label htmlFor={`${idPrefix}-tier-feat-${i}`} className="sr-only">Qué incluye el paquete {i + 1}</label>
+                <input id={`${idPrefix}-tier-feat-${i}`} {...FIELDS.createService.tiers.features} value={tier.features} onChange={(e) => updTier(i, { features: e.target.value })} placeholder="Qué incluye este nivel…" className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)]" />
+              </div>
+              <button type="button" onClick={() => setTiers(tiers.filter((_, x) => x !== i))} className="justify-self-start text-xs font-bold text-[var(--red)]">Quitar paquete</button>
+            </div>
+          ))}
+          {tiers.length < 3 && (
+            <button type="button" onClick={() => setTiers([...tiers, { name: "", price: "", deliveryTime: "", features: "" }])} className="justify-self-start rounded-lg border border-dashed border-[var(--border)] px-3.5 py-2 text-sm font-bold text-[var(--accent)]">
+              + Agregar nivel
+            </button>
+          )}
+        </div>
+      </fieldset>
+      <fieldset className="rounded-2xl border border-[var(--border)] p-4">
+        <legend className="px-1 text-sm font-extrabold text-[var(--text)]">Extras que el cliente puede agregar (opcional, hasta 6)</legend>
+        <p className="text-xs leading-relaxed text-[var(--faint)]">Ejemplo: entrega rápida, revisiones extra, archivos fuente. Se suman al precio al contratar.</p>
+        <div className="mt-3 grid gap-2">
+          {extras.map((extra, i) => (
+            <div key={i} className="flex gap-2">
+              <div className="min-w-0 flex-1">
+                <label htmlFor={`${idPrefix}-extra-name-${i}`} className="sr-only">Nombre del extra {i + 1}</label>
+                <input id={`${idPrefix}-extra-name-${i}`} {...FIELDS.createService.extras.name} value={extra.name} onChange={(e) => updExtra(i, { name: e.target.value })} placeholder="Nombre del extra (Ej. Entrega rápida 24 h)" className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+              </div>
+              <div className="w-32 shrink-0">
+                <label htmlFor={`${idPrefix}-extra-price-${i}`} className="sr-only">Precio del extra {i + 1} (MXN)</label>
+                <input id={`${idPrefix}-extra-price-${i}`} type="number" inputMode="numeric" value={extra.price} onChange={(e) => updExtra(i, { price: e.target.value })} placeholder="Precio MXN" className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+              </div>
+              <button type="button" onClick={() => setExtras(extras.filter((_, x) => x !== i))} className="shrink-0 px-1 text-xs font-bold text-[var(--red)]" aria-label={`Quitar extra ${i + 1}`}>Quitar</button>
+            </div>
+          ))}
+          {extras.length < 6 && (
+            <button type="button" onClick={() => setExtras([...extras, { name: "", price: "" }])} className="justify-self-start rounded-lg border border-dashed border-[var(--border)] px-3.5 py-2 text-sm font-bold text-[var(--accent)]">
+              + Agregar extra
+            </button>
+          )}
+        </div>
+      </fieldset>
+    </div>
+  );
+}
+
+const tiersToApi = (tiers: TierDraft[]) =>
+  tiers.filter((t) => t.name.trim() && Number(t.price || 0) > 0).map((t) => ({ name: t.name.trim(), price: Number(t.price || 0), deliveryTime: t.deliveryTime.trim(), features: t.features.trim() }));
+const extrasToApi = (extras: ExtraDraft[]) =>
+  extras.filter((e) => e.name.trim() && Number(e.price || 0) > 0).map((e) => ({ name: e.name.trim(), price: Number(e.price || 0) }));
+
 // ---------------- Professional profile editor ----------------
 
 export function ProfileEdit({ shell }: { shell: Shell }) {
@@ -2261,6 +2612,12 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
     socialLinks: p?.socialLinks ?? "",
   });
   const [svc, setSvc] = useState({ title: "", description: "", price: "", deliveryTime: "" });
+  const [svcTiers, setSvcTiers] = useState<TierDraft[]>([]);
+  const [svcExtras, setSvcExtras] = useState<ExtraDraft[]>([]);
+  const [editSvcId, setEditSvcId] = useState<number | null>(null);
+  const [editSvc, setEditSvc] = useState({ title: "", description: "", price: "", deliveryTime: "" });
+  const [editTiers, setEditTiers] = useState<TierDraft[]>([]);
+  const [editExtras, setEditExtras] = useState<ExtraDraft[]>([]);
   const [notice, setNotice] = useState("");
   const [responseDraft, setResponseDraft] = useState<Record<number, string>>({});
 
@@ -2286,10 +2643,21 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar el perfil."),
   });
   const addService = useMutation({
-    mutationFn: async () => await api.createService({ userId, title: svc.title, description: svc.description, price: Number(svc.price || 0), deliveryTime: svc.deliveryTime }),
-    onSuccess: () => { setSvc({ title: "", description: "", price: "", deliveryTime: "" }); setNotice("Servicio publicado en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
+    mutationFn: async () => await api.createService({ userId, title: svc.title, description: svc.description, price: Number(svc.price || 0), deliveryTime: svc.deliveryTime, tiers: tiersToApi(svcTiers), extras: extrasToApi(svcExtras) }),
+    onSuccess: () => { setSvc({ title: "", description: "", price: "", deliveryTime: "" }); setSvcTiers([]); setSvcExtras([]); setNotice("Servicio publicado en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo publicar el servicio."),
   });
+  const updateService = useMutation({
+    mutationFn: async () => await api.updateService({ userId, serviceId: editSvcId!, title: editSvc.title, description: editSvc.description, price: Number(editSvc.price || 0), deliveryTime: editSvc.deliveryTime, tiers: tiersToApi(editTiers), extras: extrasToApi(editExtras) }),
+    onSuccess: () => { setEditSvcId(null); setNotice("Servicio actualizado: ya se ve con sus paquetes y extras en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar el servicio."),
+  });
+  const startEditSvc = (s: NonNullable<typeof myServices.data>["services"][number]) => {
+    setEditSvcId(s.id);
+    setEditSvc({ title: s.title, description: s.description, price: String(s.price), deliveryTime: s.deliveryTime });
+    setEditTiers(s.tiers.map((t) => ({ name: t.name, price: String(t.price), deliveryTime: t.deliveryTime, features: t.features })));
+    setEditExtras(s.extras.map((e) => ({ name: e.name, price: String(e.price) })));
+  };
   const toggleService = useMutation({
     mutationFn: async (args: { serviceId: number; active: boolean }) => await api.setServiceActive({ userId, serviceId: args.serviceId, active: args.active }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["myServices", userId] }),
@@ -2481,17 +2849,54 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
             <h2 id="svc-h" className="text-xl font-extrabold text-[var(--text)]">Mis servicios</h2>
             <ul className="mt-4 space-y-3">
               {myServices.data?.services.map((s) => (
-                <li key={s.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
-                  <span className="min-w-0 flex-1">
-                    <span className="block font-extrabold text-[var(--text)]">{s.title}</span>
-                    <span className="block text-sm text-[var(--dim)]">{money(s.price)} · {s.deliveryTime || "Tiempo por definir"} · {s.active ? "Publicado" : "En pausa"}</span>
-                  </span>
-                  {s.active && (
-                    <ShareButtons text={`${t("share.serviceText")}: "${s.title}" — ${money(s.price)} · ${shell.user!.name} en KYVA AGENCY`} />
+                <li key={s.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-extrabold text-[var(--text)]">{s.title}</span>
+                      <span className="block text-sm text-[var(--dim)]">{money(s.price)} · {s.deliveryTime || "Tiempo por definir"} · {s.active ? "Publicado" : "En pausa"}</span>
+                      {(s.tiers.length > 0 || s.extras.length > 0) && (
+                        <span className="block text-xs font-semibold text-[var(--accent)]">
+                          {s.tiers.map((tier) => `${tier.name} ${money(tier.price)}`).join(" · ")}{s.tiers.length > 0 && s.extras.length > 0 ? " · " : ""}{s.extras.map((e) => `${e.name} +${money(e.price)}`).join(" · ")}
+                        </span>
+                      )}
+                    </span>
+                    {s.active && (
+                      <ShareButtons text={`${t("share.serviceText")}: "${s.title}" — ${money(s.price)} · ${shell.user!.name} en KYVA AGENCY`} />
+                    )}
+                    <button type="button" onClick={() => (editSvcId === s.id ? setEditSvcId(null) : startEditSvc(s))} aria-expanded={editSvcId === s.id} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
+                      {editSvcId === s.id ? "Cerrar" : "Editar"}
+                    </button>
+                    <button type="button" disabled={toggleService.isPending} onClick={() => toggleService.mutate({ serviceId: s.id, active: !s.active })} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
+                      {s.active ? "Pausar" : "Publicar"}
+                    </button>
+                  </div>
+                  {editSvcId === s.id && (
+                    <form
+                      className="mt-4 grid gap-3 border-t border-[var(--border)] pt-4"
+                      onSubmit={(e) => { e.preventDefault(); if (editSvc.title.trim().length < 5) { setNotice("El servicio necesita un título de al menos 5 caracteres."); return; } updateService.mutate(); }}
+                    >
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div>
+                          <label htmlFor={`es-title-${s.id}`} className={labelCls}>Título</label>
+                          <input id={`es-title-${s.id}`} {...FIELDS.updateService.title} value={editSvc.title} onChange={(e) => setEditSvc({ ...editSvc, title: e.target.value })} className={inputCls} />
+                        </div>
+                        <div>
+                          <label htmlFor={`es-price-${s.id}`} className={labelCls}>Precio base (MXN)</label>
+                          <input id={`es-price-${s.id}`} {...FIELDS.updateService.price} type="number" inputMode="numeric" value={editSvc.price} onChange={(e) => setEditSvc({ ...editSvc, price: e.target.value })} className={inputCls} />
+                        </div>
+                      </div>
+                      <div>
+                        <label htmlFor={`es-desc-${s.id}`} className={labelCls}>Descripción</label>
+                        <textarea id={`es-desc-${s.id}`} {...FIELDS.updateService.description} value={editSvc.description} onChange={(e) => setEditSvc({ ...editSvc, description: e.target.value })} rows={2} className={inputCls} />
+                      </div>
+                      <div>
+                        <label htmlFor={`es-time-${s.id}`} className={labelCls}>Tiempo de entrega</label>
+                        <input id={`es-time-${s.id}`} {...FIELDS.updateService.deliveryTime} value={editSvc.deliveryTime} onChange={(e) => setEditSvc({ ...editSvc, deliveryTime: e.target.value })} className={inputCls} />
+                      </div>
+                      <TierExtraEditor tiers={editTiers} setTiers={setEditTiers} extras={editExtras} setExtras={setEditExtras} idPrefix={`es-${s.id}`} />
+                      <button type="submit" disabled={updateService.isPending} className="justify-self-start rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">{updateService.isPending ? "Guardando…" : "Guardar cambios"}</button>
+                    </form>
                   )}
-                  <button type="button" disabled={toggleService.isPending} onClick={() => toggleService.mutate({ serviceId: s.id, active: !s.active })} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
-                    {s.active ? "Pausar" : "Publicar"}
-                  </button>
                 </li>
               ))}
             </ul>
@@ -2522,6 +2927,7 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                 <label htmlFor="ns-time" className={labelCls}>Tiempo de entrega</label>
                 <input id="ns-time" {...FIELDS.createService.deliveryTime} value={svc.deliveryTime} onChange={(e) => setSvc({ ...svc, deliveryTime: e.target.value })} placeholder="Ej. Entrega en 72 h" className={inputCls} />
               </div>
+              <TierExtraEditor tiers={svcTiers} setTiers={setSvcTiers} extras={svcExtras} setExtras={setSvcExtras} idPrefix="ns" />
               <button type="submit" disabled={addService.isPending} className="justify-self-start rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">{addService.isPending ? "Publicando…" : "Publicar servicio"}</button>
             </form>
           </section>
@@ -2564,6 +2970,116 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
 }
 
 // ---------------- Verification center ----------------
+
+// ---------------- Prueba de habilidad + triple verificación ----------------
+
+function SkillTestPanel({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
+  const mine = useQuery({ queryKey: ["mySkillTests", userId], queryFn: () => api.mySkillTests({ userId }) });
+  const categories = boot.data?.categories ?? [];
+  const [category, setCategory] = useState("");
+  const activeCategory = category || shell.profile?.category || categories[0]?.name || "";
+  const [started, setStarted] = useState(false);
+  const test = useQuery({ queryKey: ["skillTest", activeCategory], queryFn: () => api.getSkillTest({ category: activeCategory }), enabled: started && !!activeCategory });
+  const [answers, setAnswers] = useState<number[]>([]);
+  const [result, setResult] = useState<{ score: number; passed: boolean; level: string; correct: boolean[] } | null>(null);
+  const [notice, setNotice] = useState("");
+  const submitTest = useMutation({
+    mutationFn: async () => await api.submitSkillTest({ userId, category: activeCategory, answers }),
+    onSuccess: (r) => { setResult({ score: r.score, passed: r.passed, level: r.level, correct: r.correct }); qc.invalidateQueries({ queryKey: ["mySkillTests", userId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo calificar la prueba."),
+  });
+  const steps = [
+    { label: "Cédula profesional comprobada", done: !!shell.profile?.credentialsReviewed },
+    { label: "Prueba de habilidad aprobada", done: !!shell.profile?.skillTestPassed },
+    { label: "Desempeño real en KYVA", done: (shell.profile?.completedContracts ?? 0) > 0 },
+  ];
+  return (
+    <section aria-labelledby="skill-h" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+      <h2 id="skill-h" className="flex flex-wrap items-center gap-2 font-extrabold text-[var(--text)]">
+        <GraduationCap size={19} className="text-[var(--accent)]" aria-hidden="true" /> Triple verificación y prueba de habilidad
+        {shell.profile && <LevelBadge profile={shell.profile} />}
+      </h2>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+        Tu nivel en KYVA se calcula de tres pruebas reales e independientes: tu cédula profesional comprobada, una prueba de habilidad de tu categoría y tu desempeño real (contrataciones completadas y calificaciones de clientes). Nadie puede comprarlo ni subirlo a mano.
+      </p>
+      <ul className="mt-3 grid gap-2 sm:grid-cols-3">
+        {steps.map((s) => (
+          <li key={s.label} className={`flex items-center gap-2 rounded-xl px-3 py-2.5 text-sm font-bold ${s.done ? "bg-[var(--green-soft)] text-[#14704f]" : "bg-[var(--surface-2)] text-[var(--dim)]"}`}>
+            {s.done ? <CheckCircle2 size={16} aria-hidden="true" /> : <CircleDashed size={16} aria-hidden="true" />}
+            {s.label}{s.label.startsWith("Desempeño") && shell.profile ? ` (${shell.profile.completedContracts} completadas)` : ""}
+          </li>
+        ))}
+      </ul>
+      {mine.data && mine.data.attempts.length > 0 && (
+        <p className="mt-3 text-xs font-semibold text-[var(--faint)]">
+          Tus intentos: {mine.data.attempts.map((a) => `${a.category}: ${a.score}%${a.passed ? " (aprobada)" : ""}`).join(" · ")}
+        </p>
+      )}
+      {notice && <p className="mt-3 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-semibold text-[var(--red)]" role="alert">{notice}</p>}
+      {!started ? (
+        <div className="mt-4 flex flex-wrap items-end gap-3">
+          <div>
+            <label htmlFor="skill-cat" className={labelCls}>Categoría de la prueba</label>
+            <select id="skill-cat" value={activeCategory} onChange={(e) => setCategory(e.target.value)} className={inputCls}>
+              {categories.map((c) => <option key={c.slug} value={c.name}>{c.name}</option>)}
+            </select>
+          </div>
+          <button type="button" disabled={!activeCategory} onClick={() => { setStarted(true); setResult(null); setAnswers([]); setNotice(""); }} className="rounded-xl bg-[var(--navy)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-50">
+            Iniciar prueba de habilidad
+          </button>
+          <p className="w-full text-xs text-[var(--faint)]">5 preguntas de tu categoría. Apruebas con 80% o más. Puedes repetirla cuando quieras; cuenta tu mejor resultado.</p>
+        </div>
+      ) : test.isPending ? (
+        <p className="mt-4 text-sm text-[var(--dim)]">Cargando tu prueba…</p>
+      ) : test.data ? (
+        <form
+          className="mt-4 grid gap-5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (answers.length !== test.data.questions.length || answers.some((a) => typeof a !== "number")) { setNotice("Responde todas las preguntas para calificar tu prueba."); return; }
+            setNotice("");
+            submitTest.mutate();
+          }}
+        >
+          <p className="text-sm font-bold text-[var(--text)]">Prueba de {test.data.category} · {test.data.questions.length} preguntas · apruebas con 80%</p>
+          {test.data.questions.map((q, qi) => (
+            <fieldset key={qi} className="rounded-2xl border border-[var(--border)] p-4">
+              <legend className="px-1 text-sm font-extrabold text-[var(--text)]">{qi + 1}. {q.q}</legend>
+              <div className="mt-2 grid gap-1.5">
+                {q.options.map((opt, oi) => {
+                  const correctMark = result ? result.correct[qi] && oi === answers[qi] : false;
+                  const wrongMark = result ? !result.correct[qi] && oi === answers[qi] : false;
+                  return (
+                    <label key={oi} className={`flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-semibold transition ${result ? (correctMark ? "bg-[var(--green-soft)] text-[#14704f]" : wrongMark ? "bg-[var(--red-soft)] text-[var(--red)]" : "text-[var(--dim)]") : "bg-[var(--surface-2)] text-[var(--text)] hover:bg-[var(--accent-soft)]"}`}>
+                      <input type="radio" name={`skill-q-${qi}`} checked={answers[qi] === oi} disabled={!!result} onChange={() => setAnswers((prev) => { const next = [...prev]; next[qi] = oi; return next; })} className="h-4 w-4 shrink-0 accent-[var(--accent)]" />
+                      {opt}
+                    </label>
+                  );
+                })}
+              </div>
+              {result && <p className="mt-2 text-xs font-bold">{result.correct[qi] ? <span className="text-[#14704f]">Correcta</span> : <span className="text-[var(--red)]">Incorrecta</span>}</p>}
+            </fieldset>
+          ))}
+          {result ? (
+            <div className="rounded-2xl bg-[var(--accent-soft)] px-4 py-3.5" role="status">
+              <p className="text-sm font-extrabold text-[var(--accent-strong)]">
+                {result.passed ? `¡Aprobaste con ${result.score}%! Tu insignia de habilidad ya suma a tu nivel.` : `Obtuviste ${result.score}%: necesitas 80% para aprobar. Puedes intentarlo de nuevo cuando quieras.`}
+              </p>
+              <button type="button" onClick={() => { setStarted(false); setResult(null); setAnswers([]); }} className="mt-2 rounded-lg bg-[var(--navy)] px-4 py-2 text-sm font-bold text-white">Terminar</button>
+            </div>
+          ) : (
+            <button type="submit" disabled={submitTest.isPending} className="justify-self-start rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-50">{submitTest.isPending ? "Calificando…" : "Calificar mi prueba"}</button>
+          )}
+        </form>
+      ) : (
+        <p className="mt-4 text-sm text-[var(--dim)]">No hay prueba disponible para esta categoría todavía.</p>
+      )}
+    </section>
+  );
+}
 
 export function Verification({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
@@ -2638,6 +3154,8 @@ export function Verification({ shell }: { shell: Shell }) {
           <p className="mt-2">{shell.profile?.credentialsReviewed ? <Chip tone="green">Revisadas</Chip> : <Chip>Sin revisar</Chip>}</p>
         </div>
       </div>
+
+      <SkillTestPanel shell={shell} />
 
       <form
         className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6"
@@ -2982,6 +3500,76 @@ function AdminGooglePanel({ adminId }: { adminId: number }) {
   );
 }
 
+// ---------------- KYVA ADMIN · password recovery queue ----------------
+// Requests registered from "¿Se te olvidó la contraseña?". The admin
+// verifies the person's identity through the account's contact channel
+// and only then generates the code: the server stores just its hash,
+// and the plaintext comes back exactly once, in this panel, to be
+// handed to the person. Codes expire 30 minutes after generation.
+
+function AdminPasswordResetsPanel({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const list = useQuery({ queryKey: ["adminResets", adminId], queryFn: () => api.adminListPasswordResets({ adminId }) });
+  const [issued, setIssued] = useState<{ resetId: number; code: string; expiresAt: string } | null>(null);
+  const [err, setErr] = useState("");
+  const issue = useMutation({
+    mutationFn: async (resetId: number) => await api.adminIssueResetCode({ adminId, resetId }),
+    onSuccess: (r, resetId) => {
+      setErr("");
+      setIssued({ resetId, code: r.code, expiresAt: r.expiresAt });
+      qc.invalidateQueries({ queryKey: ["adminResets", adminId] });
+    },
+    onError: (e) => setErr(e instanceof Error ? e.message : t("adminreset.empty")),
+  });
+  return (
+    <section aria-labelledby="adm-reset-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 id="adm-reset-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+        <KeyRound size={20} className="text-[var(--accent)]" aria-hidden="true" /> {t("adminreset.title")}
+      </h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("adminreset.body")}</p>
+      {err && <p className="mt-3 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-xs font-bold text-[var(--red)]" role="alert">{err}</p>}
+      <div className="mt-4 space-y-2.5">
+        {list.data && list.data.resets.length === 0 && (
+          <p className="text-sm font-medium text-[var(--dim)]">{t("adminreset.empty")}</p>
+        )}
+        {list.data?.resets.map((r) => (
+          <article key={r.id} className="rounded-xl border border-[var(--border)] p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+                  {r.name}
+                  <span className={`rounded-full px-2 py-0.5 text-[11px] font-extrabold ${r.status === "code_issued" ? "bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`}>
+                    {r.status === "code_issued" ? t("adminreset.statusCodeIssued") : t("adminreset.statusPending")}
+                  </span>
+                </p>
+                <p className="mt-1 text-xs font-medium text-[var(--dim)]">
+                  {r.email} · {fmtDateTime(r.createdAt)}
+                  {r.status === "code_issued" && r.codeExpiresAt ? ` · ${t("adminreset.expires")}: ${fmtDateTime(r.codeExpiresAt)}` : ""}
+                </p>
+                {issued && issued.resetId === r.id && (
+                  <div className="mt-3 rounded-lg bg-[var(--green-soft)] px-3.5 py-3" role="status">
+                    <p className="text-xs font-bold text-[var(--green)]">{t("adminreset.issuedLabel")}</p>
+                    <p className="mt-1 text-2xl font-extrabold tracking-[0.35em] text-[var(--text)]">{issued.code}</p>
+                    <p className="mt-1 text-xs font-semibold text-[var(--dim)]">{t("adminreset.issuedHint")}</p>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={issue.isPending}
+                onClick={() => issue.mutate(r.id)}
+                className="shrink-0 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+              >
+                {r.status === "code_issued" ? t("adminreset.reissue") : t("adminreset.issue")}
+              </button>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export function Admin({ shell }: { shell: Shell }) {
   const adminId = shell.user!.id;
   const qc = useQueryClient();
@@ -3006,6 +3594,12 @@ export function Admin({ shell }: { shell: Shell }) {
     mutationFn: async (args: { profileId: number; vip: boolean }) => await api.adminSetVip({ adminId, profileId: args.profileId, vip: args.vip }),
     onSuccess: () => { setNotice("Distinción KYVA VIP actualizada y profesional notificado."); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar el VIP."),
+  });
+  const proCuration = useQuery({ queryKey: ["adminProCuration", adminId], queryFn: () => api.adminProCuration({ adminId }) });
+  const setPro = useMutation({
+    mutationFn: async (args: { profileId: number; isPro: boolean }) => await api.adminSetPro({ adminId, profileId: args.profileId, isPro: args.isPro }),
+    onSuccess: () => { setNotice("Curaduría KYVA PRO actualizada y profesional notificado."); qc.invalidateQueries({ queryKey: ["adminProCuration", adminId] }); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar KYVA PRO."),
   });
   const [disputeText, setDisputeText] = useState<Record<number, string>>({});
   const resolveDispute = useMutation({
@@ -3096,6 +3690,8 @@ export function Admin({ shell }: { shell: Shell }) {
       </section>
 
       <AdminGooglePanel adminId={adminId} />
+
+      <AdminPasswordResetsPanel adminId={adminId} />
 
       {/* KYVA SUPPORT — sponsorships, collaborations and donations
           supervision: only entries the admin activates appear on the
@@ -3288,6 +3884,48 @@ export function Admin({ shell }: { shell: Shell }) {
               </button>
             </li>
           ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="adm-pro-h" className="mt-9">
+        <h2 id="adm-pro-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+          <GraduationCap size={20} className="text-[var(--accent)]" aria-hidden="true" /> KYVA PRO · Curaduría y niveles
+        </h2>
+        <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+          El nivel de cada profesional se calcula solo, de su cédula comprobada, su prueba de habilidad y su desempeño real. KYVA PRO es tu curaduría: solo puedes otorgarlo a quien ya cumple la triple verificación completa.
+        </p>
+        {proCuration.data && proCuration.data.profiles.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Todavía no hay perfiles profesionales.</p>}
+        <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+          {proCuration.data?.profiles.map((pr) => {
+            const eligible = pr.hasCedula && pr.testPassed;
+            return (
+              <li key={pr.profileId} className="flex flex-wrap items-center gap-3 px-4 py-3">
+                <Avatar name={pr.name} size={36} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-bold text-[var(--text)]">{pr.name}</span>
+                  <span className="block truncate text-xs text-[var(--faint)]">
+                    {pr.category} · {pr.hasCedula ? "Cédula comprobada" : "Sin cédula"} · {pr.testPassed ? "Prueba aprobada" : "Sin prueba aprobada"} · {pr.completedContracts} completadas{pr.rating !== null ? ` · ${pr.rating.toFixed(1)}★ (${pr.reviewCount} reseñas)` : ""}
+                  </span>
+                </span>
+                {pr.level === "pro" && <Chip tone="amber">KYVA PRO</Chip>}
+                {pr.level === "experto" && <Chip tone="green">Triple verificación</Chip>}
+                {pr.level === "habilidad" && <Chip>Habilidad verificada</Chip>}
+                {pr.level === "cedula" && <Chip>Cédula comprobada</Chip>}
+                {eligible ? (
+                  <button
+                    type="button"
+                    disabled={setPro.isPending}
+                    onClick={() => setPro.mutate({ profileId: pr.profileId, isPro: !pr.isPro })}
+                    className={`rounded-lg px-3.5 py-2 text-xs font-bold ${pr.isPro ? "bg-[var(--surface-2)] text-[var(--text)]" : "bg-[#8a6d1f] text-white"}`}
+                  >
+                    {pr.isPro ? "Quitar PRO" : "Dar PRO"}
+                  </button>
+                ) : (
+                  <span className="text-xs font-semibold text-[var(--faint)]">Aún no cumple la triple verificación</span>
+                )}
+              </li>
+            );
+          })}
         </ul>
       </section>
 

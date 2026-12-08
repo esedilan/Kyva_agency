@@ -13,8 +13,10 @@ export type Route =
   | { name: "publish" }
   | { name: "plans" }
   | { name: "support" }
+  | { name: "guarantee" }
   | { name: "help" }
   | { name: "login" }
+  | { name: "forgot" }
   | { name: "admin-login" }
   | { name: "register" }
   | { name: "dashboard" }
@@ -22,6 +24,7 @@ export type Route =
   | { name: "contracts" }
   | { name: "payments" }
   | { name: "wallet" }
+  | { name: "accounting" }
   | { name: "favorites" }
   | { name: "notifications" }
   | { name: "membership" }

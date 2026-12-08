@@ -13,12 +13,12 @@
 //   } satisfies ActionsModule;
 //
 // The browser-side counterpart lives at @hatch/space-sdk/client.
-import { actionDescription, createDefineAction, createPrivilegedExecutor, definePrivilegedContracts, definePrivilegedHandlers, isAction as isSharedAction, isPrivilegedContract, isPrivilegedHandlers, z, } from "./server-contract.js";
-export { ACTION_BRAND, PRIVILEGED_CONTRACT_BRAND, PRIVILEGED_HANDLERS_FORMAT, z, } from "./server-contract.js";
+import { actionDescription, createDefineAction, createPrivilegedExecutor, definePrivilegedContracts, definePrivilegedHandlers, isAction as isSharedAction, isPrivilegedContract, isPrivilegedHandlers, z, } from "./server-contract";
+export { ACTION_BRAND, PRIVILEGED_CONTRACT_BRAND, PRIVILEGED_HANDLERS_FORMAT, z, } from "./server-contract";
 // Local handle for the `Ctx` interface below; the full set of these symbols
 // is re-exported from `./verticals` further down.
-import {} from "./verticals.js";
-import { savedProductsActionFor } from "./saved_products_action.js";
+import {} from "./verticals";
+import { savedProductsActionFor } from "./saved_products_action";
 export { actionDescription, createPrivilegedExecutor, definePrivilegedContracts, definePrivilegedHandlers, isPrivilegedContract, isPrivilegedHandlers, };
 /**
  * Brand string carried on every `InferenceSchemaError` instance. Same
@@ -73,9 +73,9 @@ export class InferenceSchemaError extends Error {
 // Managed-search vertical schemas plus their request/response types. These are
 // defined in `./verticals` (the single source of truth, also consumed by the
 // worker) and re-exported here so spaces import them from `@hatch/space-sdk`.
-export { TOOL_FINANCE_RESULT_SCHEMA, TOOL_FINANCE_SCHEMA, TOOL_FINANCE_TICKER_RESULT_SCHEMA, TOOL_FINANCE_TICKER_SCHEMA, TOOL_SPORTS_DATA_RESULT_SCHEMA, TOOL_SPORTS_DATA_SCHEMA, TOOL_WEATHER_RESULT_SCHEMA, TOOL_WEATHER_SCHEMA, TOOL_WEB_SEARCH_RESULT_SCHEMA, TOOL_WEB_SEARCH_SCHEMA, } from "./verticals.js";
-export { SAVED_PRODUCT_IMAGE_KEY_PREFIX, SAVED_PRODUCT_LISTS_OWNER_ONLY_CODE, SAVED_PRODUCT_LISTS_UNAVAILABLE_BRAND, SavedProductListsUnavailableError, } from "./saved_product_lists.js";
-export { SAVED_PRODUCTS_REQUEST_SCHEMA, SAVED_PRODUCTS_RESPONSE_SCHEMA, } from "./saved_products_action.js";
+export { TOOL_FINANCE_RESULT_SCHEMA, TOOL_FINANCE_SCHEMA, TOOL_FINANCE_TICKER_RESULT_SCHEMA, TOOL_FINANCE_TICKER_SCHEMA, TOOL_SPORTS_DATA_RESULT_SCHEMA, TOOL_SPORTS_DATA_SCHEMA, TOOL_WEATHER_RESULT_SCHEMA, TOOL_WEATHER_SCHEMA, TOOL_WEB_SEARCH_RESULT_SCHEMA, TOOL_WEB_SEARCH_SCHEMA, } from "./verticals";
+export { SAVED_PRODUCT_IMAGE_KEY_PREFIX, SAVED_PRODUCT_LISTS_OWNER_ONLY_CODE, SAVED_PRODUCT_LISTS_UNAVAILABLE_BRAND, SavedProductListsUnavailableError, } from "./saved_product_lists";
+export { SAVED_PRODUCTS_REQUEST_SCHEMA, SAVED_PRODUCTS_RESPONSE_SCHEMA, } from "./saved_products_action";
 export function isAction(value) {
     return isSharedAction(value);
 }

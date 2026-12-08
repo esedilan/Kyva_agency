@@ -16,14 +16,14 @@
 // the compiled `dist/client.js` to the SDK package root's `styles.css`.
 import "../styles.css";
 import { MutationCache, QueryClient } from "@tanstack/react-query";
-import { showFailureNotice } from "./client/failure-notice.js";
-export { setFailureNoticeText } from "./client/failure-notice.js";
-import { installSpaceThemeListener } from "./client/host-theme.js";
-import { requestSchemaIssues, requestSchemaMessage } from "./client/request-issues.js";
-import { createSpaceViewerStore, useSpaceViewerFrom, } from "./client/viewer.js";
-export { SafeAreaTopScrim } from "./client/safe-area.js";
-export { OneScreen } from "./client/one-screen.js";
-export { bytesToBase64, fileToBase64 } from "./client/file-encoding.js";
+import { showFailureNotice } from "./client/failure-notice";
+export { setFailureNoticeText } from "./client/failure-notice";
+import { installSpaceThemeListener } from "./client/host-theme";
+import { requestSchemaIssues, requestSchemaMessage } from "./client/request-issues";
+import { createSpaceViewerStore, useSpaceViewerFrom, } from "./client/viewer";
+export { SafeAreaTopScrim } from "./client/safe-area";
+export { OneScreen } from "./client/one-screen";
+export { bytesToBase64, fileToBase64 } from "./client/file-encoding";
 /**
  * Error thrown by a {@link createActionClient} call when the daemon returns a
  * non-OK HTTP response. Carries the HTTP `status` so retry policy can tell a

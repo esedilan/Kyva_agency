@@ -14,7 +14,7 @@
 //     `null` rather than throwing.
 //   - Payload caps live in the schema (`.max(...)`); heavy data (hourly
 //     forecast, price history) is optional and only present when requested.
-import { z } from "./server-contract.js";
+import { z } from "./server-contract";
 // ---------------------------------------------------------------------------
 // Shared schema helpers
 // ---------------------------------------------------------------------------

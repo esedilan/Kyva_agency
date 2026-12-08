@@ -4,8 +4,8 @@
 // read saved in the Space's app.db. Both runtimes build it from this file,
 // each with its own `Ctx`.
 import { sql } from "drizzle-orm";
-import { SavedProductListsUnavailableError, mergeSavedProductListsCache, } from "./saved_product_lists.js";
-import { createDefineAction, z } from "./server-contract.js";
+import { SavedProductListsUnavailableError, mergeSavedProductListsCache, } from "./saved_product_lists";
+import { createDefineAction, z } from "./server-contract";
 const MAX_LISTS = 20;
 const MAX_LIST_NAME_BYTES = 256;
 const CACHE_TABLE = "hatch_saved_products";

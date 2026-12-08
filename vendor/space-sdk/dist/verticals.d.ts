@@ -1,5 +1,5 @@
-import { z, type JsonValue } from "./server-contract.js";
-import type { SavedProductLists } from "./saved_product_lists.js";
+import { z, type JsonValue } from "./server-contract";
+import type { SavedProductLists } from "./saved_product_lists";
 export type ToolSearchVertical = "sports" | "weather" | "finance";
 export interface ToolSearchLocation {
     readonly ip?: string;

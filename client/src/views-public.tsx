@@ -4,13 +4,13 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, Building2, CalendarClock, Check, Clock, CreditCard, Crown, FileCheck2, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
-MapPin, Megaphone, MessageCircle, PlusCircle, Scale, Search, ShieldCheck, SlidersHorizontal, Sparkles, Star, TriangleAlert, Wallet, X, Zap,
+ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, BellRing, Bookmark, Building2, CalendarClock, Check, Clock, CreditCard, Crown, FileCheck2, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
+MapPin, Megaphone, MessageCircle, PlusCircle, Repeat, Scale, Search, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Wallet, X, Zap,
 } from "lucide-react";
 import { api } from "./api";
 import type { Shell } from "./types";
 import {
-Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, Logo, PasswordChecklist, PasswordField, ShareButtons, availabilityInfo, modalityLabel,
+Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, LevelBadge, Logo, PasswordChecklist, PasswordField, ShareButtons, availabilityInfo, modalityLabel,
 ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel, passwordMeetsPolicy,
 VerifiedBadges, fmtDate, money, moneyShort, useParallax, type Profile
 } from "./ui";
@@ -1028,6 +1028,103 @@ export function Landing({ shell }: { shell: Shell }) {
 
 // ---------------- Explorer ----------------
 
+// ---------------- Saved searches & alerts ----------------
+// kind=demand: a professional watches open requests of their specialty
+// in their city. kind=supply: a client watches new professionals.
+// Matches are live rows from the server; matching events also arrive
+// as notifications.
+
+function SavedSearchPanel({ shell, kind, query, category, location }: {
+  shell: Shell;
+  kind: "demand" | "supply";
+  query: string;
+  category: string;
+  location: string;
+}) {
+  const userId = shell.user?.id ?? 0;
+  const qc = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const saved = useQuery({ queryKey: ["savedSearches", userId], queryFn: () => api.listSavedSearches({ userId }), enabled: userId > 0 });
+  const alerts = useQuery({ queryKey: ["searchAlerts", userId], queryFn: () => api.searchAlerts({ userId }), enabled: userId > 0 });
+  const inv = () => { qc.invalidateQueries({ queryKey: ["savedSearches", userId] }); qc.invalidateQueries({ queryKey: ["searchAlerts", userId] }); };
+  const save = useMutation({
+    mutationFn: async () => await api.saveSearch({ userId, kind, query: query.trim(), category, location: location.trim() }),
+    onSuccess: () => { setNotice(kind === "demand" ? "Búsqueda guardada: te avisaremos cuando haya solicitudes de tu especialidad en tu ciudad." : "Búsqueda guardada: te avisaremos cuando haya profesionales nuevos que coincidan."); inv(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar la búsqueda."),
+  });
+  const del = useMutation({
+    mutationFn: async (searchId: number) => await api.deleteSavedSearch({ userId, searchId }),
+    onSuccess: inv,
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo eliminar."),
+  });
+  if (!shell.user) return null;
+  const mine = (saved.data?.searches ?? []).filter((s) => s.kind === kind);
+  const canSave = query.trim() !== "" || category !== "" || location.trim() !== "";
+  const matchedRequests = kind === "demand" ? (alerts.data?.requests ?? []) : [];
+  const matchedPros = kind === "supply" ? (alerts.data?.professionals ?? []) : [];
+  return (
+    <section aria-label="Búsquedas guardadas y alertas" className="mt-6 rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="inline-flex items-center gap-2 text-base font-extrabold text-[var(--text)]">
+          <BellRing size={17} className="text-[var(--accent)]" aria-hidden="true" />
+          {kind === "demand" ? "Alertas de demanda" : "Alertas de profesionales nuevos"}
+        </h2>
+        <button
+          type="button"
+          disabled={!canSave || save.isPending}
+          onClick={() => save.mutate()}
+          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--navy)] px-4 py-2 text-xs font-extrabold text-white transition active:scale-95 disabled:opacity-40"
+        >
+          <Bookmark size={13} aria-hidden="true" /> Guardar esta búsqueda
+        </button>
+      </div>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        {kind === "demand"
+          ? "Guarda tu especialidad y tu ciudad: cuando un cliente publique una solicitud que coincida, te llega una notificación al momento y aparece aquí."
+          : "Guarda lo que buscas: cuando un profesional nuevo coincida con tu búsqueda, te llega una notificación al momento y aparece aquí."}
+      </p>
+      {notice && <p className="mt-2 text-xs font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      {mine.length > 0 && (
+        <ul className="mt-3 flex flex-wrap gap-2">
+          {mine.map((s) => (
+            <li key={s.id} className="inline-flex items-center gap-2 rounded-full bg-[var(--surface-2)] py-1.5 pl-3.5 pr-1.5 text-xs font-bold text-[var(--text)]">
+              <span>{[s.category, s.query, s.location].filter(Boolean).join(" · ") || "Toda la plataforma"}</span>
+              <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--on-accent)]">{s.matches} ahora</span>
+              <button type="button" disabled={del.isPending} onClick={() => del.mutate(s.id)} className="grid h-6 w-6 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--red-soft)] hover:text-[var(--red)]" aria-label={`Eliminar búsqueda guardada: ${s.category} ${s.query} ${s.location}`}>
+                <Trash2 size={12} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {matchedRequests.length > 0 && (
+        <ul className="mt-4 space-y-2">
+          {matchedRequests.slice(0, 4).map((r) => (
+            <li key={r.id}>
+              <button type="button" onClick={() => shell.go({ name: "request", requestId: r.id })} className="flex w-full items-center justify-between gap-3 rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-left transition hover:opacity-90" aria-label={`Ver solicitud: ${r.title}`}>
+                <span className="min-w-0 truncate text-sm font-bold text-[var(--accent-strong)]">{r.title}</span>
+                <span className="shrink-0 text-xs font-semibold text-[var(--accent-strong)]">{r.category}{r.location ? ` · ${r.location}` : ""}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {matchedPros.length > 0 && (
+        <ul className="mt-4 space-y-2">
+          {matchedPros.slice(0, 4).map((p) => (
+            <li key={p.id}>
+              <button type="button" onClick={() => shell.go({ name: "professional", profileId: p.id })} className="flex w-full items-center justify-between gap-3 rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-left transition hover:opacity-90" aria-label={`Ver perfil: ${p.businessName || p.ownerName}`}>
+                <span className="min-w-0 truncate text-sm font-bold text-[var(--accent-strong)]">{p.businessName || p.ownerName}</span>
+                <span className="shrink-0 text-xs font-semibold text-[var(--accent-strong)]">{p.category}{p.location ? ` · ${p.location}` : ""}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export function Explore({ shell, initialQuery = "", initialCategory = "", focus }: { shell: Shell; initialQuery?: string; initialCategory?: string; focus?: "professionals" }) {
   const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
   const [query, setQuery] = useState(initialQuery);
@@ -1347,6 +1444,10 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
       </>
       )}
 
+      {focus !== "professionals" && (
+        <SavedSearchPanel shell={shell} kind="supply" query={query} category={category} location={location} />
+      )}
+
       <p className="mt-6 text-sm font-semibold text-[var(--dim)]" role="status">
         {results.isPending ? t("explore.searching") : `${results.data?.professionals.length ?? 0} ${t("explore.found")}`}
       </p>
@@ -1384,6 +1485,15 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   const [notice, setNotice] = useState("");
   const [showBooking, setShowBooking] = useState(false);
   const [selectedServiceId, setSelectedServiceId] = useState<number | null>(null);
+  // Package tier + extras selection for the selected service, and the
+  // free one-click contract clauses (NDA / IP assignment).
+  const [tierIndex, setTierIndex] = useState(-1);
+  const [extraSel, setExtraSel] = useState<number[]>([]);
+  const [nda, setNda] = useState(false);
+  const [ipTransfer, setIpTransfer] = useState(false);
+  const [showRecurring, setShowRecurring] = useState(false);
+  const [recDetail, setRecDetail] = useState("4 sesiones al mes");
+  const pickService = (id: number) => { setSelectedServiceId(id); setTierIndex(-1); setExtraSel([]); };
   const [booking, setBooking] = useState({ date: "", time: "10:00", durationMin: 60, modality: "remoto" as "presencial" | "remoto", note: "" });
 
   const book = useMutation({
@@ -1413,9 +1523,25 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo abrir la conversación."),
   });
   const hire = useMutation({
-    mutationFn: async (serviceId: number) => await api.hireService({ clientId: shell.user!.id, serviceId }),
+    mutationFn: async (args: { serviceId: number; tierIndex: number; extraIndexes: number[]; includeNda: boolean; ipTransfer: boolean }) =>
+      await api.hireService({ clientId: shell.user!.id, ...args }),
     onSuccess: (r) => shell.go({ name: "checkout", kind: "contract", contractId: r.contractId, title: "Contratación de servicio", amount: 0 }),
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo crear la contratación."),
+  });
+  const recurring = useMutation({
+    mutationFn: async (args: { title: string; amount: number }) =>
+      await api.createRecurringPlan({
+        clientId: shell.user!.id,
+        professionalId: data.data!.profile.userId,
+        title: args.title,
+        detail: recDetail,
+        amountMxn: args.amount,
+        method: "card",
+        includeNda: nda,
+        ipTransfer,
+      }),
+    onSuccess: () => { setShowRecurring(false); setNotice("Plan mensual creado: el primer mes ya quedó cobrado con KYVA PAY y el plan aparece en tus contrataciones. Puedes cancelarlo cuando quieras, sin penalización."); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo crear el plan mensual."),
   });
   const report = useMutation({
     mutationFn: async () => await api.reportTarget({ reporterId: shell.user!.id, targetType: "profile", targetId: profileId, reason: reportReason }),
@@ -1448,6 +1574,13 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   const displayName = profile.businessName || profile.ownerName;
   const selectedService = services.find((s) => s.id === selectedServiceId) ?? services[0] ?? null;
   const live = availabilityInfo(profile.availabilityStatus);
+  // Effective price: chosen package tier (or the base price) + extras.
+  const selTier = selectedService && tierIndex >= 0 ? selectedService.tiers[tierIndex] : undefined;
+  const extrasTotal = selectedService ? extraSel.reduce((a, i) => a + (selectedService.extras[i]?.price ?? 0), 0) : 0;
+  const effectivePrice = (selTier ? selTier.price : selectedService?.price ?? 0) + extrasTotal;
+  const hireArgs = selectedService
+    ? { serviceId: selectedService.id, tierIndex, extraIndexes: extraSel, includeNda: nda, ipTransfer }
+    : null;
 
   return (
     <div className="pb-10">
@@ -1559,6 +1692,12 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
       {/* VERIFIED STRIP */}
       <div className="kyva-rise mt-5 flex flex-wrap items-center gap-2" style={{ animationDelay: "80ms" }}>
         <VerifiedBadges profile={profile} />
+        <LevelBadge profile={profile} />
+        {profile.completedContracts > 0 && (
+          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-bold text-[var(--dim)]">
+            <Check size={11} aria-hidden="true" /> {profile.completedContracts} {t("level.completed")}
+          </span>
+        )}
         {profile.rating === null && <span className="text-xs font-semibold text-[var(--faint)]">Sin reseñas todavía — las reseñas en KYVA solo nacen de contrataciones completadas.</span>}
         {!isOwn && shell.user && (
           <button type="button" onClick={() => setShowReport(!showReport)} className="ml-auto rounded-full px-3 py-2 text-xs font-semibold text-[var(--faint)]" aria-expanded={showReport}>
@@ -1645,6 +1784,11 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                         <Clock size={12} aria-hidden="true" /> {s.deliveryTime}
                       </span>
                     )}
+                    {(s.tiers.length > 0 || s.extras.length > 0) && (
+                      <span className="mt-1.5 block text-xs font-bold text-[var(--accent)]">
+                        {s.tiers.length > 0 ? `${s.tiers.length} paquetes por nivel` : ""}{s.tiers.length > 0 && s.extras.length > 0 ? " · " : ""}{s.extras.length > 0 ? `${s.extras.length} extras disponibles` : ""}
+                      </span>
+                    )}
                   </span>
                   <span className="shrink-0 text-right">
                     <span className="block text-lg font-extrabold leading-none text-[var(--text)]">{moneyShort(s.price)}</span>
@@ -1675,7 +1819,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   role="radio"
                   aria-checked={selected}
                   data-selected={selected}
-                  onClick={() => setSelectedServiceId(s.id)}
+                  onClick={() => pickService(s.id)}
                   className={`${cls} cursor-pointer active:scale-[0.99]`}
                   style={{ animationDelay: `${i * 70}ms` }}
                 >
@@ -1727,7 +1871,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                 <p className="leading-none">
                   <span className="block text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("common.from")}</span>
                   {selectedService ? (
-                    <span key={selectedService.id} className="price-pop mt-1.5 text-[30px] font-extrabold tracking-tight text-[var(--text)]">{moneyShort(selectedService.price)}</span>
+                    <span key={`${selectedService.id}-${effectivePrice}`} className="price-pop mt-1.5 text-[30px] font-extrabold tracking-tight text-[var(--text)]">{moneyShort(effectivePrice)}</span>
                   ) : (
                     <span className="mt-1.5 block text-[30px] font-extrabold tracking-tight text-[var(--text)]">{moneyShort(profile.priceFrom)}</span>
                   )}
@@ -1746,17 +1890,23 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   <p className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("detail.priceTitle")}</p>
                   <dl className="mt-2.5 space-y-2 text-sm">
                     <div className="flex items-baseline justify-between gap-3">
-                      <dt className="min-w-0 truncate font-semibold text-[var(--dim)]">{selectedService.title}</dt>
-                      <dd className="shrink-0 font-bold text-[var(--text)]">{money(selectedService.price)}</dd>
+                      <dt className="min-w-0 truncate font-semibold text-[var(--dim)]">{selectedService.title}{selTier ? ` · ${selTier.name}` : ""}</dt>
+                      <dd className="shrink-0 font-bold text-[var(--text)]">{money(selTier ? selTier.price : selectedService.price)}</dd>
                     </div>
+                    {extraSel.map((i) => selectedService.extras[i] ? (
+                      <div key={i} className="flex items-baseline justify-between gap-3">
+                        <dt className="min-w-0 truncate font-semibold text-[var(--dim)]">Extra · {selectedService.extras[i]!.name}</dt>
+                        <dd className="shrink-0 font-bold text-[var(--text)]">{money(selectedService.extras[i]!.price)}</dd>
+                      </div>
+                    ) : null)}
                     <div className="flex items-baseline justify-between gap-3">
                       <dt className="font-semibold text-[var(--dim)]">{t("detail.proReceives")}</dt>
-                      <dd className="shrink-0 font-bold text-[var(--text)]">{money(selectedService.price - Math.round(selectedService.price * 0.05))}</dd>
+                      <dd className="shrink-0 font-bold text-[var(--text)]">{money(effectivePrice - Math.round(effectivePrice * 0.05))}</dd>
                     </div>
                     <div className="flex items-baseline justify-between gap-3">
                       <dt className="font-semibold text-[var(--dim)]">{t("detail.platformFee")}</dt>
                       <dd className="inline-flex shrink-0 items-center gap-1.5 font-bold text-[var(--text)]">
-                        {money(Math.round(selectedService.price * 0.05))}
+                        {money(Math.round(effectivePrice * 0.05))}
                         <span className="rounded-full bg-[var(--green-soft)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-[#14704f]">{t("detail.noCommission")}</span>
                       </dd>
                     </div>
@@ -1764,8 +1914,67 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   <p className="mt-2 text-[11px] leading-relaxed text-[var(--faint)]">{t("detail.noCommissionNote")}</p>
                   <div className="mt-3.5 flex items-baseline justify-between border-t border-[var(--border)] pt-3.5">
                     <span className="text-sm font-extrabold text-[var(--text)]">{t("detail.total")}</span>
-                    <span key={`total-${selectedService.id}`} className="price-pop text-xl font-extrabold text-[var(--text)]">{money(selectedService.price)}</span>
+                    <span key={`total-${selectedService.id}-${effectivePrice}`} className="price-pop text-xl font-extrabold text-[var(--text)]">{money(effectivePrice)}</span>
                   </div>
+
+                  {selectedService.tiers.length > 0 && (
+                    <fieldset className="mt-4">
+                      <legend className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">Paquetes por nivel</legend>
+                      <div className="mt-2 space-y-2" role="radiogroup" aria-label="Paquetes por nivel">
+                        <button type="button" role="radio" aria-checked={tierIndex === -1} onClick={() => setTierIndex(-1)} className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left text-sm transition ${tierIndex === -1 ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)]"}`}>
+                          <span className="font-bold text-[var(--text)]">Base</span>
+                          <span className="font-extrabold text-[var(--text)]">{money(selectedService.price)}</span>
+                        </button>
+                        {selectedService.tiers.map((tier, i) => (
+                          <button key={i} type="button" role="radio" aria-checked={tierIndex === i} onClick={() => setTierIndex(i)} className={`w-full rounded-xl border px-3 py-2.5 text-left transition ${tierIndex === i ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)]"}`}>
+                            <span className="flex items-center justify-between gap-2 text-sm">
+                              <span className="font-bold text-[var(--text)]">{tier.name}</span>
+                              <span className="font-extrabold text-[var(--text)]">{money(tier.price)}</span>
+                            </span>
+                            {(tier.features || tier.deliveryTime) && (
+                              <span className="mt-0.5 block text-xs leading-relaxed text-[var(--dim)]">{tier.features}{tier.deliveryTime ? ` · ${tier.deliveryTime}` : ""}</span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </fieldset>
+                  )}
+
+                  {selectedService.extras.length > 0 && (
+                    <fieldset className="mt-4">
+                      <legend className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">Extras</legend>
+                      <div className="mt-2 space-y-1.5">
+                        {selectedService.extras.map((extra, i) => (
+                          <label key={i} className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--border)] px-3 py-2.5 text-sm">
+                            <input
+                              type="checkbox"
+                              checked={extraSel.includes(i)}
+                              onChange={(e) => setExtraSel(e.target.checked ? [...extraSel, i] : extraSel.filter((x) => x !== i))}
+                              className="h-4.5 w-4.5 shrink-0 accent-[#246bfd]"
+                            />
+                            <span className="min-w-0 flex-1 font-semibold text-[var(--text)]">{extra.name}</span>
+                            <span className="shrink-0 font-extrabold text-[var(--text)]">+{money(extra.price)}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </fieldset>
+                  )}
+
+                  {!isOwn && (
+                    <fieldset className="mt-4">
+                      <legend className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">Cláusulas en un clic · gratis</legend>
+                      <div className="mt-2 space-y-1.5">
+                        <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border)] px-3 py-2.5 text-sm">
+                          <input type="checkbox" checked={nda} onChange={(e) => setNda(e.target.checked)} className="mt-0.5 h-4.5 w-4.5 shrink-0 accent-[#246bfd]" />
+                          <span><span className="font-bold text-[var(--text)]">Acuerdo de confidencialidad (NDA)</span><span className="block text-xs text-[var(--dim)]">Ambas partes se obligan a no divulgar la información de esta contratación.</span></span>
+                        </label>
+                        <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border)] px-3 py-2.5 text-sm">
+                          <input type="checkbox" checked={ipTransfer} onChange={(e) => setIpTransfer(e.target.checked)} className="mt-0.5 h-4.5 w-4.5 shrink-0 accent-[#246bfd]" />
+                          <span><span className="font-bold text-[var(--text)]">Cesión de propiedad intelectual</span><span className="block text-xs text-[var(--dim)]">La PI del trabajo entregado pasa a ti al confirmarse el pago.</span></span>
+                        </label>
+                      </div>
+                    </fieldset>
+                  )}
                 </div>
               ) : (
                 <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">Este profesional aún no publica servicios con precio fijo. Puedes pedirle una propuesta sin costo.</p>
@@ -1773,11 +1982,11 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
 
               {!isOwn && (
                 <div className="mt-5 space-y-2.5">
-                  {selectedService && (
+                  {selectedService && hireArgs && (
                     <button
                       type="button"
                       disabled={hire.isPending}
-                      onClick={() => (shell.requireAuth() ? hire.mutate(selectedService.id) : undefined)}
+                      onClick={() => (shell.requireAuth() ? hire.mutate(hireArgs) : undefined)}
                       className="shine w-full rounded-full bg-[var(--accent)] py-3.5 text-[15px] font-extrabold text-white shadow-[0_14px_28px_rgba(36,107,253,0.38)] transition hover:opacity-95 active:scale-[0.98] disabled:opacity-50"
                     >
                       {t("detail.hireNow")}
@@ -1808,6 +2017,39 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   >
                     Solicitar propuesta
                   </button>
+                  {selectedService && (
+                    <div className="border-t border-[var(--border)] pt-3">
+                      <button
+                        type="button"
+                        onClick={() => (shell.requireAuth() ? setShowRecurring(!showRecurring) : undefined)}
+                        aria-expanded={showRecurring}
+                        className="inline-flex items-center gap-1.5 text-sm font-extrabold text-[var(--text)]"
+                      >
+                        <Repeat size={15} className="text-[var(--accent)]" aria-hidden="true" /> ¿Lo necesitas cada mes? Crea un plan recurrente
+                      </button>
+                      {showRecurring && (
+                        <form
+                          className="kyva-rise mt-3 grid gap-2.5"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (recDetail.trim().length < 3) { setNotice("Describe el plan mensual (por ejemplo: 4 sesiones al mes)."); return; }
+                            recurring.mutate({ title: selectedService.title, amount: effectivePrice });
+                          }}
+                        >
+                          <div>
+                            <label htmlFor="rec-detail" className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">Qué incluye cada mes</label>
+                            <input id="rec-detail" {...FIELDS.createRecurringPlan.detail} value={recDetail} onChange={(e) => setRecDetail(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)]" placeholder="Ej. 4 sesiones al mes · Mantenimiento mensual" />
+                          </div>
+                          <p className="text-xs leading-relaxed text-[var(--dim)]">
+                            Se cobra {money(effectivePrice)} hoy y cada 30 días con KYVA PAY, con el mismo reparto 95/5 y la protección de la Garantía KYVA. Cancela cuando quieras desde tus contrataciones: sin penalización y el mes pagado se mantiene.
+                          </p>
+                          <button type="submit" disabled={recurring.isPending} className="rounded-full bg-[var(--navy)] py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50">
+                            {recurring.isPending ? "Creando plan…" : `Crear plan mensual · ${money(effectivePrice)}/mes`}
+                          </button>
+                        </form>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
               {isOwn && <p className="mt-4 rounded-2xl bg-[var(--surface-2)] px-3.5 py-2.5 text-xs font-semibold text-[var(--dim)]">Este es tu perfil público: así lo ven los clientes.</p>}
@@ -1858,6 +2100,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
 
               <ul className="mt-5 space-y-2 border-t border-[var(--border)] pt-4 text-xs font-semibold text-[var(--dim)]">
                 <li className="flex items-center gap-2"><ShieldCheck size={14} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> Pago protegido con KYVA PAY</li>
+                <li className="flex items-center gap-2"><Lock size={14} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> Garantía KYVA: en relaciones nuevas tu pago queda retenido hasta que apruebes la entrega (o 48 h después) — <button type="button" onClick={() => shell.go({ name: "guarantee" })} className="font-bold text-[var(--accent)] hover:underline">ver reglas</button></li>
                 <li className="flex items-center gap-2"><FileCheck2 size={14} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> Comprobante para ambas partes</li>
                 <li className="flex items-center gap-2"><Lock size={14} className="shrink-0 text-[var(--faint)]" aria-hidden="true" /> Entorno de pruebas: ningún cargo es real todavía</li>
               </ul>
@@ -1880,7 +2123,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               {selectedService ? selectedService.title : t("common.from")}
             </span>
             <span key={selectedService?.id ?? 0} className="price-pop truncate text-[15px] font-extrabold text-[var(--text)]">
-              {moneyShort(selectedService?.price ?? profile.priceFrom)}
+              {moneyShort(selectedService ? effectivePrice : profile.priceFrom)}
             </span>
           </span>
           <button
@@ -1892,11 +2135,11 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
           >
             <MessageCircle size={18} aria-hidden="true" />
           </button>
-          {selectedService ? (
+          {selectedService && hireArgs ? (
             <button
               type="button"
               disabled={hire.isPending}
-              onClick={() => (shell.requireAuth() ? hire.mutate(selectedService.id) : undefined)}
+              onClick={() => (shell.requireAuth() ? hire.mutate(hireArgs) : undefined)}
               className="shine inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)] transition active:scale-95 disabled:opacity-50"
             >
               {t("detail.hireNow")}
@@ -1958,6 +2201,7 @@ export function RequestsBoard({ shell, initialCategory = "" }: { shell: Shell; i
           </button>
         ))}
       </DragRail>
+      <SavedSearchPanel shell={shell} kind="demand" query={query} category={category} location={shell.profile?.location ?? ""} />
       {list.isPending && <p className="mt-6 text-sm text-[var(--dim)]">Cargando solicitudes…</p>}
       {list.data && list.data.requests.length === 0 && (
         <div className="mt-6"><EmptyState title="No hay solicitudes abiertas aquí" body="Cambia de categoría o vuelve pronto: los clientes publican solicitudes todos los días." /></div>
@@ -2006,9 +2250,11 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo enviar la propuesta."),
   });
 
+  const [acceptNda, setAcceptNda] = useState(false);
+  const [acceptIp, setAcceptIp] = useState(false);
   const respond = useMutation({
     mutationFn: async (args: { proposalId: number; action: "accept" | "reject" | "changes" }) =>
-      await api.respondProposal({ userId: shell.user!.id, proposalId: args.proposalId, action: args.action }),
+      await api.respondProposal({ userId: shell.user!.id, proposalId: args.proposalId, action: args.action, includeNda: args.action === "accept" ? acceptNda : false, ipTransfer: args.action === "accept" ? acceptIp : false }),
     onSuccess: (r, vars) => {
       qc.invalidateQueries({ queryKey: ["request", requestId] });
       if (vars.action === "accept" && r.contractId) {
@@ -2233,6 +2479,22 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
           )}
           {proposals.length === 0 && (
             <div className="mt-4"><EmptyState title="Aún no hay propuestas" body="Los profesionales de esta categoría ya fueron notificados. Las propuestas aparecerán aquí en cuanto lleguen." /></div>
+          )}
+          {isOwner && proposals.some((p) => p.status === "sent" || p.status === "changes_requested") && (
+            <fieldset className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+              <legend className="px-1 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">Cláusulas en un clic al aceptar · gratis</legend>
+              <div className="flex flex-wrap gap-x-6 gap-y-2">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-sm font-semibold text-[var(--text)]">
+                  <input type="checkbox" checked={acceptNda} onChange={(e) => setAcceptNda(e.target.checked)} className="h-4.5 w-4.5 accent-[#246bfd]" />
+                  Incluir NDA (confidencialidad)
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2 text-sm font-semibold text-[var(--text)]">
+                  <input type="checkbox" checked={acceptIp} onChange={(e) => setAcceptIp(e.target.checked)} className="h-4.5 w-4.5 accent-[#246bfd]" />
+                  La propiedad intelectual pasa a mí al pagar
+                </label>
+              </div>
+              <p className="mt-2 text-xs text-[var(--faint)]">Quedan escritas en el contrato que se crea al aceptar la propuesta, sin costo. En otras plataformas esto se cobra como extra.</p>
+            </fieldset>
           )}
           <ul className="mt-4 space-y-4">
             {proposals.map((p) => (
@@ -2664,11 +2926,70 @@ export function Plans({ shell }: { shell: Shell }) {
 
 // ---------------- Help ----------------
 
+// ---------------- Garantía KYVA (public rules) ----------------
+
+export function GuaranteePage({ shell }: { shell: Shell }) {
+  const covers = [
+    { t: "Pago protegido por hitos (KYVA ESCROW)", d: "En una relación nueva, tu pago no llega directo al profesional: KYVA lo retiene con folio propio y solo se libera cuando apruebas la entrega — o automáticamente 48 horas después de la entrega si no respondes. Si algo sale mal antes de liberar, tu dinero sigue protegido y puedes abrir una disputa." },
+    { t: "Liquidación garantizada del 95%", d: "Los profesionales con historial verificado (cédula profesional comprobada y contrataciones completadas) cobran como siempre: en el segundo en que pagas, su 95% neto queda garantizado y registrado a su nombre con folio KYVA-LIQ. KYVA retiene únicamente su comisión del 5%." },
+    { t: "Reembolso completo cuando no se completa", d: "Si una contratación no se completa y KYVA aprueba el reembolso, recibes el 100% de tu dinero de vuelta: KYVA también devuelve su comisión del 5%, porque la comisión solo se conserva en contrataciones completadas." },
+    { t: "Reseñas que no se pueden comprar", d: "Solo puede reseñar quien pagó y completó una contratación dentro de KYVA. Ni el patrocinio, ni KYVA VIP, ni ningún pago compran posición en resultados, reseñas o la verificación." },
+  ];
+  const steps = [
+    { t: "1 · Reclama a tiempo", d: "Tienes 48 horas desde la entrega para revisar antes de que el pago retenido se libere solo, y hasta 14 días naturales desde la entrega para solicitar reembolso o abrir una disputa en KYVA RESOLVE desde el detalle de tu contratación." },
+    { t: "2 · KYVA revisa con evidencia", d: "El equipo KYVA revisa el alcance contratado, el historial de la conversación, los entregables del KYVA WORKSPACE y los comprobantes de pago. Ambas partes pueden aportar su evidencia en el caso." },
+    { t: "3 · Resolución con desglose", d: "La resolución se notifica a ambas partes con el desglose completo: qué se libera, qué se reembolsa y qué comisión se devuelve. Todo queda registrado en los comprobantes de ambas cuentas." },
+  ];
+  return (
+    <div className="mx-auto max-w-5xl px-4 py-10">
+      <p className="inline-flex items-center gap-2 rounded-full bg-[var(--green-soft)] px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.16em] text-[#14704f]">
+        <ShieldCheck size={13} aria-hidden="true" /> Garantía KYVA
+      </p>
+      <h1 className="mt-4 text-3xl font-extrabold tracking-tight text-[var(--text)] sm:text-4xl">Tu dinero, protegido en cada contratación</h1>
+      <p className="mt-3 max-w-3xl text-[15px] leading-relaxed text-[var(--dim)]">
+        Estas son las reglas públicas de la Garantía KYVA: qué cubre, en qué plazo puedes reclamar y cómo se resuelve.
+        Aplican a toda contratación pagada con KYVA PAY. KYVA PAY opera hoy en entorno de pruebas (ningún cargo es real);
+        las reglas y los folios son los mismos que regirán con el cobro en vivo vía Stripe Connect.
+      </p>
+      <div className="mt-8 grid gap-4 sm:grid-cols-2">
+        {covers.map((c) => (
+          <div key={c.t} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+            <p className="flex items-center gap-2 font-extrabold text-[var(--text)]"><BadgeCheck size={17} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> {c.t}</p>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{c.d}</p>
+          </div>
+        ))}
+      </div>
+      <h2 className="mt-10 text-xl font-extrabold text-[var(--text)]">Cómo se reclama y cómo se resuelve</h2>
+      <div className="mt-4 grid gap-4 md:grid-cols-3">
+        {steps.map((s) => (
+          <div key={s.t} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+            <p className="font-extrabold text-[var(--text)]">{s.t}</p>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{s.d}</p>
+          </div>
+        ))}
+      </div>
+      <div className="mt-8 flex flex-wrap items-start gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)] p-5">
+        <Clock size={19} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+        <p className="min-w-0 flex-1 text-sm leading-relaxed text-[var(--dim)]">
+          <span className="font-extrabold text-[var(--text)]">Lo que la Garantía no cubre:</span> acuerdos hechos fuera de KYVA,
+          pagos realizados por fuera de KYVA PAY, ni servicios distintos a los del alcance contratado. Por eso todo pago
+          debe hacerse dentro de la plataforma: es la única forma de que tu dinero quede protegido y con folio.
+        </p>
+      </div>
+      <div className="mt-8 flex flex-wrap gap-3">
+        <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-[var(--on-accent)]">Explorar profesionales protegidos</button>
+        <button type="button" onClick={() => shell.go({ name: "contracts" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-bold text-[var(--text)]">Ver mis contrataciones</button>
+      </div>
+    </div>
+  );
+}
+
 export function Help({ shell }: { shell: Shell }) {
   const topics = [
     { t: "Contratar un servicio", d: "Busca en Explorar, abre el perfil, revisa servicios y reseñas, y contrata directamente o publica una solicitud para recibir propuestas comparables.", action: () => shell.go({ name: "explore" }), cta: "Ir a Explorar" },
     { t: "Publicar una solicitud", d: "Describe qué necesitas, tu presupuesto y modalidad. Los profesionales de la categoría reciben la oportunidad y te envían cotizaciones con alcance y precio.", action: () => shell.go({ name: "publish" }), cta: "Publicar solicitud" },
     { t: "Pagos con KYVA PAY", d: "Al aceptar una propuesta pagas dentro de KYVA con tarjeta o SPEI. Ambas partes reciben comprobante y la contratación queda en seguimiento. KYVA PAY opera hoy en entorno de pruebas: ningún cargo es real.", action: () => shell.go({ name: "contracts" }), cta: "Ver mis contrataciones" },
+    { t: "Garantía KYVA y pago protegido", d: "En relaciones nuevas tu pago queda retenido con KYVA ESCROW y se libera al aprobar la entrega o a las 48 horas; los profesionales con historial verificado cobran su 95% garantizado al instante. Lee las reglas completas: qué cubre, plazos y cómo se resuelve.", action: () => shell.go({ name: "guarantee" }), cta: "Leer la Garantía KYVA" },
     { t: "KYVA VERIFIED", d: "Correo, teléfono, identidad y credenciales son verificaciones distintas. Envía tu documentación desde el centro de verificación y un administrador la revisa.", action: () => shell.go({ name: "verification" }), cta: "Centro de verificación" },
     { t: "Disputas y reembolsos", d: "Desde el detalle de una contratación puedes solicitar reembolso o abrir una disputa. El equipo KYVA revisa el caso con el historial de la conversación y los comprobantes. Si el reembolso se aprueba, recibes el 100% del importe: KYVA solo conserva su comisión del 5% en contrataciones completadas.", action: () => shell.go({ name: "contracts" }), cta: "Abrir mis contrataciones" },
     { t: "Membresías", d: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $50 MXN/mes cada una, se renuevan de forma transparente y se cancelan en un paso desde tu panel, sin cargos ocultos.", action: () => shell.go({ name: "plans" }), cta: "Ver planes" },
@@ -2743,6 +3064,13 @@ function GoogleMark() {
  */
 function GoogleSignInButton() {
   const [note, setNote] = useState("");
+  // The pending state is shown BEFORE any click, not just after one:
+  // until the server confirms the owner's Google Cloud client is saved
+  // in KYVA ADMIN, a visible note under the button says Google sign-in
+  // is not connected yet (and the button carries the same text as its
+  // hover title). Nothing about Google is simulated.
+  const status = useQuery({ queryKey: ["googleAuthStatus"], queryFn: () => api.googleAuthStatus({}) });
+  const googlePending = status.data?.configured !== true;
   const start = useMutation({
     mutationFn: async () =>
       await api.googleAuthStart({
@@ -2774,10 +3102,17 @@ function GoogleSignInButton() {
         type="button"
         disabled={start.isPending}
         onClick={() => start.mutate()}
+        title={googlePending ? t("google.pendingNote") : undefined}
+        aria-describedby={googlePending ? "google-pending-note" : undefined}
         className="mt-3 flex w-full items-center justify-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] py-3 text-sm font-bold text-[var(--text)] shadow-[0_2px_10px_rgba(16,24,32,0.06)] transition hover:bg-[var(--surface-2)] active:scale-[0.99] disabled:opacity-60"
       >
         <GoogleMark /> {t("google.cta")}
       </button>
+      {googlePending && (
+        <p id="google-pending-note" className="mt-2.5 rounded-lg bg-[var(--amber-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--amber)]" role="note">
+          {t("google.pendingNote")}
+        </p>
+      )}
       {note && <p className="mt-2.5 rounded-lg bg-[var(--accent-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--accent-strong)]" role="status">{note}</p>}
     </div>
   );
@@ -2816,12 +3151,155 @@ export function Login({ shell }: { shell: Shell }) {
         <button type="submit" disabled={login.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90">
           {login.isPending ? t("auth.loggingIn") : t("auth.loginTitle")}
         </button>
+        <p className="text-center">
+          <button type="button" onClick={() => shell.go({ name: "forgot" })} className="text-sm font-bold text-[var(--accent)] transition hover:underline">
+            {t("forgot.link")}
+          </button>
+        </p>
       </form>
       <GoogleSignInButton />
       <p className="mt-4 text-center text-sm text-[var(--dim)]">
         {t("auth.noAccount")}{" "}
         <button type="button" onClick={() => shell.go({ name: "register" })} className="font-bold text-[var(--accent)]">{t("auth.registerFree")}</button>
       </p>
+    </AuthShell>
+  );
+}
+
+/**
+ * "¿Se te olvidó la contraseña?" — secure account recovery in three
+ * steps, all on this screen:
+ *  1. The person registers a reset request with their account email.
+ *     The server answers identically whether or not the account exists
+ *     (no enumeration), and KYVA ADMIN sees the request.
+ *  2. Identity verification happens out of band: KYVA has no automated
+ *     outbound email channel, so support verifies the person's identity
+ *     through the account's contact channel and KYVA ADMIN generates a
+ *     personal 6-digit code — shown to the admin once, stored only as a
+ *     SHA-256 hash, valid 30 minutes, single use, dead after 5 failed
+ *     attempts. Nothing is simulated: no fake "email sent" claim.
+ *  3. The person enters the code plus a new password that must pass the
+ *     exact registration policy (composition checklist + server check)
+ *     and differ from the previous one. A successful reset clears the
+ *     password-wrapped chat key backup, so the next sign-in mints a
+ *     fresh KYVA CONNECT key pair for the new password.
+ */
+export function ForgotPassword({ shell }: { shell: Shell }) {
+  const [email, setEmail] = useState("");
+  const [requested, setRequested] = useState(false);
+  const [reqError, setReqError] = useState("");
+  const [code, setCode] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [resetError, setResetError] = useState("");
+  const [done, setDone] = useState(false);
+  const request = useMutation({
+    mutationFn: async (addr: string) => await api.requestPasswordReset({ email: addr }),
+    onSuccess: () => setRequested(true),
+    onError: (e) => setReqError(e instanceof Error ? e.message : t("forgot.fillEmail")),
+  });
+  const reset = useMutation({
+    mutationFn: async () => await api.resetPassword({ email: email.trim(), code: code.trim(), newPassword: newPw }),
+    onSuccess: () => setDone(true),
+    onError: (e) => setResetError(e instanceof Error ? e.message : t("forgot.fillCode")),
+  });
+  const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
+  return (
+    <AuthShell title={t("forgot.title")} subtitle={t("forgot.sub")}>
+      {done ? (
+        <div className="mt-6">
+          <p className="rounded-xl bg-[var(--green-soft)] px-4 py-3.5 text-sm font-bold text-[var(--green)]" role="status">
+            {t("forgot.doneTitle")}
+          </p>
+          <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.doneBody")}</p>
+          <button type="button" onClick={() => shell.go({ name: "login" })} className="mt-5 w-full rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90">
+            {t("forgot.goLogin")}
+          </button>
+        </div>
+      ) : (
+        <div className="mt-6 grid gap-6">
+          <section aria-labelledby="forgot-s1">
+            <h2 id="forgot-s1" className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+              <ShieldCheck size={16} className="text-[var(--accent)]" aria-hidden="true" /> {t("forgot.step1Title")}
+            </h2>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.step1Body")}</p>
+            <form
+              className="mt-3 grid gap-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setReqError("");
+                if (!email.trim()) { setReqError(t("forgot.fillEmail")); return; }
+                request.mutate(email.trim());
+              }}
+            >
+              <div>
+                <label htmlFor="forgot-email" className="text-sm font-bold text-[var(--text)]">{t("auth.email")}</label>
+                <input id="forgot-email" {...FIELDS.requestPasswordReset.email} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} className={inputCls} />
+              </div>
+              {reqError && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{reqError}</p>}
+              <button type="submit" disabled={request.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-60">
+                {request.isPending ? t("forgot.requesting") : t("forgot.requestBtn")}
+              </button>
+              {requested && (
+                <div role="status">
+                  <p className="rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-sm font-bold text-[var(--green)]">{t("forgot.requestedTitle")}</p>
+                  <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.requestedBody")}</p>
+                </div>
+              )}
+            </form>
+          </section>
+
+          <section aria-labelledby="forgot-s2">
+            <h2 id="forgot-s2" className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+              <FileCheck2 size={16} className="text-[var(--accent)]" aria-hidden="true" /> {t("forgot.step2Title")}
+            </h2>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.step2Body")}</p>
+          </section>
+
+          <section aria-labelledby="forgot-s3">
+            <h2 id="forgot-s3" className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+              <Lock size={16} className="text-[var(--accent)]" aria-hidden="true" /> {t("forgot.step3Title")}
+            </h2>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("forgot.step3Body")}</p>
+            <form
+              className="mt-3 grid gap-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setResetError("");
+                if (!email.trim()) { setResetError(t("forgot.fillEmail")); return; }
+                if (!/^\d{6}$/.test(code.trim())) { setResetError(t("forgot.fillCode")); return; }
+                if (!passwordMeetsPolicy(newPw, 8)) { setResetError(t("pw.notMet")); return; }
+                if (newPw !== confirmPw) { setResetError(t("account.pwMismatch")); return; }
+                reset.mutate();
+              }}
+            >
+              <div>
+                <label htmlFor="forgot-code" className="text-sm font-bold text-[var(--text)]">{t("forgot.codeLabel")}</label>
+                <input id="forgot-code" {...FIELDS.resetPassword.code} inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} className={`${inputCls} tracking-[0.3em]`} />
+              </div>
+              <div>
+                <label htmlFor="forgot-newpw" className="text-sm font-bold text-[var(--text)]">{t("account.newPw")}</label>
+                <PasswordField id="forgot-newpw" fieldProps={FIELDS.resetPassword.newPassword} autoComplete="new-password" value={newPw} onChange={setNewPw} className={inputCls} />
+              </div>
+              <PasswordChecklist password={newPw} minLength={8} />
+              <div>
+                <label htmlFor="forgot-confirmpw" className="text-sm font-bold text-[var(--text)]">{t("account.confirmPw")}</label>
+                <PasswordField id="forgot-confirmpw" autoComplete="new-password" value={confirmPw} onChange={setConfirmPw} className={inputCls} />
+              </div>
+              {resetError && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{resetError}</p>}
+              <button type="submit" disabled={reset.isPending} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-60">
+                {reset.isPending ? t("forgot.resetting") : t("forgot.resetBtn")}
+              </button>
+            </form>
+          </section>
+
+          <p className="text-center">
+            <button type="button" onClick={() => shell.go({ name: "login" })} className="text-sm font-bold text-[var(--accent)] transition hover:underline">
+              {t("forgot.backLogin")}
+            </button>
+          </p>
+        </div>
+      )}
     </AuthShell>
   );
 }
@@ -2915,6 +3393,7 @@ export function AdminLogin({ shell }: { shell: Shell }) {
 
 export function Register({ shell }: { shell: Shell }) {
   const [form, setForm] = useState({ name: "", email: "", password: "", phone: "", location: "" });
+  const [referralCode, setReferralCode] = useState("");
   const [accountType, setAccountType] = useState<"client" | "professional" | "company">("client");
   const [accepted, setAccepted] = useState(false);
   const [error, setError] = useState("");
@@ -2924,7 +3403,7 @@ export function Register({ shell }: { shell: Shell }) {
   const mountedAt = useRef(Date.now());
   const register = useMutation({
     mutationFn: async () =>
-      await api.register({ name: form.name, email: form.email, password: form.password, accountType, phone: form.phone, location: form.location, website: hp, formElapsedMs: Date.now() - mountedAt.current }),
+      await api.register({ name: form.name, email: form.email, password: form.password, accountType, phone: form.phone, location: form.location, website: hp, formElapsedMs: Date.now() - mountedAt.current, referralCode: referralCode.trim() }),
     onSuccess: (r) => {
       // Brand-new account: wrap this device's chat key pair with the
       // password just chosen, so the history follows the account to
@@ -2991,6 +3470,11 @@ export function Register({ shell }: { shell: Shell }) {
         <div>
           <label htmlFor="reg-email" className="text-sm font-bold text-[var(--text)]">Correo electrónico</label>
           <input id="reg-email" {...FIELDS.register.email} type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} className={inputCls} autoComplete="email" />
+        </div>
+        <div>
+          <label htmlFor="reg-referral" className="text-sm font-bold text-[var(--text)]">Código de invitación (opcional)</label>
+          <input id="reg-referral" {...FIELDS.register.referralCode} value={referralCode} onChange={(e) => setReferralCode(e.target.value)} className={inputCls} placeholder="KYVA-XXXXXX" autoComplete="off" />
+          <p className="mt-1 text-xs text-[var(--faint)]">Si alguien te invitó, escribe su código: en tu primera contratación ambos reciben $100 MXN reales en su KYVA WALLET y tú un descuento de $100 MXN.</p>
         </div>
         <div>
           <label htmlFor="reg-pass" className="text-sm font-bold text-[var(--text)]">Contraseña</label>
