@@ -2471,29 +2471,39 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                 {services.map((s, i) => (
                   <li
                     key={s.id}
-                    className={`flex items-center gap-3 rounded-3xl p-4 ${i === 0 ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)]" : "border border-[var(--border)] bg-[var(--surface)]"}`}
+                    className={`rounded-3xl p-4 ${i === 0 ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)]" : "border border-[var(--border)] bg-[var(--surface)]"}`}
                   >
-                    <span className="min-w-0 flex-1">
-                      {i === 0 && (
-                        <span className="mb-1 inline-block rounded-full bg-[var(--accent)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">{t("gate.default")}</span>
-                      )}
-                      <span className="block truncate text-sm font-extrabold text-[var(--text)]" title={s.title}>{s.title}</span>
-                      {s.deliveryTime && (
-                        <span className="mt-0.5 flex items-center gap-1 text-xs font-semibold text-[var(--faint)]">
-                          <Clock size={11} aria-hidden="true" /> {s.deliveryTime}
-                        </span>
-                      )}
-                    </span>
-                    <span className="shrink-0 text-right">
-                      <span className="block text-[15px] font-extrabold leading-none text-[var(--text)]">{money(s.price)}</span>
-                      <button
-                        type="button"
-                        disabled={hire.isPending}
-                        onClick={() => hire.mutate({ serviceId: s.id, tierIndex: -1, extraIndexes: [], includeNda: false, ipTransfer: false })}
-                        className="mt-2 rounded-full bg-[var(--accent)] px-4 py-2 text-[13px] font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-95 disabled:opacity-50"
-                      >
-                        {t("detail.hireNow")}
-                      </button>
+                    {/* The default-consultation marker gets its OWN
+                        full-width row above the service row: a small,
+                        single-line, soft pill that never competes with
+                        the title for width (the old solid pill sat in
+                        the title column, wrapped to two lines and
+                        squeezed the title, price and button). */}
+                    {i === 0 && (
+                      <span className="mb-2.5 inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-[var(--surface)] px-2 py-[3px] text-[9px] font-extrabold uppercase tracking-[0.14em] text-[var(--accent)] shadow-[0_1px_4px_rgba(16,24,32,0.10)]">
+                        <Sparkles size={10} aria-hidden="true" /> {t("gate.default")}
+                      </span>
+                    )}
+                    <span className="flex items-start gap-3">
+                      <span className="min-w-0 flex-1">
+                        <span className={`block text-sm font-extrabold text-[var(--text)] ${i === 0 ? "line-clamp-2 leading-snug" : "truncate"}`} title={s.title}>{s.title}</span>
+                        {s.deliveryTime && (
+                          <span className="mt-0.5 flex items-center gap-1 text-xs font-semibold text-[var(--faint)]">
+                            <Clock size={11} aria-hidden="true" /> {s.deliveryTime}
+                          </span>
+                        )}
+                      </span>
+                      <span className="shrink-0 text-right">
+                        <span className="block text-[15px] font-extrabold leading-none text-[var(--text)]">{money(s.price)}</span>
+                        <button
+                          type="button"
+                          disabled={hire.isPending}
+                          onClick={() => hire.mutate({ serviceId: s.id, tierIndex: -1, extraIndexes: [], includeNda: false, ipTransfer: false })}
+                          className="mt-2 whitespace-nowrap rounded-full bg-[var(--accent)] px-4 py-2 text-[13px] font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-95 disabled:opacity-50"
+                        >
+                          {t("detail.hireNow")}
+                        </button>
+                      </span>
                     </span>
                   </li>
                 ))}

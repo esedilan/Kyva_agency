@@ -22,6 +22,7 @@ import { CallOverlay, fmtCallDuration, type CallKind, type CallSession } from ".
 import { locale, t } from "./i18n";
 import { LanguageToggle, ThemeToggle } from "./appearance";
 import { AppInstallCard } from "./pwa-card";
+import { CardLogos, MercadoPagoLogo, OxxoLogo, SpeiLogo } from "./brand-logos";
 import { BLOCK_SLOTS, IMAGE_SLOTS, TEXT_SLOTS, type ImageSlot, type TextSlot } from "./cms";
 
 const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
@@ -798,7 +799,7 @@ function fmtTimer(sec: number): string {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-function HourlyPanel({ contractId, userId, role, hourlyRateMxn }: { contractId: number; userId: number; role: "client" | "professional"; hourlyRateMxn: number }) {
+function HourlyPanel({ contractId, userId, role, hourlyRateMxn, shell }: { contractId: number; userId: number; role: "client" | "professional"; hourlyRateMxn: number; shell: Shell }) {
   const qc = useQueryClient();
   const tt = useQuery({
     queryKey: ["timeTracking", contractId, userId],
@@ -810,6 +811,10 @@ function HourlyPanel({ contractId, userId, role, hourlyRateMxn }: { contractId: 
   const [manual, setManual] = useState({ date: new Date().toISOString().slice(0, 10), hours: "1", minutes: "0", note: "" });
   const [reviewNotes, setReviewNotes] = useState<Record<number, string>>({});
   const [payMethod, setPayMethod] = useState<"card" | "spei">("card");
+  // SPEI weekly payment proof (antifraud): sender name, key, receipt.
+  const [wlPayerName, setWlPayerName] = useState("");
+  const [wlTransferKey, setWlTransferKey] = useState("");
+  const [wlProof, setWlProof] = useState<ProofImageState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const data = tt.data;
@@ -864,8 +869,24 @@ function HourlyPanel({ contractId, userId, role, hourlyRateMxn }: { contractId: 
     onError: fail,
   });
   const pay = useMutation({
-    mutationFn: async (weeklyLogId: number) => await api.payWeeklyLog({ weeklyLogId, userId, method: payMethod }),
-    onSuccess: (r) => { setNotice(`Semana pagada (entorno de pruebas): ${money(r.proNet + r.commission)}. El profesional recibe el 95% (${money(r.proNet)}), garantizado con el folio ${r.payoutReference}; KYVA retiene el 5% (${money(r.commission)}). Comprobante ${r.reference}.`); inv(); },
+    mutationFn: async (weeklyLogId: number) =>
+      await api.payWeeklyLog({
+        weeklyLogId,
+        userId,
+        method: payMethod,
+        payerName: wlPayerName,
+        transferKey: wlTransferKey,
+        proofImage: wlProof ? { dataBase64: wlProof.dataBase64, mimeType: wlProof.mimeType } : undefined,
+      }),
+    onSuccess: (r) => {
+      if (r.pendingVerification) {
+        setNotice(`Comprobante SPEI enviado: el pago de esta semana está EN VERIFICACIÓN (referencia ${r.reference}). La semana se marcará pagada en cuanto KYVA confirme que la transferencia llegó.`);
+        setWlProof(null);
+      } else {
+        setNotice(`Semana pagada (entorno de pruebas): ${money(r.proNet + r.commission)}. El profesional recibe el 95% (${money(r.proNet)}), garantizado con el folio ${r.payoutReference}; KYVA retiene el 5% (${money(r.commission)}). Comprobante ${r.reference}.`);
+      }
+      inv();
+    },
     onError: fail,
   });
 
@@ -1012,18 +1033,37 @@ function HourlyPanel({ contractId, userId, role, hourlyRateMxn }: { contractId: 
               </div>
             )}
             {role === "client" && l.status === "approved" && (
-              <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                <span>
-                  <label htmlFor={`wl-method-${l.id}`} className="sr-only">Método de pago KYVA PAY</label>
-                  <select id={`wl-method-${l.id}`} value={payMethod} onChange={(e) => setPayMethod(e.target.value as "card" | "spei")} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]">
-                    <option value="card">Tarjeta</option>
-                    <option value="spei">SPEI</option>
-                  </select>
-                </span>
-                <button type="button" disabled={pay.isPending} onClick={() => pay.mutate(l.id)} className="rounded-lg bg-[var(--green)] px-4 py-2 text-sm font-extrabold text-white disabled:opacity-50">
-                  Pagar {money(l.totalAmountMxn)} con KYVA PAY
-                </button>
-                <span className="text-xs font-semibold text-[var(--faint)]">Entorno de pruebas: ningún cargo real.</span>
+              <div className="mt-2.5 grid gap-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    <label htmlFor={`wl-method-${l.id}`} className="sr-only">Método de pago KYVA PAY</label>
+                    <select id={`wl-method-${l.id}`} value={payMethod} onChange={(e) => setPayMethod(e.target.value as "card" | "spei")} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]">
+                      <option value="card">Tarjeta</option>
+                      <option value="spei">SPEI</option>
+                    </select>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={pay.isPending}
+                    onClick={() => {
+                      if (payMethod === "spei") {
+                        if (wlPayerName.trim().length < 5) { setNotice("Para pagar por SPEI escribe el nombre completo de quien transfirió, como aparece en su cuenta bancaria."); return; }
+                        if (!wlProof) { setNotice("Para pagar por SPEI sube el comprobante de la transferencia: sin comprobante el pago no puede verificarse."); return; }
+                      }
+                      pay.mutate(l.id);
+                    }}
+                    className="rounded-lg bg-[var(--green)] px-4 py-2 text-sm font-extrabold text-white disabled:opacity-50"
+                  >
+                    {payMethod === "spei" ? `Enviar comprobante SPEI de ${money(l.totalAmountMxn)}` : `Pagar ${money(l.totalAmountMxn)} con KYVA PAY`}
+                  </button>
+                  <span className="text-xs font-semibold text-[var(--faint)]">{payMethod === "spei" ? "La semana se marca pagada cuando KYVA verifica tu transferencia." : "Entorno de pruebas: ningún cargo real."}</span>
+                </div>
+                {payMethod === "spei" && (
+                  <>
+                    <IdentityGateNotice userId={userId} shell={shell} />
+                    <ProofFields idPrefix={`wl-spei-${l.id}`} channel="spei" payerName={wlPayerName} setPayerName={setWlPayerName} transferKey={wlTransferKey} setTransferKey={setWlTransferKey} proof={wlProof} setProof={setWlProof} />
+                  </>
+                )}
               </div>
             )}
             {l.status === "paid" && (
@@ -1413,13 +1453,19 @@ function CreateHourlyContract({ shell, onNotice }: { shell: Shell; onNotice: (ms
   const list = (pros.data?.professionals ?? []).filter((p) => p.userId !== userId);
   return (
     <section aria-label="Nuevo contrato por hora" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5">
-      <div className="flex flex-wrap items-center gap-3">
-        <span className="grid h-11 w-11 place-items-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]"><Timer size={20} aria-hidden="true" /></span>
-        <div className="min-w-0 flex-1">
-          <h2 className="font-extrabold text-[var(--text)]">Contratos por hora</h2>
-          <p className="text-sm text-[var(--dim)]">Paga solo el tiempo trabajado: temporizador en vivo, registro semanal que tú apruebas y el reparto 95/5 de siempre.</p>
+      {/* Stacked on phones: icon + title on their own row, the
+          explanation at FULL width under them and the button full
+          width at the bottom — the old single flex row let the wide
+          button crush the text column to a word per line. */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="flex min-w-0 items-start gap-3 sm:flex-1">
+          <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]"><Timer size={20} aria-hidden="true" /></span>
+          <div className="min-w-0">
+            <h2 className="font-extrabold text-[var(--text)]">Contratos por hora</h2>
+            <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">Paga solo el tiempo trabajado: temporizador en vivo, registro semanal que tú apruebas y el reparto 95/5 de siempre.</p>
+          </div>
         </div>
-        <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">
+        <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="w-full shrink-0 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white sm:w-auto">
           {open ? "Cerrar" : "Nuevo contrato por hora"}
         </button>
       </div>
@@ -1657,7 +1703,7 @@ export function Contracts({ shell }: { shell: Shell }) {
             )}
             <ConferencesPanel userId={userId} contractId={selected.id} />
             {selected.billingType === "hourly" && (
-              <HourlyPanel contractId={selected.id} userId={userId} role={selected.role === "client" ? "client" : "professional"} hourlyRateMxn={selected.hourlyRateMxn} />
+              <HourlyPanel contractId={selected.id} userId={userId} role={selected.role === "client" ? "client" : "professional"} hourlyRateMxn={selected.hourlyRateMxn} shell={shell} />
             )}
             <div className="mt-6 flex flex-wrap gap-2">
               {selected.status === "pending_payment" && selected.role === "client" && (
@@ -3121,27 +3167,38 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
                         <Lock size={13} aria-hidden="true" /> {t("gate.unlockTitle")}
                       </p>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">{t("gate.unlockHint")}</p>
                       {thread.data.shopServices.length === 0 ? (
                         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("gate.noServices")}</p>
                       ) : (
                         <ul className="mt-2 space-y-1.5">
                           {thread.data.shopServices.map((s, i) => (
-                            <li key={s.id} className={`flex w-full items-center justify-between gap-3 rounded-2xl border bg-[var(--surface)] px-3.5 py-2.5 ${i === 0 ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
-                              <span className="min-w-0">
-                                {i === 0 && <span className="mb-0.5 inline-block rounded-full bg-[var(--accent)] px-2 py-0.5 text-[9px] font-extrabold uppercase tracking-wide text-white">{t("gate.default")}</span>}
-                                <span className="block truncate text-sm font-bold text-[var(--text)]">{s.title}</span>
-                                {s.deliveryTime && <span className="block text-[11px] font-medium text-[var(--faint)]">{s.deliveryTime}</span>}
-                              </span>
-                              <span className="flex shrink-0 items-center gap-2.5">
-                                <span className="text-sm font-extrabold text-[var(--accent)]">{moneyShort(s.price)}</span>
-                                <button
-                                  type="button"
-                                  disabled={hireMut.isPending}
-                                  onClick={() => hireMut.mutate({ serviceId: s.id, title: s.title, price: s.price })}
-                                  className="rounded-full bg-[var(--accent)] px-3.5 py-2 text-[13px] font-extrabold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-50"
-                                >
-                                  {t("chat.hireNow")}
-                                </button>
+                            <li key={s.id} className={`w-full rounded-2xl border bg-[var(--surface)] px-3.5 py-2.5 ${i === 0 ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
+                              {/* Same fix as the public gate modal: the
+                                  default marker is a small single-line
+                                  soft pill on its own row, never inside
+                                  the title column. */}
+                              {i === 0 && (
+                                <span className="mb-1.5 inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-[var(--accent-soft)] px-2 py-[3px] text-[9px] font-extrabold uppercase tracking-[0.14em] text-[var(--accent)]">
+                                  <Sparkles size={10} aria-hidden="true" /> {t("gate.default")}
+                                </span>
+                              )}
+                              <span className="flex w-full items-center justify-between gap-3">
+                                <span className="min-w-0">
+                                  <span className={`block text-sm font-bold text-[var(--text)] ${i === 0 ? "line-clamp-2 leading-snug" : "truncate"}`}>{s.title}</span>
+                                  {s.deliveryTime && <span className="block text-[11px] font-medium text-[var(--faint)]">{s.deliveryTime}</span>}
+                                </span>
+                                <span className="flex shrink-0 items-center gap-2.5">
+                                  <span className="text-sm font-extrabold text-[var(--accent)]">{moneyShort(s.price)}</span>
+                                  <button
+                                    type="button"
+                                    disabled={hireMut.isPending}
+                                    onClick={() => hireMut.mutate({ serviceId: s.id, title: s.title, price: s.price })}
+                                    className="whitespace-nowrap rounded-full bg-[var(--accent)] px-3.5 py-2 text-[13px] font-extrabold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-50"
+                                  >
+                                    {t("chat.hireNow")}
+                                  </button>
+                                </span>
                               </span>
                             </li>
                           ))}
@@ -3159,6 +3216,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
                         <Briefcase size={13} aria-hidden="true" /> {t("chat.yourServices")}
                       </p>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">{t("chat.offerHint")}</p>
                       {myServices.isPending && <p className="mt-2 text-sm text-[var(--dim)]">Cargando…</p>}
                       {myServices.data && myServices.data.services.filter((s) => s.active).length === 0 && (
                         <p className="mt-2 text-sm text-[var(--dim)]">{t("chat.noServices")}</p>
@@ -3692,21 +3750,8 @@ export function MyPayments({ shell }: { shell: Shell }) {
   const qc = useQueryClient();
   const payments = useQuery({ queryKey: ["myPayments", userId], queryFn: () => api.myPayments({ userId }) });
   const mpMine = useQuery({ queryKey: ["myMpPayments", userId], queryFn: () => api.myMpPayments({ userId }) });
-  const [mpNotice, setMpNotice] = useState("");
+  const myVerifs = useQuery({ queryKey: ["myPaymentVerifications", userId], queryFn: () => api.myPaymentVerifications({ userId }) });
   const [slipId, setSlipId] = useState<number | null>(null);
-  const confirmMp = useMutation({
-    mutationFn: async (mpPaymentId: number) => await api.confirmMpPayment({ userId, mpPaymentId }),
-    onSuccess: () => {
-      setMpNotice("Pago confirmado (simulación de pruebas): sus efectos ya se aplicaron — revisa tu contratación, membresía o wallet.");
-      setSlipId(null);
-      qc.invalidateQueries({ queryKey: ["myMpPayments", userId] });
-      qc.invalidateQueries({ queryKey: ["myPayments", userId] });
-      qc.invalidateQueries({ queryKey: ["contracts", userId] });
-      qc.invalidateQueries({ queryKey: ["wallet", userId] });
-      qc.invalidateQueries({ queryKey: ["session", userId] });
-    },
-    onError: (e) => setMpNotice(e instanceof Error ? e.message : "No se pudo confirmar el pago."),
-  });
   const rows = payments.data?.payments ?? [];
   const mpRows = mpMine.data?.payments ?? [];
   const mpPending = mpRows.filter((p) => p.status === "pending");
@@ -3715,17 +3760,41 @@ export function MyPayments({ shell }: { shell: Shell }) {
     p.purpose === "contract" ? p.contractTitle || "Contratación" : p.purpose === "subscription" ? `Membresía KYVA ${p.plan === "professional" ? "PROFESSIONAL" : "CLIENT"}` : "Depósito a KYVA WALLET";
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
-      <PageTitle title="Mis pagos" sub="Historial de KYVA PAY y Mercado Pago: contrataciones, membresías y depósitos, con comprobante y referencia única." />
+      <PageTitle title="Mis pagos" sub="Para qué sirve: tu historial completo de KYVA PAY y Mercado Pago — contrataciones, membresías y depósitos, cada uno con su comprobante, referencia única y el estado de su verificación antifraude." />
       <p className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold text-[var(--amber)]">
         Entorno de pruebas de KYVA PAY: los pagos listados son registros de prueba; ningún cargo real se ha realizado.
       </p>
-      {mpNotice && <p className="mt-3 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{mpNotice}</p>}
+      {(myVerifs.data?.verifications.length ?? 0) > 0 && (
+        <section aria-labelledby="pay-verif-h" className="mt-6">
+          <h2 id="pay-verif-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+            <ShieldCheck size={19} className="text-[var(--accent)]" aria-hidden="true" /> Verificaciones de pago ({myVerifs.data?.verifications.length})
+          </h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">Para qué sirve: los pagos por SPEI y OXXO no se aplican con tu palabra — KYVA revisa tu comprobante contra el monto, la referencia y tu identidad verificada. Aquí ves el estado de cada revisión.</p>
+          <ul className="mt-3 space-y-3">
+            {(myVerifs.data?.verifications ?? []).map((v) => (
+              <li key={v.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+                <span className={`grid h-11 w-11 place-items-center rounded-xl ${v.status === "verificado" ? "bg-[var(--green-soft)] text-[#14704f]" : v.status === "rechazado" ? "bg-[var(--red-soft)] text-[var(--red)]" : "pay-scan bg-[var(--accent-soft)] text-[var(--accent)]"}`}>
+                  {v.status === "verificado" ? <span className="verify-pop inline-flex"><BadgeCheck size={20} aria-hidden="true" /></span> : v.status === "rechazado" ? <TriangleAlert size={20} aria-hidden="true" /> : <Clock size={20} aria-hidden="true" />}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-extrabold text-[var(--text)]">
+                    {v.kind === "contract" ? v.contractTitle || "Contratación" : v.kind === "subscription" ? `Membresía KYVA ${v.plan === "professional" ? "PROFESSIONAL" : "CLIENT"}` : "Depósito a KYVA WALLET"} · {money(v.amountMxn)}
+                  </span>
+                  <span className="block text-xs text-[var(--faint)]">{v.channel === "oxxo" ? "OXXO" : "SPEI"} · Pagó {v.payerName} · Ref. {v.reference} · {fmtDateTime(v.createdAt)}</span>
+                  {v.status === "rechazado" && v.reviewNote && <span className="mt-0.5 block text-xs font-semibold text-[var(--red)]">Motivo: {v.reviewNote}</span>}
+                </span>
+                {v.status === "verificado" ? <Chip tone="green">Verificado</Chip> : v.status === "rechazado" ? <Chip tone="red">Rechazado</Chip> : <Chip tone="amber">En verificación</Chip>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {mpPending.length > 0 && (
         <section aria-labelledby="mp-pending-h" className="mt-6">
           <h2 id="mp-pending-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
             <Clock size={19} className="text-[var(--amber)]" aria-hidden="true" /> Pagos en OXXO pendientes ({mpPending.length})
           </h2>
-          <p className="mt-1 text-sm text-[var(--dim)]">Estas fichas ya se generaron pero el pago en tienda aún no se confirma: nada se ha cobrado ni aplicado todavía.</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">Estas fichas ya se generaron pero el pago en tienda aún no se verifica: paga en el OXXO, abre la ficha y envía tu comprobante — nada se aplica hasta que KYVA confirme que el efectivo llegó.</p>
           <ul className="mt-3 space-y-3">
             {mpPending.map((p) => (
               <li key={p.id} className="rounded-[var(--radius)] border border-[var(--amber)] bg-[var(--surface)] p-4">
@@ -3736,10 +3805,8 @@ export function MyPayments({ shell }: { shell: Shell }) {
                 {slipId === p.id ? (
                   <div className="mt-3 grid gap-3">
                     <OxxoSlip ticket={p.oxxoTicket} amount={p.amountMxn} expiresAt={p.expiresAt} reference={p.reference} concept={mpConcept(p)} />
-                    <div className="flex flex-wrap gap-2">
-                      <button type="button" disabled={confirmMp.isPending} onClick={() => confirmMp.mutate(p.id)} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">Ya pagué en OXXO · Confirmar (pruebas)</button>
-                      <button type="button" onClick={() => setSlipId(null)} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Ocultar ficha</button>
-                    </div>
+                    <OxxoProofForm userId={userId} shell={shell} mpPaymentId={p.id} onSubmitted={() => { setSlipId(null); qc.invalidateQueries({ queryKey: ["myMpPayments", userId] }); qc.invalidateQueries({ queryKey: ["myPaymentVerifications", userId] }); }} />
+                    <button type="button" onClick={() => setSlipId(null)} className="justify-self-start rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Ocultar ficha</button>
                   </div>
                 ) : (
                   <button type="button" onClick={() => setSlipId(p.id)} className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-2)] px-3 py-2 text-xs font-extrabold text-[var(--text)]">
@@ -3764,7 +3831,7 @@ export function MyPayments({ shell }: { shell: Shell }) {
                 </span>
                 <span className="text-right">
                   <span className="block font-extrabold text-[var(--text)]">{money(p.amountMxn)}</span>
-                  {p.status === "confirmed_test" ? <Chip tone="green">Confirmado (prueba)</Chip> : p.status === "expired" ? <Chip tone="red">Ficha vencida</Chip> : <Chip tone="red">Cancelado</Chip>}
+                  {p.status === "confirmed_test" ? <Chip tone="green">Confirmado (prueba)</Chip> : p.status === "en_verificacion" ? <Chip tone="amber">En verificación</Chip> : p.status === "expired" ? <Chip tone="red">Ficha vencida</Chip> : <Chip tone="red">Cancelado</Chip>}
                 </span>
               </li>
             ))}
@@ -3818,6 +3885,10 @@ export function WalletView({ shell }: { shell: Shell }) {
   const [depMethod, setDepMethod] = useState<"card" | "spei" | "mercadopago" | "oxxo">("card");
   const [depNotice, setDepNotice] = useState("");
   const [depSlip, setDepSlip] = useState<{ mpPaymentId: number; reference: string; oxxoTicket: string; expiresAt: string; amountMxn: number } | null>(null);
+  // SPEI deposit proof (antifraud): sender name, tracking key, receipt.
+  const [depPayerName, setDepPayerName] = useState("");
+  const [depTransferKey, setDepTransferKey] = useState("");
+  const [depProof, setDepProof] = useState<ProofImageState | null>(null);
   const mpMine = useQuery({ queryKey: ["myMpPayments", userId], queryFn: () => api.myMpPayments({ userId }) });
   const deposit = useMutation({
     mutationFn: async () => {
@@ -3825,12 +3896,23 @@ export function WalletView({ shell }: { shell: Shell }) {
       if (depMethod === "mercadopago" || depMethod === "oxxo") {
         return await api.createMpPayment({ userId, purpose: "wallet_deposit", amount, mpMethod: depMethod === "oxxo" ? "oxxo" : "card" });
       }
-      return await api.depositWallet({ userId, amount, method: depMethod });
+      return await api.depositWallet({
+        userId,
+        amount,
+        method: depMethod,
+        payerName: depPayerName,
+        transferKey: depTransferKey,
+        proofImage: depProof ? { dataBase64: depProof.dataBase64, mimeType: depProof.mimeType } : undefined,
+      });
     },
     onSuccess: (r) => {
       if ("oxxoTicket" in r && r.status === "pending") {
         setDepSlip({ mpPaymentId: r.mpPaymentId, reference: r.reference, oxxoTicket: r.oxxoTicket, expiresAt: r.expiresAt, amountMxn: r.amountMxn });
         setDepNotice("");
+      } else if ("netMxn" in r && r.pendingVerification) {
+        setDepAmount("");
+        setDepProof(null);
+        setDepNotice(`Comprobante SPEI enviado: tu depósito de ${money(r.grossMxn)} está EN VERIFICACIÓN. Se acreditarán ${money(r.netMxn)} (neto del 2%) en cuanto KYVA confirme que la transferencia llegó. Referencia ${r.reference}.`);
       } else if ("netMxn" in r) {
         setDepAmount("");
         setDepNotice(`Depósito registrado (prueba): se acreditaron ${money(r.netMxn)} a tu wallet. Comprobante ${r.reference}.`);
@@ -3841,20 +3923,9 @@ export function WalletView({ shell }: { shell: Shell }) {
       qc.invalidateQueries({ queryKey: ["wallet", userId] });
       qc.invalidateQueries({ queryKey: ["session", userId] });
       qc.invalidateQueries({ queryKey: ["myMpPayments", userId] });
+      qc.invalidateQueries({ queryKey: ["myPaymentVerifications", userId] });
     },
     onError: (e) => setDepNotice(e instanceof Error ? e.message : "No se pudo registrar el depósito."),
-  });
-  const confirmDepSlip = useMutation({
-    mutationFn: async (mpPaymentId: number) => await api.confirmMpPayment({ userId, mpPaymentId }),
-    onSuccess: () => {
-      setDepSlip(null);
-      setDepAmount("");
-      setDepNotice("Pago en OXXO confirmado (simulación de pruebas): el depósito ya se acreditó a tu wallet, neto del cargo del 2%.");
-      qc.invalidateQueries({ queryKey: ["wallet", userId] });
-      qc.invalidateQueries({ queryKey: ["session", userId] });
-      qc.invalidateQueries({ queryKey: ["myMpPayments", userId] });
-    },
-    onError: (e) => setDepNotice(e instanceof Error ? e.message : "No se pudo confirmar el pago."),
   });
   const pendingWalletSlips = (mpMine.data?.payments ?? []).filter((p) => p.purpose === "wallet_deposit" && p.status === "pending");
   const depGross = Number(depAmount || 0);
@@ -3864,7 +3935,7 @@ export function WalletView({ shell }: { shell: Shell }) {
   const payout = wallet.data?.payout;
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
-      <PageTitle title="KYVA WALLET" sub="Tus ingresos como profesional: pagos recibidos, liquidaciones y comprobantes." />
+      <PageTitle title="KYVA WALLET" sub="Para qué sirve: aquí vive tu dinero en KYVA — el saldo con el que pagas, las liquidaciones del 95% que recibes como profesional y el historial completo de cada movimiento." />
       <p className="mt-4 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[#14704f]">
         Garantía KYVA: en el momento en que un cliente paga tu contratación, tu liquidación del 95% queda registrada a tu nombre con folio propio (KYVA-LIQ). Con historial verificado queda garantizada desde ese segundo; en relaciones nuevas queda retenida con KYVA ESCROW y se libera al aprobarse la entrega o 48 horas después. KYVA retiene únicamente su comisión del 5%. KYVA no custodia fondos: con el cobro en vivo, Stripe Connect transfiere cada liquidación a tu cuenta bancaria.
       </p>
@@ -3931,6 +4002,10 @@ export function WalletView({ shell }: { shell: Shell }) {
           onSubmit={(e) => {
             e.preventDefault();
             if (depGross < 50) { setDepNotice("El depósito mínimo es de $50 MXN."); return; }
+            if (depMethod === "spei") {
+              if (depPayerName.trim().length < 5) { setDepNotice("Escribe el nombre completo de quien transfirió, como aparece en su cuenta bancaria."); return; }
+              if (!depProof) { setDepNotice("Sube el comprobante de tu transferencia SPEI: sin comprobante el depósito no puede verificarse."); return; }
+            }
             setDepNotice("");
             deposit.mutate();
           }}
@@ -3938,7 +4013,13 @@ export function WalletView({ shell }: { shell: Shell }) {
           <div>
             <label htmlFor="dep-amount" className={labelCls}>Meter dinero a mi wallet (MXN)</label>
             <input id="dep-amount" {...FIELDS.depositWallet.amount} type="number" inputMode="numeric" value={depAmount} onChange={(e) => setDepAmount(e.target.value)} placeholder="Ej. 1000" className={inputCls} />
-            <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Al depositar se cobra un cargo por depósito del 2% para KYVA. El resto se acredita íntegro a tu saldo.</p>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Para qué sirve: con saldo en tu wallet pagas contrataciones y penalizaciones sin volver a pasar por el banco. Al depositar se cobra un cargo por depósito del 2% para KYVA; el resto se acredita íntegro a tu saldo.</p>
+            <span className="mt-2 flex flex-wrap items-center gap-2" aria-hidden="true">
+              <span className="logo-drift inline-flex"><CardLogos height={17} /></span>
+              <span className="logo-drift-2 inline-flex"><SpeiLogo height={17} /></span>
+              <span className="logo-drift-3 inline-flex"><MercadoPagoLogo height={17} /></span>
+              <span className="logo-drift inline-flex"><OxxoLogo height={17} /></span>
+            </span>
           </div>
           <div>
             <label htmlFor="dep-method" className={labelCls}>Método</label>
@@ -3948,8 +4029,19 @@ export function WalletView({ shell }: { shell: Shell }) {
               <option value="mercadopago">Mercado Pago</option>
               <option value="oxxo">OXXO (efectivo)</option>
             </select>
-            {depMethod === "oxxo" && <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Se genera una ficha OXXO: el depósito se acredita cuando el pago en tienda se confirme, antes de su vencimiento (72 horas).</p>}
+            {depMethod === "oxxo" && <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Se genera una ficha OXXO: pagas en tienda, envías tu comprobante y el depósito se acredita cuando KYVA lo verifica, antes de su vencimiento (72 horas).</p>}
+            {depMethod === "spei" && <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Transfiere desde tu banco y sube el comprobante aquí abajo: el depósito se acredita cuando KYVA verifica que el dinero llegó.</p>}
           </div>
+          {depMethod !== "card" && (
+            <div className="sm:col-span-2">
+              <IdentityGateNotice userId={userId} shell={shell} />
+            </div>
+          )}
+          {depMethod === "spei" && (
+            <div className="sm:col-span-2">
+              <ProofFields idPrefix="wallet-spei" channel="spei" payerName={depPayerName} setPayerName={setDepPayerName} transferKey={depTransferKey} setTransferKey={setDepTransferKey} proof={depProof} setProof={setDepProof} />
+            </div>
+          )}
           {depGross > 0 && (
             <dl className="space-y-1.5 rounded-2xl bg-[var(--surface-2)] p-4 text-sm sm:col-span-2">
               <div className="flex justify-between gap-2"><dt className="text-[var(--dim)]">Depósito</dt><dd className="font-bold text-[var(--text)]">{money(depGross)}</dd></div>
@@ -3958,26 +4050,27 @@ export function WalletView({ shell }: { shell: Shell }) {
             </dl>
           )}
           <div className="sm:col-span-2">
-            <button type="submit" disabled={deposit.isPending || depGross < 50} className="rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-40">{deposit.isPending ? "Registrando…" : depMethod === "oxxo" ? "Generar ficha OXXO" : "Depositar a mi wallet"}</button>
+            <button type="submit" disabled={deposit.isPending || depGross < 50} className="rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-40">{deposit.isPending ? "Registrando…" : depMethod === "oxxo" ? "Generar ficha OXXO" : depMethod === "spei" ? "Enviar comprobante SPEI a verificación" : "Depositar a mi wallet"}</button>
             {depNotice && <p className="mt-2.5 text-sm font-semibold text-[var(--accent-strong)]" role="status">{depNotice}</p>}
           </div>
         </form>
         {depSlip && (
           <div className="border-t border-[var(--border)] px-5 py-4">
             <OxxoSlip ticket={depSlip.oxxoTicket} amount={depSlip.amountMxn} expiresAt={depSlip.expiresAt} reference={depSlip.reference} concept="Depósito a KYVA WALLET" />
-            <button type="button" disabled={confirmDepSlip.isPending} onClick={() => confirmDepSlip.mutate(depSlip.mpPaymentId)} className="mt-3 rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
-              {confirmDepSlip.isPending ? "Confirmando…" : "Ya pagué en OXXO · Confirmar (simulación de pruebas)"}
-            </button>
+            <div className="mt-3">
+              <OxxoProofForm userId={userId} shell={shell} mpPaymentId={depSlip.mpPaymentId} onSubmitted={() => { setDepSlip(null); qc.invalidateQueries({ queryKey: ["myMpPayments", userId] }); qc.invalidateQueries({ queryKey: ["myPaymentVerifications", userId] }); }} />
+            </div>
           </div>
         )}
         {pendingWalletSlips.length > 0 && (
           <div className="border-t border-[var(--border)] px-5 py-4">
             <h3 className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]"><Clock size={15} className="text-[var(--amber)]" aria-hidden="true" /> Fichas OXXO de depósito pendientes ({pendingWalletSlips.length})</h3>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--faint)]">Paga en tienda y envía tu comprobante desde Mis pagos: el depósito se acredita cuando KYVA verifica que el efectivo llegó.</p>
             <ul className="mt-3 space-y-2">
               {pendingWalletSlips.map((p) => (
                 <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--amber-soft)] px-3.5 py-2.5 text-sm">
                   <span className="font-semibold text-[var(--amber)]">{money(p.amountMxn)} · Ref. {p.oxxoTicket} · vence {p.expiresAt ? fmtDateTime(p.expiresAt) : "—"}</span>
-                  <button type="button" disabled={confirmDepSlip.isPending} onClick={() => confirmDepSlip.mutate(p.id)} className="rounded-lg bg-[var(--green)] px-3 py-1.5 text-xs font-extrabold text-white disabled:opacity-50">Confirmar pago (pruebas)</button>
+                  <button type="button" onClick={() => shell.go({ name: "payments" })} className="rounded-lg bg-[var(--green)] px-3 py-1.5 text-xs font-extrabold text-white">Enviar comprobante en Mis pagos</button>
                 </li>
               ))}
             </ul>
@@ -4546,6 +4639,176 @@ export function Membership({ shell }: { shell: Shell }) {
   );
 }
 
+// ---------------- Antifraud: identity gate + payment proof ----------------
+// The owner's anti-fraud rule, surfaced everywhere money moves outside
+// the card rails: SPEI, OXXO and Mercado Pago require a VERIFIED legal
+// identity, and SPEI/OXXO payments are only settled after the payer
+// uploads the receipt and KYVA verifies it. These components are the
+// shared UI for that rule: the gate notice, the proof fields (sender
+// name, tracking key, receipt image with the scanning treatment) and
+// the OXXO "ya pagué" form that replaced the old self-confirm button.
+
+export type ProofImageState = { dataBase64: string; mimeType: string; preview: string };
+
+export function useIdentity(userId: number) {
+  return useQuery({ queryKey: ["myIdentity", userId], queryFn: () => api.myIdentityVerification({ userId }) });
+}
+
+export async function readProofFile(file: File | undefined): Promise<ProofImageState | null> {
+  if (!file) return null;
+  const f = await fileToBase64(file);
+  return { dataBase64: f.dataBase64, mimeType: file.type || f.mimeType, preview: URL.createObjectURL(file) };
+}
+
+/** Explains, right where the user is paying, whether their identity lets them use SPEI / OXXO / Mercado Pago — and takes them to fix it when it does not. */
+export function IdentityGateNotice({ userId, shell }: { userId: number; shell: Shell }) {
+  const identity = useIdentity(userId);
+  const idv = identity.data?.identity;
+  if (identity.isPending) return null;
+  if (idv?.status === "verificada") {
+    return (
+      <p className="flex items-start gap-2 rounded-xl bg-[var(--green-soft)] px-3.5 py-2.5 text-xs font-semibold leading-relaxed text-[#14704f]">
+        <span className="verify-pop mt-0.5 shrink-0"><BadgeCheck size={15} aria-hidden="true" /></span>
+        Identidad verificada a nombre de {idv.legalName}: puedes pagar por SPEI, OXXO y Mercado Pago. Cada pago queda ligado a tu identidad como evidencia antifraude.
+      </p>
+    );
+  }
+  return (
+    <div className="rounded-xl bg-[var(--amber-soft)] px-3.5 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">
+      <p className="flex items-start gap-2">
+        <ShieldCheck size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+        {idv?.status === "pendiente"
+          ? "Tu identidad está EN REVISIÓN: en cuanto KYVA la apruebe podrás pagar por SPEI, OXXO y Mercado Pago. La revisión es manual: ningún pago por esos canales se mueve sin una persona real identificada detrás."
+          : idv?.status === "rechazada"
+            ? `Tu verificación de identidad fue rechazada${idv.reviewNote ? `: ${idv.reviewNote}` : ""}. Para pagar por SPEI, OXXO o Mercado Pago, vuelve a subir tu documento oficial.`
+            : "Para pagar por SPEI, OXXO o Mercado Pago primero verifica tu identidad: sube tu credencial de elector (INE) u otro documento oficial. Es la regla antifraude y contra lavado de dinero de KYVA: sin identidad verificada no se mueve dinero por esos canales, y tu documento queda como evidencia legal de tus pagos."}
+      </p>
+      <button type="button" onClick={() => shell.go({ name: "account" })} className="mt-2 rounded-lg bg-[var(--amber)] px-3.5 py-2 text-xs font-extrabold text-white">
+        {idv ? "Corregir mi verificación de identidad" : "Verificar mi identidad ahora"}
+      </button>
+    </div>
+  );
+}
+
+/** The receipt-proof fields every SPEI / OXXO payment now requires: who sent the money, the tracking key and the receipt image itself. */
+export function ProofFields({ idPrefix, channel, payerName, setPayerName, transferKey, setTransferKey, proof, setProof }: {
+  idPrefix: string;
+  channel: "spei" | "oxxo";
+  payerName: string;
+  setPayerName: (v: string) => void;
+  transferKey: string;
+  setTransferKey: (v: string) => void;
+  proof: ProofImageState | null;
+  setProof: (p: ProofImageState | null) => void;
+}) {
+  const [fileError, setFileError] = useState("");
+  return (
+    <div className="grid gap-3">
+      <div>
+        <label htmlFor={`${idPrefix}-payer`} className={labelCls}>{channel === "spei" ? "Nombre de quien transfirió" : "Nombre de quien pagó en tienda"}</label>
+        <input id={`${idPrefix}-payer`} {...FIELDS.payContract.payerName} value={payerName} onChange={(e) => setPayerName(e.target.value)} className={inputCls} placeholder={channel === "spei" ? "Como aparece en la cuenta bancaria de origen" : "Como aparece en el comprobante de OXXO"} autoComplete="name" />
+      </div>
+      <div>
+        <label htmlFor={`${idPrefix}-key`} className={labelCls}>{channel === "spei" ? "Clave de rastreo SPEI (opcional)" : "Folio del comprobante OXXO (opcional)"}</label>
+        <input id={`${idPrefix}-key`} {...FIELDS.payContract.transferKey} value={transferKey} onChange={(e) => setTransferKey(e.target.value)} className={inputCls} placeholder={channel === "spei" ? "La clave que te dio tu banco" : "El folio impreso en tu ticket"} />
+      </div>
+      <div>
+        <label htmlFor={`${idPrefix}-proof`} className={labelCls}>Comprobante de pago (foto o captura)</label>
+        <input
+          id={`${idPrefix}-proof`}
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          className="mt-1 w-full rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--dim)]"
+          onChange={async (e) => {
+            setFileError("");
+            try {
+              const p = await readProofFile(e.target.files?.[0]);
+              if (p) setProof(p);
+            } catch {
+              setFileError("No se pudo leer la imagen. Inténtalo de nuevo.");
+            }
+          }}
+        />
+        {fileError && <p className="mt-1 text-xs font-semibold text-[var(--red)]" role="alert">{fileError}</p>}
+        {proof && (
+          <div className="pay-scan mt-2 overflow-hidden rounded-xl border border-[var(--border)]">
+            <img src={proof.preview} alt="Comprobante de pago que KYVA va a verificar" className="max-h-44 w-full object-cover" />
+          </div>
+        )}
+        <p className="mt-1 text-xs leading-relaxed text-[var(--faint)]">KYVA compara el comprobante con el monto, la referencia y tu identidad verificada antes de aplicar el pago. Un comprobante falso o alterado queda registrado como intento de fraude con tu identidad completa.</p>
+      </div>
+    </div>
+  );
+}
+
+/** The OXXO "ya pagué" flow: no longer a self-confirm button — the payer submits the store receipt and KYVA verifies it before anything settles. */
+export function OxxoProofForm({ userId, shell, mpPaymentId, onSubmitted }: {
+  userId: number;
+  shell: Shell;
+  mpPaymentId: number;
+  onSubmitted?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [payerName, setPayerName] = useState("");
+  const [transferKey, setTransferKey] = useState("");
+  const [proof, setProof] = useState<ProofImageState | null>(null);
+  const [error, setError] = useState("");
+  const [sent, setSent] = useState(false);
+  const confirm = useMutation({
+    mutationFn: async () =>
+      await api.confirmMpPayment({
+        userId,
+        mpPaymentId,
+        payerName,
+        transferKey,
+        proofImage: proof ? { dataBase64: proof.dataBase64, mimeType: proof.mimeType } : undefined,
+      }),
+    onSuccess: () => { setSent(true); onSubmitted?.(); },
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo enviar el comprobante."),
+  });
+  if (sent) {
+    return (
+      <p className="flex items-start gap-2 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[var(--accent-strong)]">
+        <Clock size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+        Comprobante enviado: tu pago está EN VERIFICACIÓN. KYVA confirmará que el efectivo llegó (monto, referencia e identidad) antes de aplicarlo; te avisaremos en cuanto se apruebe.
+      </p>
+    );
+  }
+  if (!open) {
+    return (
+      <button type="button" onClick={() => setOpen(true)} className="w-full rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90">
+        Ya pagué en OXXO · Enviar mi comprobante
+      </button>
+    );
+  }
+  return (
+    <form
+      className="grid gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setError("");
+        if (payerName.trim().length < 5) { setError("Escribe el nombre completo de quien pagó, como aparece en el comprobante."); return; }
+        if (!proof) { setError("Sube la foto o captura de tu comprobante de OXXO: sin comprobante el pago no puede verificarse."); return; }
+        confirm.mutate();
+      }}
+    >
+      <p className="flex items-start gap-2 text-sm font-bold leading-relaxed text-[var(--text)]">
+        <ShieldCheck size={16} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+        Verifica tu pago en OXXO: sube el comprobante de la tienda y KYVA lo confirma contra tu ficha antes de aplicar el dinero. Ya no basta decir “ya pagué”: así nadie puede fingir un pago.
+      </p>
+      <IdentityGateNotice userId={userId} shell={shell} />
+      <ProofFields idPrefix={`oxxo-${mpPaymentId}`} channel="oxxo" payerName={payerName} setPayerName={setPayerName} transferKey={transferKey} setTransferKey={setTransferKey} proof={proof} setProof={setProof} />
+      {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+      <div className="flex flex-wrap gap-2">
+        <button type="submit" disabled={confirm.isPending} className="flex-1 rounded-xl bg-[var(--green)] px-4 py-3 text-sm font-extrabold text-white disabled:opacity-50">
+          {confirm.isPending ? "Enviando…" : "Enviar comprobante a verificación"}
+        </button>
+        <button type="button" onClick={() => setOpen(false)} className="rounded-xl border border-[var(--border)] px-4 py-3 text-sm font-bold text-[var(--text)]">Cancelar</button>
+      </div>
+    </form>
+  );
+}
+
 // ---------------- KYVA PAY checkout ----------------
 
 // ---------------- Mercado Pago · ficha de pago OXXO ----------------
@@ -4586,17 +4849,22 @@ export function OxxoSlip({ ticket, amount, expiresAt, reference, concept }: {
   return (
     <div className="overflow-hidden rounded-2xl border border-[var(--border)] bg-white text-[#111318]">
       <div className="flex items-center justify-between gap-3 bg-[#ffe600] px-4 py-3">
-        <p className="flex items-center gap-2 text-sm font-extrabold text-[#111318]"><Store size={17} aria-hidden="true" /> Pago en OXXO · Mercado Pago</p>
+        <span className="flex items-center gap-2.5">
+          <OxxoLogo height={26} />
+          <MercadoPagoLogo height={20} />
+        </span>
         <p className="text-lg font-extrabold">{money(amount)}</p>
       </div>
       <div className="px-4 py-4">
         <p className="text-xs font-semibold text-[#5b6470]">{concept}</p>
         <p className="mt-1 text-[11px] font-bold uppercase tracking-wide text-[#8a919c]">Referencia de pago</p>
         <p className="mt-0.5 font-mono text-xl font-extrabold tracking-[0.08em]">{grouped}</p>
-        <div className="mt-3 flex h-14 items-stretch gap-[2px]" role="img" aria-label={`Código de barras de la referencia ${grouped}`}>
-          {barcodeBars(ticket).map((w, i) => (
-            <span key={i} className={i % 2 === 0 ? "bg-[#111318]" : "bg-transparent"} style={{ width: `${w * 2}px` }} />
-          ))}
+        <div className="barcode-shimmer mt-3">
+          <div className="flex h-14 items-stretch gap-[2px]" role="img" aria-label={`Código de barras de la referencia ${grouped}`}>
+            {barcodeBars(ticket).map((w, i) => (
+              <span key={i} className={i % 2 === 0 ? "bg-[#111318]" : "bg-transparent"} style={{ width: `${w * 2}px` }} />
+            ))}
+          </div>
         </div>
         <p className="mt-1 text-center font-mono text-[11px] tracking-[0.3em]">{ticket}</p>
         <dl className="mt-3 space-y-1 border-t border-dashed border-[#d7dbe0] pt-3 text-xs font-semibold text-[#3c434d]">
@@ -4605,7 +4873,7 @@ export function OxxoSlip({ ticket, amount, expiresAt, reference, concept }: {
           <div className="flex justify-between gap-2"><dt>Estado</dt><dd className="font-extrabold text-[#b97a1e]">Pendiente de pago en tienda</dd></div>
         </dl>
         <p className="mt-3 text-[11px] leading-relaxed text-[#5b6470]">
-          Acude a cualquier OXXO, dicta o muestra esta referencia y paga en efectivo. Tu pago queda <strong>pendiente</strong> hasta que el depósito se confirme; si la ficha vence, no se aplica ningún cargo y puedes generar otra. Ficha generada en el entorno de pruebas de KYVA: en producción la emite Mercado Pago con sus credenciales conectadas.
+          Acude a cualquier OXXO, dicta o muestra esta referencia y paga en efectivo. Al pagar, <strong>envía tu comprobante desde KYVA</strong>: tu pago entra a verificación y solo se aplica cuando KYVA confirma que el efectivo llegó — así nadie puede fingir un pago en efectivo. Si la ficha vence, no se aplica ningún cargo y puedes generar otra. Ficha generada en el entorno de pruebas de KYVA: en producción la emite Mercado Pago con sus credenciales conectadas.
         </p>
       </div>
     </div>
@@ -4630,7 +4898,12 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   const [method, setMethod] = useState<"card" | "spei">("card");
   const [card, setCard] = useState({ number: "", name: "", expiry: "", cvc: "" });
   const [done, setDone] = useState<{ reference: string; mode?: string; discountApplied?: number } | null>(null);
+  const [pendingVerif, setPendingVerif] = useState<{ reference: string } | null>(null);
   const [error, setError] = useState("");
+  // SPEI antifraud proof: sender name, tracking key and receipt image.
+  const [payerName, setPayerName] = useState("");
+  const [transferKey, setTransferKey] = useState("");
+  const [proof, setProof] = useState<ProofImageState | null>(null);
   // Mercado Pago rail: card, MP account or OXXO cash slip.
   const [channel, setChannel] = useState<"kyva" | "mp">("kyva");
   const [mpMethod, setMpMethod] = useState<"card" | "account" | "oxxo">("card");
@@ -4638,13 +4911,35 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   const mpStatus = useQuery({ queryKey: ["mpStatus"], queryFn: () => api.mpStatus({}) });
 
   const payContract = useMutation({
-    mutationFn: async () => await api.payContract({ contractId: contractId!, userId, method }),
-    onSuccess: (r) => setDone({ reference: r.reference, mode: r.mode, discountApplied: r.discountApplied }),
+    mutationFn: async () =>
+      await api.payContract({
+        contractId: contractId!,
+        userId,
+        method,
+        payerName,
+        transferKey,
+        proofImage: proof ? { dataBase64: proof.dataBase64, mimeType: proof.mimeType } : undefined,
+      }),
+    onSuccess: (r) => {
+      if (r.pendingVerification) setPendingVerif({ reference: r.reference });
+      else setDone({ reference: r.reference, mode: r.mode, discountApplied: r.discountApplied });
+    },
     onError: (e) => setError(e instanceof Error ? e.message : "El pago no pudo procesarse."),
   });
   const subscribe = useMutation({
-    mutationFn: async () => await api.subscribe({ userId, plan: plan!, method }),
-    onSuccess: (r) => setDone({ reference: r.reference }),
+    mutationFn: async () =>
+      await api.subscribe({
+        userId,
+        plan: plan!,
+        method,
+        payerName,
+        transferKey,
+        proofImage: proof ? { dataBase64: proof.dataBase64, mimeType: proof.mimeType } : undefined,
+      }),
+    onSuccess: (r) => {
+      if (r.pendingVerification) setPendingVerif({ reference: r.reference });
+      else setDone({ reference: r.reference });
+    },
     onError: (e) => setError(e instanceof Error ? e.message : "La activación no pudo procesarse."),
   });
   const mpPay = useMutation({
@@ -4665,30 +4960,41 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
     },
     onError: (e) => setError(e instanceof Error ? e.message : "Mercado Pago no pudo procesar el pago."),
   });
-  const mpConfirm = useMutation({
-    mutationFn: async (mpPaymentId: number) => await api.confirmMpPayment({ userId, mpPaymentId }),
-    onSuccess: () => { if (mpTicket) setDone({ reference: mpTicket.reference }); },
-    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo confirmar el pago."),
-  });
-
   if (mpTicket && !done) {
     return (
       <div className="mx-auto max-w-xl px-4 py-8">
-        <PageTitle title="Paga en OXXO" sub="Tu ficha quedó generada. El pago queda pendiente hasta que se confirme el depósito en tienda." />
+        <PageTitle title="Paga en OXXO" sub="Tu ficha quedó generada. Sirve para pagar en efectivo en tienda; después envías tu comprobante y KYVA verifica que el dinero llegó antes de aplicar tu pago." />
         <div className="mt-5">
           <OxxoSlip ticket={mpTicket.oxxoTicket} amount={mpTicket.amountMxn} expiresAt={mpTicket.expiresAt} reference={mpTicket.reference} concept={displayTitle} />
         </div>
         <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">
           <Clock size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
-          Mientras la ficha no se pague, {kind === "contract" ? "la contratación sigue pendiente de pago y el profesional no recibe nada" : "la membresía no se activa"}. Si vence el {mpTicket.expiresAt ? fmtDateTime(mpTicket.expiresAt) : ""}, la ficha expira sin ningún cargo.
+          Mientras la ficha no se pague y se verifique, {kind === "contract" ? "la contratación sigue pendiente de pago y el profesional no recibe nada" : "la membresía no se activa"}. Si vence el {mpTicket.expiresAt ? fmtDateTime(mpTicket.expiresAt) : ""}, la ficha expira sin ningún cargo.
         </p>
-        {error && <p className="mt-3 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
         <div className="mt-4 grid gap-2.5">
-          <button type="button" disabled={mpConfirm.isPending} onClick={() => { setError(""); mpConfirm.mutate(mpTicket.mpPaymentId); }} className="rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
-            {mpConfirm.isPending ? "Confirmando…" : "Ya pagué en OXXO · Confirmar (simulación de pruebas)"}
-          </button>
-          <p className="text-center text-xs leading-relaxed text-[var(--faint)]">En producción, Mercado Pago confirma el pago en efectivo automáticamente por webhook en cuanto la tienda lo registra; este botón solo existe en el entorno de pruebas para simular esa confirmación. Tu ficha también queda guardada en Mis pagos.</p>
+          <OxxoProofForm userId={userId} shell={shell} mpPaymentId={mpTicket.mpPaymentId} />
+          <p className="text-center text-xs leading-relaxed text-[var(--faint)]">En producción, Mercado Pago además confirma el pago en efectivo por webhook en cuanto la tienda lo registra; la verificación de KYVA con tu comprobante es la capa antifraude que protege a ambas partes. Tu ficha también queda guardada en Mis pagos.</p>
           <button type="button" onClick={() => shell.go({ name: "payments" })} className="rounded-xl border border-[var(--border)] py-3 text-sm font-bold text-[var(--text)]">Ver mi ficha en Mis pagos</button>
+        </div>
+      </div>
+    );
+  }
+
+  if (pendingVerif) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-12">
+        <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+          <span className="pay-scan mx-auto grid h-14 w-14 place-items-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]"><ShieldCheck size={28} aria-hidden="true" /></span>
+          <h1 className="mt-4 text-2xl font-extrabold text-[var(--text)]">Pago en verificación</h1>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+            Recibimos tu comprobante SPEI. KYVA está confirmando que el dinero llegó de verdad — monto, referencia y que la cuenta de origen coincide con tu identidad verificada — antes de aplicar el pago. {kind === "contract" ? "La contratación se marcará pagada en cuanto se apruebe." : "Tu membresía se activará en cuanto se apruebe."} Te avisaremos con una notificación.
+          </p>
+          <p className="mt-3 text-sm font-bold text-[var(--text)]">Referencia: {pendingVerif.reference}</p>
+          <p className="mt-1 text-xs text-[var(--faint)]">Puedes seguir el estado en Mis pagos → Verificaciones de pago.</p>
+          <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+            <button type="button" onClick={() => shell.go({ name: "payments" })} className="rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white">Ver mis verificaciones</button>
+            <button type="button" onClick={() => shell.go({ name: "dashboard" })} className="rounded-xl border border-[var(--border)] px-5 py-3 text-sm font-bold text-[var(--text)]">Ir a mi panel</button>
+          </div>
         </div>
       </div>
     );
@@ -4732,13 +5038,21 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
         KYVA PAY procesa este pago con Stripe Connect. La activación del cobro en vivo es el paso final del despliegue y depende de las llaves de producción de la cuenta del propietario: hasta ese momento la operación se registra con su comprobante y ningún cargo es real. KYVA nunca guarda números de tarjeta ni de cuenta bancaria.
       </p>
       <div className="mt-4 grid grid-cols-2 gap-2" role="group" aria-label="Proveedor de pago">
-        <button type="button" onClick={() => setChannel("kyva")} aria-pressed={channel === "kyva"} className={`rounded-xl border px-3 py-3 text-left ${channel === "kyva" ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
+        <button type="button" onClick={() => setChannel("kyva")} aria-pressed={channel === "kyva"} className={`${channel === "kyva" ? "pay-shine" : ""} rounded-xl border px-3 py-3 text-left ${channel === "kyva" ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
           <span className="block text-sm font-extrabold text-[var(--text)]">KYVA PAY</span>
           <span className="mt-0.5 block text-xs font-semibold text-[var(--dim)]">Tarjeta o SPEI · Stripe Connect</span>
+          <span className="mt-2 flex items-center gap-2">
+            <span className="logo-drift inline-flex"><CardLogos height={18} /></span>
+            <span className="logo-drift-2 inline-flex"><SpeiLogo height={18} /></span>
+          </span>
         </button>
-        <button type="button" onClick={() => setChannel("mp")} aria-pressed={channel === "mp"} className={`rounded-xl border px-3 py-3 text-left ${channel === "mp" ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
+        <button type="button" onClick={() => setChannel("mp")} aria-pressed={channel === "mp"} className={`${channel === "mp" ? "pay-shine" : ""} rounded-xl border px-3 py-3 text-left ${channel === "mp" ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
           <span className="block text-sm font-extrabold text-[var(--text)]">Mercado Pago</span>
           <span className="mt-0.5 block text-xs font-semibold text-[var(--dim)]">Tarjeta, cuenta MP o efectivo en OXXO</span>
+          <span className="mt-2 flex items-center gap-2">
+            <span className="logo-drift inline-flex"><MercadoPagoLogo height={18} /></span>
+            <span className="logo-drift-2 inline-flex"><OxxoLogo height={18} /></span>
+          </span>
         </button>
       </div>
       {channel === "mp" && (
@@ -4793,20 +5107,21 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
               mpPay.mutate();
             }}
           >
+            <IdentityGateNotice userId={userId} shell={shell} />
             <div className="grid grid-cols-3 gap-2" role="group" aria-label="Método de pago con Mercado Pago">
               <button type="button" onClick={() => setMpMethod("card")} aria-pressed={mpMethod === "card"} className={`inline-flex flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-3 text-xs font-bold ${mpMethod === "card" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
                 <CreditCard size={17} aria-hidden="true" /> Tarjeta
               </button>
               <button type="button" onClick={() => setMpMethod("account")} aria-pressed={mpMethod === "account"} className={`inline-flex flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-3 text-xs font-bold ${mpMethod === "account" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
-                <Wallet size={17} aria-hidden="true" /> Cuenta MP
+                <MercadoPagoLogo height={16} /> Cuenta MP
               </button>
               <button type="button" onClick={() => setMpMethod("oxxo")} aria-pressed={mpMethod === "oxxo"} className={`inline-flex flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-3 text-xs font-bold ${mpMethod === "oxxo" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
-                <Store size={17} aria-hidden="true" /> OXXO
+                <OxxoLogo height={16} /> OXXO
               </button>
             </div>
             {mpMethod === "oxxo" ? (
               <p className="rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
-                Generaremos tu <strong className="text-[var(--text)]">ficha de pago OXXO</strong> con referencia y código de barras por {money(total)}. Paga en efectivo en cualquier tienda antes del vencimiento ({mpStatus.data?.oxxoExpiryHours ?? 72} horas): tu pago queda <strong className="text-[var(--text)]">pendiente</strong> hasta que el depósito se confirme.
+                Generaremos tu <strong className="text-[var(--text)]">ficha de pago OXXO</strong> con referencia y código de barras por {money(total)}. Paga en efectivo en cualquier tienda antes del vencimiento ({mpStatus.data?.oxxoExpiryHours ?? 72} horas) y después <strong className="text-[var(--text)]">envía tu comprobante</strong>: tu pago solo se aplica cuando KYVA verifica que el efectivo llegó.
               </p>
             ) : (
               <p className="rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
@@ -4825,10 +5140,10 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
         <>
         <div className="grid grid-cols-2 gap-2" role="group" aria-label="Método de pago">
           <button type="button" onClick={() => setMethod("card")} aria-pressed={method === "card"} className={`inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-sm font-bold ${method === "card" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
-            <CreditCard size={17} aria-hidden="true" /> Tarjeta
+            <CreditCard size={17} aria-hidden="true" /> Tarjeta <CardLogos height={15} />
           </button>
           <button type="button" onClick={() => setMethod("spei")} aria-pressed={method === "spei"} className={`inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-sm font-bold ${method === "spei" ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-strong)]" : "border-[var(--border)] text-[var(--text)]"}`}>
-            <Landmark size={17} aria-hidden="true" /> SPEI
+            <SpeiLogo height={17} /> SPEI
           </button>
         </div>
 
@@ -4840,6 +5155,10 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
             if (method === "card" && (card.number.replace(/\s/g, "").length < 12 || !card.name.trim())) {
               setError("Revisa los datos de la tarjeta.");
               return;
+            }
+            if (method === "spei") {
+              if (payerName.trim().length < 5) { setError("Escribe el nombre completo de quien transfirió, como aparece en su cuenta bancaria."); return; }
+              if (!proof) { setError("Sube el comprobante de tu transferencia SPEI: sin comprobante el pago no puede verificarse."); return; }
             }
             if (kind === "contract") payContract.mutate(); else subscribe.mutate();
           }}
@@ -4866,13 +5185,18 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
               </div>
             </>
           ) : (
-            <p className="rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm text-[var(--dim)]">
-              Al confirmar generaremos tu referencia SPEI de prueba. En producción, KYVA PAY mostrará la CLABE y confirmará la transferencia por webhook del proveedor antes de marcar el pago.
-            </p>
+            <>
+              <p className="flex items-start gap-2 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
+                <SpeiLogo height={20} className="mt-0.5 shrink-0" />
+                <span>Transfiere {money(total)} desde tu banco con la referencia que te damos al enviar, y <strong className="text-[var(--text)]">sube aquí el comprobante</strong>: tu pago entra a <strong className="text-[var(--text)]">verificación antifraude</strong> y solo se aplica cuando KYVA confirma que el dinero llegó y que la cuenta de origen es de tu identidad verificada. Nada se liquida con un “ya transferí” sin comprobante.</span>
+              </p>
+              <IdentityGateNotice userId={userId} shell={shell} />
+              <ProofFields idPrefix="checkout-spei" channel="spei" payerName={payerName} setPayerName={setPayerName} transferKey={transferKey} setTransferKey={setTransferKey} proof={proof} setProof={setProof} />
+            </>
           )}
           {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
           <button type="submit" disabled={busy || (kind === "contract" && !contract)} className="mt-1 rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
-            {busy ? "Procesando…" : `Pagar ${money(total)}`}
+            {busy ? "Procesando…" : method === "spei" ? `Enviar comprobante SPEI de ${money(total)}` : `Pagar ${money(total)}`}
           </button>
           <p className="text-center text-xs text-[var(--faint)]">Identificador único por operación y validación en servidor contra pagos duplicados.</p>
         </form>
@@ -5748,6 +6072,147 @@ export function Verification({ shell }: { shell: Shell }) {
 
 // ---------------- Account settings ----------------
 
+/** Verificación de identidad legal (KYC antifraude): the document upload + review state every account needs before paying through SPEI, OXXO or Mercado Pago. */
+export function IdentityVerificationSection({ userId }: { userId: number }) {
+  const qc = useQueryClient();
+  const identity = useIdentity(userId);
+  const idv = identity.data?.identity;
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState({ docType: "ine" as "ine" | "pasaporte" | "licencia" | "otro", legalName: "", docNumber: "", curp: "", address: "" });
+  const [front, setFront] = useState<ProofImageState | null>(null);
+  const [back, setBack] = useState<ProofImageState | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const submit = useMutation({
+    mutationFn: async () =>
+      await api.submitIdentityVerification({
+        userId,
+        docType: form.docType,
+        legalName: form.legalName,
+        docNumber: form.docNumber,
+        curp: form.curp,
+        address: form.address,
+        frontImage: { dataBase64: front!.dataBase64, mimeType: front!.mimeType },
+        backImage: back ? { dataBase64: back.dataBase64, mimeType: back.mimeType } : undefined,
+      }),
+    onSuccess: () => {
+      setEditing(false);
+      setFront(null);
+      setBack(null);
+      setNotice("Documento enviado: tu identidad quedó EN REVISIÓN. Te avisaremos cuando KYVA la apruebe.");
+      qc.invalidateQueries({ queryKey: ["myIdentity", userId] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo enviar el documento."),
+  });
+  const showForm = editing || !idv || idv.status === "rechazada";
+  return (
+    <section aria-labelledby="identity-h" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+      <h2 id="identity-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+        <ShieldCheck size={19} className="text-[var(--accent)]" aria-hidden="true" /> Verificación de identidad (antifraude)
+      </h2>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+        Para qué sirve: es tu identificación legal en KYVA. Sin identidad verificada <strong className="text-[var(--text)]">no puedes pagar por SPEI, OXXO ni Mercado Pago</strong> — ni como cliente ni como profesional — porque esos canales no dejan rastro bancario automático. Tu documento queda resguardado como evidencia legal de tus pagos: si alguien intenta un fraude o un lavado de dinero, KYVA tiene los datos reales para actuar y demandar. Nunca se publica ni se vende.
+      </p>
+      {notice && <p className="mt-3 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      {idv?.status === "verificada" && !editing && (
+        <div className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-[var(--green-soft)] px-4 py-3.5">
+          <span className="verify-pop grid h-11 w-11 place-items-center rounded-full bg-[var(--green)] text-white">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path className="check-draw" d="M4 12.5 9.5 18 20 6.5" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" /></svg>
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="font-extrabold text-[#14704f]">Identidad verificada</p>
+            <p className="text-sm text-[#14704f]">{idv.legalName} · {idv.docType === "ine" ? "Credencial de elector (INE)" : idv.docType === "pasaporte" ? "Pasaporte" : idv.docType === "licencia" ? "Licencia de conducir" : "Documento oficial"} {idv.docNumber}</p>
+          </div>
+          <Chip tone="green">Puedes pagar por SPEI · OXXO · Mercado Pago</Chip>
+        </div>
+      )}
+      {idv?.status === "pendiente" && !editing && (
+        <div className="mt-4 grid gap-3">
+          <p className="flex items-start gap-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[var(--amber)]">
+            <Clock size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+            Tu documento está EN REVISIÓN ({idv.legalName}). La revisión es manual para que sea real: en cuanto se apruebe podrás pagar por SPEI, OXXO y Mercado Pago.
+          </p>
+          {idv.frontUrl && (
+            <div className="pay-scan overflow-hidden rounded-xl border border-[var(--border)]">
+              <img src={idv.frontUrl} alt="Frente de tu documento de identidad en revisión" className="max-h-44 w-full object-cover" />
+            </div>
+          )}
+        </div>
+      )}
+      {idv?.status === "rechazada" && (
+        <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[var(--red)]">
+          <TriangleAlert size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+          Tu verificación fue rechazada{idv.reviewNote ? `: ${idv.reviewNote}` : ""}. Corrige los datos o sube un documento legible y vuelve a enviarlo.
+        </p>
+      )}
+      {showForm ? (
+        <form
+          className="mt-4 grid gap-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setError("");
+            if (form.legalName.trim().length < 5) { setError("Escribe tu nombre completo exactamente como aparece en el documento."); return; }
+            if (form.docNumber.trim().length < 4) { setError("Escribe el número de tu documento (clave de elector, número de pasaporte o de licencia)."); return; }
+            if (form.address.trim().length < 10) { setError("Escribe tu domicilio completo como aparece en el documento."); return; }
+            if (!front) { setError("Sube la foto del frente de tu documento oficial."); return; }
+            submit.mutate();
+          }}
+        >
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="idv-type" className={labelCls}>Documento oficial</label>
+              <select id="idv-type" value={form.docType} onChange={(e) => setForm({ ...form, docType: e.target.value as typeof form.docType })} className={inputCls}>
+                <option value="ine">Credencial de elector (INE)</option>
+                <option value="pasaporte">Pasaporte</option>
+                <option value="licencia">Licencia de conducir</option>
+                <option value="otro">Otro documento oficial con foto</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="idv-name" className={labelCls}>Nombre completo (como en el documento)</label>
+              <input id="idv-name" {...FIELDS.submitIdentityVerification.legalName} value={form.legalName} onChange={(e) => setForm({ ...form, legalName: e.target.value })} className={inputCls} autoComplete="name" placeholder="Ej. María Fernanda López García" />
+            </div>
+            <div>
+              <label htmlFor="idv-number" className={labelCls}>Número del documento</label>
+              <input id="idv-number" {...FIELDS.submitIdentityVerification.docNumber} value={form.docNumber} onChange={(e) => setForm({ ...form, docNumber: e.target.value })} className={inputCls} placeholder="Clave de elector / número de pasaporte" />
+            </div>
+            <div>
+              <label htmlFor="idv-curp" className={labelCls}>CURP (opcional)</label>
+              <input id="idv-curp" {...FIELDS.submitIdentityVerification.curp} value={form.curp} onChange={(e) => setForm({ ...form, curp: e.target.value.toUpperCase() })} className={inputCls} placeholder="18 caracteres" />
+            </div>
+          </div>
+          <div>
+            <label htmlFor="idv-address" className={labelCls}>Domicilio (como en el documento)</label>
+            <input id="idv-address" {...FIELDS.submitIdentityVerification.address} value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className={inputCls} autoComplete="street-address" placeholder="Calle, número, colonia, ciudad, estado, CP" />
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="idv-front" className={labelCls}>Foto del frente</label>
+              <input id="idv-front" type="file" accept="image/jpeg,image/png,image/webp" className="mt-1 w-full rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--dim)]" onChange={async (e) => { const p = await readProofFile(e.target.files?.[0]).catch(() => null); if (p) setFront(p); }} />
+              {front && <img src={front.preview} alt="Vista previa del frente de tu documento" className="mt-2 max-h-36 w-full rounded-xl border border-[var(--border)] object-cover" />}
+            </div>
+            <div>
+              <label htmlFor="idv-back" className={labelCls}>Foto del reverso (recomendado)</label>
+              <input id="idv-back" type="file" accept="image/jpeg,image/png,image/webp" className="mt-1 w-full rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--dim)]" onChange={async (e) => { const p = await readProofFile(e.target.files?.[0]).catch(() => null); if (p) setBack(p); }} />
+              {back && <img src={back.preview} alt="Vista previa del reverso de tu documento" className="mt-2 max-h-36 w-full rounded-xl border border-[var(--border)] object-cover" />}
+            </div>
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--faint)]">Foto legible, sin reflejos y con las cuatro esquinas visibles. KYVA guarda el documento cifrado en su almacenamiento propio y solo lo ve el equipo de verificación; queda asociado a tus pagos como evidencia legal en caso de fraude, conforme al aviso de privacidad.</p>
+          {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+          <div className="flex flex-wrap gap-2">
+            <button type="submit" disabled={submit.isPending} className="rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-50">{submit.isPending ? "Enviando…" : idv ? "Volver a enviar mi documento" : "Enviar mi documento a revisión"}</button>
+            {editing && <button type="button" onClick={() => setEditing(false)} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Cancelar</button>}
+          </div>
+        </form>
+      ) : (
+        idv?.status === "verificada" && (
+          <button type="button" onClick={() => setEditing(true)} className="mt-3 text-sm font-bold text-[var(--accent)]">Actualizar mi documento</button>
+        )
+      )}
+    </section>
+  );
+}
+
 export function Account({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
   const qc = useQueryClient();
@@ -5777,7 +6242,7 @@ export function Account({ shell }: { shell: Shell }) {
   });
   return (
     <div className="mx-auto max-w-2xl px-4 py-8">
-      <PageTitle title="Mi cuenta" sub="Tus datos de contacto y preferencias de la cuenta." />
+      <PageTitle title="Mi cuenta" sub="Para qué sirve: aquí controlas tus datos de contacto, tu identidad legal verificada (la llave para pagar por SPEI, OXXO y Mercado Pago), tus preferencias y tu contraseña." />
       {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
       <form
         className="mt-6 grid gap-4 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6"
@@ -5805,6 +6270,8 @@ export function Account({ shell }: { shell: Shell }) {
         <p className="text-sm text-[var(--dim)]">Tipo de cuenta: <span className="font-bold text-[var(--text)]">{shell.user!.accountType === "company" ? "Empresa" : shell.user!.accountType === "professional" ? "Profesional" : shell.user!.accountType === "admin" ? "Administración KYVA" : "Cliente"}</span> · Recuerda: una misma cuenta funciona como cliente y como profesional con el selector de modo.</p>
         <button type="submit" disabled={save.isPending} className="justify-self-start rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white">{save.isPending ? "Guardando…" : "Guardar cambios"}</button>
       </form>
+
+      <IdentityVerificationSection userId={userId} />
 
       <section aria-labelledby="prefs-h" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
         <h2 id="prefs-h" className="text-lg font-extrabold text-[var(--text)]">{t("account.prefsTitle")}</h2>
@@ -6665,6 +7132,105 @@ function AdminBillingPanel({ adminId }: { adminId: number }) {
   );
 }
 
+/** KYVA ADMIN antifraud queues: legal identities (KYC) and manual payment verifications (SPEI / OXXO) — the two reviews that stand between a payer's claim and real money moving. */
+export function AdminAntifraudQueues({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const identities = useQuery({ queryKey: ["adminIdentityQueue", adminId], queryFn: () => api.adminIdentityQueue({ adminId }) });
+  const payQueue = useQuery({ queryKey: ["adminPaymentQueue", adminId], queryFn: () => api.adminPaymentQueue({ adminId }) });
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [notice, setNotice] = useState("");
+  const reviewIdentity = useMutation({
+    mutationFn: async (args: { identityId: number; decision: "verificada" | "rechazada" }) =>
+      await api.adminReviewIdentityVerification({ adminId, identityId: args.identityId, decision: args.decision, note: notes[`id-${args.identityId}`] ?? "" }),
+    onSuccess: () => { setNotice("Identidad revisada y usuario notificado."); qc.invalidateQueries({ queryKey: ["adminIdentityQueue", adminId] }); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo revisar la identidad."),
+  });
+  const reviewPayment = useMutation({
+    mutationFn: async (args: { verificationId: number; decision: "verificado" | "rechazado" }) =>
+      await api.adminReviewPaymentVerification({ adminId, verificationId: args.verificationId, decision: args.decision, note: notes[`pay-${args.verificationId}`] ?? "" }),
+    onSuccess: () => { setNotice("Verificación de pago resuelta: efectos aplicados (si se aprobó) y pagador notificado."); qc.invalidateQueries({ queryKey: ["adminPaymentQueue", adminId] }); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo resolver la verificación de pago."),
+  });
+  const pendingIdentities = (identities.data?.items ?? []).filter((i) => i.status === "pendiente");
+  const pendingPayments = (payQueue.data?.items ?? []).filter((i) => i.status === "pendiente");
+  const docLabel = (d: string) => (d === "ine" ? "Credencial de elector (INE)" : d === "pasaporte" ? "Pasaporte" : d === "licencia" ? "Licencia de conducir" : "Documento oficial");
+  return (
+    <>
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      <section aria-labelledby="adm-kyc-h" className="mt-9">
+        <h2 id="adm-kyc-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+          <ShieldCheck size={20} className="text-[var(--accent)]" aria-hidden="true" /> Identidades antifraude (KYC) · pendientes ({pendingIdentities.length})
+        </h2>
+        <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+          Para qué sirve: nadie paga por SPEI, OXXO o Mercado Pago sin una identidad legal verificada. Compara el documento contra el nombre, número y CURP capturados; si algo no coincide, rechaza con el motivo exacto. Estos datos son la evidencia legal de KYVA ante un fraude o lavado de dinero.
+        </p>
+        {pendingIdentities.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">No hay identidades en espera de revisión.</p>}
+        <ul className="mt-3 space-y-3">
+          {pendingIdentities.map((i) => (
+            <li key={i.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+              <div className="flex flex-wrap items-start gap-4">
+                <div className="flex gap-2">
+                  {i.frontUrl && <img src={i.frontUrl} alt={`Frente del documento de ${i.legalName}`} className="h-20 w-32 rounded-lg border border-[var(--border)] object-cover" />}
+                  {i.backUrl && <img src={i.backUrl} alt={`Reverso del documento de ${i.legalName}`} className="h-20 w-32 rounded-lg border border-[var(--border)] object-cover" />}
+                </div>
+                <div className="min-w-0 flex-1 text-sm">
+                  <p className="font-extrabold text-[var(--text)]">{i.legalName}</p>
+                  <p className="text-[var(--dim)]">{docLabel(i.docType)} · Núm. {i.docNumber}{i.curp ? ` · CURP ${i.curp}` : ""}</p>
+                  <p className="text-[var(--dim)]">Domicilio: {i.address}</p>
+                  <p className="text-xs text-[var(--faint)]">Cuenta: {i.userName} · {i.userEmail} · {i.accountType} · enviada {fmtDateTime(i.createdAt)}</p>
+                </div>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <span className="min-w-0 flex-1">
+                  <label htmlFor={`idnote-${i.id}`} className="sr-only">Motivo del rechazo de la identidad de {i.legalName}</label>
+                  <input id={`idnote-${i.id}`} {...FIELDS.adminReviewIdentityVerification.note} value={notes[`id-${i.id}`] ?? ""} onChange={(e) => setNotes({ ...notes, [`id-${i.id}`]: e.target.value })} placeholder="Motivo si rechazas (obligatorio al rechazar)" className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+                </span>
+                <button type="button" disabled={reviewIdentity.isPending} onClick={() => reviewIdentity.mutate({ identityId: i.id, decision: "verificada" })} className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-sm font-bold text-white disabled:opacity-40">Identidad verificada</button>
+                <button type="button" disabled={reviewIdentity.isPending} onClick={() => reviewIdentity.mutate({ identityId: i.id, decision: "rechazada" })} className="rounded-lg bg-[var(--red-soft)] px-3.5 py-2 text-sm font-bold text-[var(--red)]">Rechazar</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="adm-payver-h" className="mt-9">
+        <h2 id="adm-payver-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+          <Receipt size={20} className="text-[var(--accent)]" aria-hidden="true" /> Verificación de pagos SPEI / OXXO · pendientes ({pendingPayments.length})
+        </h2>
+        <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+          Para qué sirve: un pago por SPEI u OXXO NO se aplica con la palabra del pagador. Compara el comprobante contra el monto, la referencia de la operación y la identidad verificada del pagador. Al aprobar se aplican los efectos reales (liquidación 95/5, abono a wallet o activación de membresía); al rechazar, la ficha OXXO vuelve a pendiente y el motivo queda registrado.
+        </p>
+        {pendingPayments.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">No hay pagos en espera de verificación.</p>}
+        <ul className="mt-3 space-y-3">
+          {pendingPayments.map((v) => (
+            <li key={v.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+              <div className="flex flex-wrap items-start gap-4">
+                {v.proofUrl && <img src={v.proofUrl} alt={`Comprobante del pago ${v.reference}`} className="h-24 w-36 rounded-lg border border-[var(--border)] object-cover" />}
+                <div className="min-w-0 flex-1 text-sm">
+                  <p className="font-extrabold text-[var(--text)]">{money(v.amountMxn)} · {v.channel === "oxxo" ? "OXXO" : "SPEI"} · {v.kind === "contract" ? v.contractTitle || "Contratación" : v.kind === "subscription" ? `Membresía KYVA ${v.plan === "professional" ? "PROFESSIONAL" : "CLIENT"}` : "Depósito a KYVA WALLET"}</p>
+                  <p className="text-[var(--dim)]">Referencia de la operación: <span className="font-bold text-[var(--text)]">{v.reference}</span>{v.transferKey ? ` · Clave/folio del comprobante: ${v.transferKey}` : ""}</p>
+                  <p className="text-[var(--dim)]">Pagó: <span className="font-bold text-[var(--text)]">{v.payerName}</span> · Cuenta: {v.userName} ({v.userEmail})</p>
+                  <p className="text-xs text-[var(--faint)]">
+                    Identidad del pagador: {v.identityStatus === "verificada" ? `VERIFICADA a nombre de ${v.identityLegalName}` : v.identityStatus === "pendiente" ? "EN REVISIÓN — no aprobar hasta verificarla" : v.identityStatus === "rechazada" ? "RECHAZADA — no aprobar" : "SIN DOCUMENTO — no aprobar"} · enviado {fmtDateTime(v.createdAt)}
+                  </p>
+                </div>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <span className="min-w-0 flex-1">
+                  <label htmlFor={`paynote-${v.id}`} className="sr-only">Motivo del rechazo del pago {v.reference}</label>
+                  <input id={`paynote-${v.id}`} {...FIELDS.adminReviewPaymentVerification.note} value={notes[`pay-${v.id}`] ?? ""} onChange={(e) => setNotes({ ...notes, [`pay-${v.id}`]: e.target.value })} placeholder="Motivo si rechazas (obligatorio al rechazar)" className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+                </span>
+                <button type="button" disabled={reviewPayment.isPending || v.identityStatus !== "verificada"} title={v.identityStatus !== "verificada" ? "La identidad del pagador no está verificada: no se puede aprobar" : undefined} onClick={() => reviewPayment.mutate({ verificationId: v.id, decision: "verificado" })} className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-40">Pago verificado · aplicar</button>
+                <button type="button" disabled={reviewPayment.isPending} onClick={() => reviewPayment.mutate({ verificationId: v.id, decision: "rechazado" })} className="rounded-lg bg-[var(--red-soft)] px-3.5 py-2 text-sm font-bold text-[var(--red)]">Rechazar</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </>
+  );
+}
+
 export function Admin({ shell }: { shell: Shell }) {
   const adminId = shell.user!.id;
   const qc = useQueryClient();
@@ -6929,6 +7495,8 @@ export function Admin({ shell }: { shell: Shell }) {
           <li className="flex gap-2"><Check size={16} className="mt-0.5 shrink-0 text-[var(--amber)]" aria-hidden="true" /> {t("deploy.checkPending")}</li>
         </ul>
       </section>
+
+      <AdminAntifraudQueues adminId={adminId} />
 
       <section aria-labelledby="adm-ver-h" className="mt-9">
         <h2 id="adm-ver-h" className="text-xl font-extrabold text-[var(--text)]">Verificaciones pendientes ({pendingVer.length})</h2>

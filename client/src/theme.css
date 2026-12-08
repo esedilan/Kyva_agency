@@ -1041,6 +1041,99 @@ body {
   will-change: transform;
 }
 
+/* ---- Antifraud verification: scan, shine and seal animations ---- */
+/* A light bar sweeps the uploaded document / receipt preview while
+   it waits for review — the "KYVA is checking this" signal. */
+@keyframes kyva-pay-scan {
+  0% { top: -12%; opacity: 0; }
+  12% { opacity: 1; }
+  88% { opacity: 1; }
+  100% { top: 104%; opacity: 0; }
+}
+.pay-scan {
+  position: relative;
+  overflow: hidden;
+}
+.pay-scan::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 26%;
+  border-radius: 999px;
+  background: linear-gradient(180deg, transparent, rgba(36, 107, 253, 0.28), rgba(36, 107, 253, 0.55), transparent);
+  animation: kyva-pay-scan 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  pointer-events: none;
+}
+/* The chosen payment method keeps a slow shine sweep so the eye
+   always lands on how you are about to pay. */
+@keyframes kyva-pay-shine {
+  0% { transform: translateX(-130%) skewX(-14deg); }
+  55%, 100% { transform: translateX(240%) skewX(-14deg); }
+}
+.pay-shine {
+  position: relative;
+  overflow: hidden;
+}
+.pay-shine::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.35), transparent);
+  animation: kyva-pay-shine 3.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  pointer-events: none;
+}
+/* The verified seal pops in with a spring settle when an identity or
+   a payment is approved. */
+@keyframes kyva-verify-pop {
+  0% { opacity: 0; transform: scale(0.4) rotate(-14deg); }
+  60% { opacity: 1; transform: scale(1.14) rotate(3deg); }
+  100% { opacity: 1; transform: scale(1) rotate(0deg); }
+}
+.verify-pop {
+  animation: kyva-verify-pop 0.6s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+/* The approval check draws itself (stroke-dashoffset driven). */
+@keyframes kyva-check-draw {
+  from { stroke-dashoffset: 30; }
+  to { stroke-dashoffset: 0; }
+}
+.check-draw {
+  stroke-dasharray: 30;
+  animation: kyva-check-draw 0.7s cubic-bezier(0.22, 1, 0.36, 1) 0.15s both;
+}
+/* Payment brand marks drift very gently in the methods strip. */
+@keyframes kyva-logo-drift {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+.logo-drift {
+  animation: kyva-logo-drift 4.5s ease-in-out infinite;
+}
+.logo-drift-2 { animation-delay: 0.7s; }
+.logo-drift-3 { animation-delay: 1.4s; }
+/* The OXXO slip barcode breathes with a travelling highlight. */
+@keyframes kyva-barcode-shimmer {
+  0% { transform: translateX(-30%); opacity: 0; }
+  25% { opacity: 0.5; }
+  75% { opacity: 0.5; }
+  100% { transform: translateX(130%); opacity: 0; }
+}
+.barcode-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+.barcode-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 34%;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.75), transparent);
+  animation: kyva-barcode-shimmer 3.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
 /* The match form breathes with an accent halo while it works. */
 @keyframes kyva-scan-glow {
   0%, 100% { box-shadow: 0 0 0 0 rgba(36, 107, 253, 0.0), 0 18px 44px rgba(36, 107, 253, 0.10); }
@@ -1125,6 +1218,8 @@ body {
   .tour-card, .tour-step { animation: none; }
   .call-in, .call-ring { animation: none; }
   .rec-dot, .voice-ring { animation: none; }
+  .pay-scan::after, .pay-shine::before, .barcode-shimmer::after { animation: none; display: none; }
+  .verify-pop, .check-draw, .logo-drift, .logo-drift-2, .logo-drift-3 { animation: none; }
   .voice-live-bar { transition: none; }
   .afk-blur, .afk-clear { transition: none; }
   .reveal { opacity: 1; transform: none; transition: none; }

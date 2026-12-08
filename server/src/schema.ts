@@ -1075,7 +1075,7 @@ export const mpPayments = sqliteTable("mp_payments", {
   plan: text("plan").notNull().default(""), // "client" | "professional" for subscriptions
   amountMxn: integer("amount_mxn").notNull(), // MXN charged through Mercado Pago
   mpMethod: text("mp_method", { enum: ["card", "account", "oxxo"] }).notNull(),
-  status: text("status", { enum: ["pending", "confirmed_test", "expired", "cancelled"] })
+  status: text("status", { enum: ["pending", "en_verificacion", "confirmed_test", "expired", "cancelled"] })
     .notNull()
     .default("pending"),
   reference: text("reference").notNull(), // KYVA-MP-… operation reference
@@ -1085,6 +1085,80 @@ export const mpPayments = sqliteTable("mp_payments", {
   // When an OXXO slip stops being payable (creation + 72 h).
   expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
   confirmedAt: integer("confirmed_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- Antifraud: legal identity verification (KYC) ----------
+// One row per account: the legal identity KYVA holds so that a payment
+// made outside the card rails (SPEI, OXXO cash, Mercado Pago) can be
+// tied to a real, identifiable person. The user uploads an official
+// document (credencial de elector INE, passport, driver's license) —
+// front and back as owned blobs — plus the legal name, document
+// number, CURP and address exactly as printed. KYVA ADMIN reviews it
+// by hand; only a `verificada` identity may pay through SPEI, OXXO or
+// Mercado Pago. The data is kept as the platform's legal evidence in
+// case of fraud or a charge dispute (anti-fraud / anti-money-
+// laundering record), and is never shown publicly or sold.
+
+export const identityVerifications = sqliteTable("identity_verifications", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .unique()
+    .references(() => users.id),
+  docType: text("doc_type", { enum: ["ine", "pasaporte", "licencia", "otro"] })
+    .notNull()
+    .default("ine"),
+  legalName: text("legal_name").notNull().default(""), // full name as printed on the document
+  docNumber: text("doc_number").notNull().default(""), // clave de elector / document number
+  curp: text("curp").notNull().default(""),
+  address: text("address").notNull().default(""),
+  frontBlobKey: text("front_blob_key").notNull().default(""),
+  backBlobKey: text("back_blob_key").notNull().default(""),
+  status: text("status", { enum: ["pendiente", "verificada", "rechazada"] })
+    .notNull()
+    .default("pendiente"),
+  reviewNote: text("review_note").notNull().default(""),
+  reviewedBy: integer("reviewed_by"),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- Antifraud: manual payment verification (SPEI / OXXO) ----------
+// A payment KYVA cannot see arrive on its own (a SPEI transfer the
+// client made from their bank, or cash handed over at an OXXO counter)
+// is NEVER settled on the payer's word alone: the payer uploads the
+// receipt (comprobante) and the name on the sending account, and the
+// payment's real effects — contract settlement, wallet credit,
+// membership activation — only run when KYVA ADMIN marks the row
+// `verificado` after matching amount, reference and receipt against
+// the verified identity on file. Rejection keeps the full audit trail
+// (who, when, why) so a fraud attempt is itself documented evidence.
+
+export const paymentVerifications = sqliteTable("payment_verifications", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  channel: text("channel", { enum: ["spei", "oxxo", "mercadopago"] }).notNull(),
+  kind: text("kind", { enum: ["contract", "wallet_deposit", "subscription"] }).notNull(),
+  contractId: integer("contract_id").references(() => contracts.id),
+  weeklyLogId: integer("weekly_log_id").references(() => weeklyLogs.id),
+  mpPaymentId: integer("mp_payment_id").references(() => mpPayments.id),
+  plan: text("plan").notNull().default(""), // "client" | "professional" for subscriptions
+  amountMxn: integer("amount_mxn").notNull(),
+  reference: text("reference").notNull(), // the KYVA operation reference the payer must quote
+  payerName: text("payer_name").notNull().default(""), // name on the sending bank account / receipt
+  transferKey: text("transfer_key").notNull().default(""), // SPEI clave de rastreo / OXXO receipt folio
+  proofBlobKey: text("proof_blob_key").notNull().default(""), // receipt image (owned blob)
+  status: text("status", { enum: ["pendiente", "verificado", "rechazado"] })
+    .notNull()
+    .default("pendiente"),
+  reviewNote: text("review_note").notNull().default(""),
+  reviewedBy: integer("reviewed_by"),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });

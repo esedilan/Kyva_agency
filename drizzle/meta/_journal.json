@@ -218,6 +218,13 @@
       "when": 1796757260400,
       "tag": "0031_provider_weekly_hours_and_booking_cancellation_fee",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1796758993956,
+      "tag": "0032_identity_and_payment_verification_antifraud",
+      "breakpoints": true
     }
   ]
 }

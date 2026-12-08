@@ -134,7 +134,11 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0031_provider_weekly_hours_and_booking_cancellation_fee.sql",
     "sha256": "82ca8fc1924fce92abebfbfd786ef65d8a70fe15e2fc12908df7f708cfd509e8"
+  },
+  {
+    "name": "0032_identity_and_payment_verification_antifraud.sql",
+    "sha256": "9db8781f3e8e5b38d20605753ffb159316c315815f736cc44db047129e857ae8"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 31;
+export const EXPECTED_MIGRATION_COUNT: number = 32;

@@ -3414,6 +3414,150 @@ async function confirmMpPaymentRow(db: Db, mp: MpRow): Promise<void> {
     .where(eq(schema.mpPayments.id, mp.id));
 }
 
+// ---------- Antifraud: legal identity (KYC) + payment verification ----------
+// The owner's rule: money that KYVA cannot watch arrive by itself — a
+// SPEI transfer from the client's own bank, cash paid at an OXXO
+// counter, anything on the Mercado Pago rail — only moves when the
+// payer is a verified, identified person AND, for SPEI/OXXO, when KYVA
+// ADMIN has matched the uploaded receipt against the operation. This
+// is the platform's anti-fraud and anti-money-laundering backbone:
+// every peso on those channels is tied to an official document, a
+// legal name and an auditable review, which is exactly the evidence a
+// legal claim needs if someone tries to defraud the platform.
+
+type IdentityRow = typeof schema.identityVerifications.$inferSelect;
+type PaymentVerificationRow = typeof schema.paymentVerifications.$inferSelect;
+
+async function getIdentity(db: Db, userId: number): Promise<IdentityRow | undefined> {
+  const rows = await db
+    .select()
+    .from(schema.identityVerifications)
+    .where(eq(schema.identityVerifications.userId, userId))
+    .limit(1);
+  return rows[0];
+}
+
+/** Throws a precise, actionable error unless the user's legal identity is verified. */
+async function requireVerifiedIdentity(db: Db, userId: number): Promise<IdentityRow> {
+  const idv = await getIdentity(db, userId);
+  if (!idv) {
+    throw new Error("Antes de pagar por SPEI, OXXO o Mercado Pago necesitas verificar tu identidad: sube tu credencial de elector (INE) u otro documento oficial en Mi cuenta → Verificación de identidad. Es la regla antifraude de KYVA: por esos canales no se mueve dinero sin una persona real identificada detrás.");
+  }
+  if (idv.status === "pendiente") {
+    throw new Error("Tu identidad está en revisión: en cuanto KYVA la apruebe podrás pagar por SPEI, OXXO o Mercado Pago. La revisión es manual para que ningún pago quede sin una persona real identificada detrás.");
+  }
+  if (idv.status === "rechazada") {
+    throw new Error(`Tu verificación de identidad fue rechazada${idv.reviewNote ? `: ${idv.reviewNote}` : ""}. Vuelve a subir tu documento en Mi cuenta → Verificación de identidad para poder pagar por SPEI, OXXO o Mercado Pago.`);
+  }
+  return idv;
+}
+
+/** True when the user already has a payment verification awaiting review for the same operation. */
+async function hasPendingVerification(db: Db, userId: number, kind: PaymentVerificationRow["kind"], contractId: number | null, mpPaymentId: number | null, weeklyLogId: number | null = null): Promise<boolean> {
+  const rows = await db
+    .select()
+    .from(schema.paymentVerifications)
+    .where(and(eq(schema.paymentVerifications.userId, userId), eq(schema.paymentVerifications.status, "pendiente"), eq(schema.paymentVerifications.kind, kind)));
+  return rows.some((r) => (weeklyLogId !== null && r.weeklyLogId === weeklyLogId) || (contractId !== null && r.contractId === contractId && r.weeklyLogId === null) || (mpPaymentId !== null && r.mpPaymentId === mpPaymentId));
+}
+
+/** Settles an APPROVED weekly log: payment row + guaranteed 95/5 settlement + log marked paid. Shared by the card path and the SPEI verification approval. */
+async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number, method: PayMethod): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutReference: string }> {
+  const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, log.contractId)).limit(1))[0];
+  if (!c) throw new Error("Contratación no encontrada.");
+  const { commission, proNet } = splitServicePayment(log.totalAmountMxn);
+  const reference = ref("KYVA-PAY");
+  const [pay] = await db
+    .insert(schema.payments)
+    .values({
+      userId: payerId,
+      counterpartyId: c.professionalId,
+      kind: "service",
+      contractId: c.id,
+      amount: log.totalAmountMxn,
+      method,
+      status: "confirmed_test",
+      reference,
+      commissionMxn: commission,
+      proNetMxn: proNet,
+    })
+    .returning({ id: schema.payments.id });
+  const payoutReference = ref("KYVA-LIQ");
+  await db.insert(schema.payouts).values({
+    paymentId: pay!.id,
+    professionalId: c.professionalId,
+    contractId: c.id,
+    grossMxn: log.totalAmountMxn,
+    commissionMxn: commission,
+    netMxn: proNet,
+    status: "guaranteed",
+    reference: payoutReference,
+  });
+  const now = new Date();
+  await db.update(schema.weeklyLogs).set({ status: "paid", paymentId: pay!.id, paidAt: now, updatedAt: now }).where(eq(schema.weeklyLogs.id, log.id));
+  const paidLogs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
+  const paidTotal = paidLogs.filter((l) => l.status === "paid").reduce((a, l) => a + l.totalAmountMxn, 0);
+  await db.update(schema.contracts).set({ amount: paidTotal, updatedAt: now }).where(eq(schema.contracts.id, c.id));
+  await notify(db, c.professionalId, "payment", `Semana pagada (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.`);
+  await notify(db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}).`);
+  return { paymentId: pay!.id, reference, commission, proNet, payoutReference };
+}
+
+/**
+ * Applies the real effects of an APPROVED manual payment verification,
+ * exactly once. Every branch re-validates that the underlying operation
+ * is still applicable, so a late approval can never double-settle.
+ */
+async function applyPaymentVerification(db: Db, v: PaymentVerificationRow): Promise<void> {
+  if (v.channel === "oxxo" && v.mpPaymentId) {
+    const mp = (await db.select().from(schema.mpPayments).where(eq(schema.mpPayments.id, v.mpPaymentId)).limit(1))[0];
+    if (!mp) throw new Error("La ficha de Mercado Pago ligada a esta verificación ya no existe.");
+    if (mp.status !== "confirmed_test") await confirmMpPaymentRow(db, mp);
+    return;
+  }
+  if (v.kind === "contract") {
+    if (v.weeklyLogId) {
+      const log = (await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.id, v.weeklyLogId)).limit(1))[0];
+      if (!log || log.clientId !== v.userId) throw new Error("Registro semanal no encontrado para esta verificación.");
+      if (log.status !== "approved") throw new Error("Este registro semanal ya no está aprobado y listo para pagar: pudo pagarse por otro canal o devolverse al profesional. Revisa la devolución manualmente.");
+      await settleWeeklyLogPayment(db, log, v.userId, "spei");
+      return;
+    }
+    if (!v.contractId) throw new Error("La verificación no está ligada a una contratación.");
+    const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, v.contractId)).limit(1))[0];
+    if (!c || c.clientId !== v.userId) throw new Error("Contratación no encontrada para esta verificación.");
+    if (c.status !== "pending_payment") throw new Error("Esta contratación ya no está pendiente de pago: el dinero llegó después de otro pago o de una cancelación. Revisa la devolución manualmente.");
+    await settleContractPayment(db, c, v.userId, "spei");
+    return;
+  }
+  if (v.kind === "wallet_deposit") {
+    const feeMxn = Math.round(v.amountMxn * WALLET_DEPOSIT_FEE_RATE);
+    const netMxn = v.amountMxn - feeMxn;
+    await db.insert(schema.walletDeposits).values({ userId: v.userId, grossMxn: v.amountMxn, feeMxn, netMxn, method: "spei", reference: v.reference });
+    await creditWallet(db, v.userId, netMxn);
+    await notify(db, v.userId, "payment", `Depósito SPEI verificado y acreditado a tu KYVA WALLET: ${moneyFmt(v.amountMxn)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${v.reference}.`);
+    return;
+  }
+  // Subscription paid by SPEI through KYVA PAY.
+  const plan = v.plan === "professional" ? "professional" : "client";
+  const current = await activeSub(db, v.userId, plan);
+  if (current) throw new Error("El usuario ya tiene esta membresía activa: el pago llegó después de otra activación. Revisa la devolución manualmente.");
+  await db.insert(schema.payments).values({ userId: v.userId, kind: "subscription", plan, amount: 50, method: "spei", status: "confirmed_test", reference: v.reference, commissionMxn: 50, proNetMxn: 0 });
+  const now = new Date();
+  const end = new Date(now.getTime() + 30 * 864e5);
+  const cancelled = await db
+    .select()
+    .from(schema.subscriptions)
+    .where(and(eq(schema.subscriptions.userId, v.userId), eq(schema.subscriptions.plan, plan), eq(schema.subscriptions.status, "cancelled")))
+    .limit(1);
+  if (cancelled[0]) {
+    await db.update(schema.subscriptions).set({ status: "active", startedAt: now, currentPeriodEnd: end }).where(eq(schema.subscriptions.id, cancelled[0].id));
+  } else {
+    await db.insert(schema.subscriptions).values({ userId: v.userId, plan, status: "active", priceMxn: 50, startedAt: now, currentPeriodEnd: end });
+  }
+  await notify(db, v.userId, "subscription", `Tu membresía ${plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL"} pagada por SPEI quedó activa hasta el ${end.toLocaleDateString("es-MX")}.`);
+}
+
 // ---------- Fiscal data (CFDI) ----------
 // SAT catalogs used by the invoice forms. Codes are the official
 // c_RegimenFiscal / c_UsoCFDI keys; the labels are their official
@@ -6008,8 +6152,18 @@ export const Actions = {
       contractId: z.number().int().positive(),
       userId: z.number().int().positive(),
       method: z.enum(["card", "spei"]),
+      // SPEI only (antifraud): the payer's name as it appears on the
+      // sending bank account, the transfer's tracking key and the
+      // receipt image. A SPEI payment is never settled on the payer's
+      // word: it lands in the admin verification queue and only
+      // settles when KYVA confirms the money really arrived.
+      payerName: z.string().trim().max(120).default(""),
+      transferKey: z.string().trim().max(60).default(""),
+      proofImage: z
+        .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
+        .optional(),
     }),
-    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutId: z.number(), payoutReference: z.string(), mode: z.string(), discountApplied: z.number() }),
+    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutId: z.number(), payoutReference: z.string(), mode: z.string(), discountApplied: z.number(), pendingVerification: z.boolean(), verificationId: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -6024,9 +6178,45 @@ export const Actions = {
         .from(schema.payments)
         .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.status, "confirmed_test")));
       if (existing.length > 0) throw new Error("Este pago ya fue registrado (protección contra pagos duplicados).");
+      if (await hasPendingVerification(db, args.userId, "contract", c.id, null)) {
+        throw new Error("Ya tienes un pago SPEI en verificación para esta contratación. Espera la revisión de KYVA antes de intentar otro pago: si el comprobante no coincide, se rechazará y podrás enviarlo de nuevo.");
+      }
+      if (args.method === "spei") {
+        // Antifraud gate: verified legal identity + receipt proof, and
+        // the settlement waits for KYVA's manual verification.
+        await requireVerifiedIdentity(db, args.userId);
+        if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo tal como aparece en la cuenta bancaria desde la que transferiste.");
+        if (!args.proofImage) throw new Error("Sube el comprobante de tu transferencia SPEI (captura o foto del recibo de tu banco): sin comprobante el pago no puede verificarse.");
+        const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
+        const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+        await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
+        const reference = ref("KYVA-PAY");
+        const [v] = await db
+          .insert(schema.paymentVerifications)
+          .values({
+            userId: args.userId,
+            channel: "spei",
+            kind: "contract",
+            contractId: c.id,
+            amountMxn: c.amount,
+            reference,
+            payerName: args.payerName.trim(),
+            transferKey: args.transferKey.trim(),
+            proofBlobKey,
+            status: "pendiente",
+          })
+          .returning({ id: schema.paymentVerifications.id });
+        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(c.amount)} por “${c.title}” (referencia ${reference}). Tu pago está EN VERIFICACIÓN: KYVA confirmará que el dinero llegó antes de liquidarlo al profesional. Te avisaremos en cuanto se apruebe.`);
+        const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+        for (const a of admins) {
+          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(c.amount)} de la contratación “${c.title}” (referencia ${reference}). Revisa el comprobante y la identidad del pagador en KYVA ADMIN → Verificación de pagos.`);
+        }
+        ctx.invalidateQueries();
+        return { paymentId: 0, reference, commission: 0, proNet: 0, payoutId: 0, payoutReference: "", mode: "verification", discountApplied: 0, pendingVerification: true, verificationId: v!.id };
+      }
       const settled = await settleContractPayment(db, c, args.userId, args.method);
       ctx.invalidateQueries();
-      return { ...settled };
+      return { ...settled, pendingVerification: false, verificationId: 0 };
     },
   }),
 
@@ -6422,8 +6612,16 @@ export const Actions = {
       userId: z.number().int().positive(),
       weeklyLogId: z.number().int().positive(),
       method: z.enum(["card", "spei"]),
+      // SPEI only (antifraud): sender name, tracking key and receipt
+      // image — the week is only marked paid once KYVA verifies the
+      // transfer really arrived (same rule as contract SPEI payments).
+      payerName: z.string().trim().max(120).default(""),
+      transferKey: z.string().trim().max(60).default(""),
+      proofImage: z
+        .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
+        .optional(),
     }),
-    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutReference: z.string() }),
+    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutReference: z.string(), pendingVerification: z.boolean(), verificationId: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const log = (await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.id, args.weeklyLogId)).limit(1))[0];
@@ -6431,46 +6629,44 @@ export const Actions = {
       if (log.status !== "approved") throw new Error("Este registro no está aprobado y listo para pagar.");
       await assertAccountActive(db, args.userId);
       await enforceRateLimit(db, `user:${args.userId}`, "pay_weekly_log", 10, 60);
-      const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, log.contractId)).limit(1))[0];
-      if (!c) throw new Error("Contratación no encontrada.");
-      const { commission, proNet } = splitServicePayment(log.totalAmountMxn);
-      const reference = ref("KYVA-PAY");
-      const [pay] = await db
-        .insert(schema.payments)
-        .values({
-          userId: args.userId,
-          counterpartyId: c.professionalId,
-          kind: "service",
-          contractId: c.id,
-          amount: log.totalAmountMxn,
-          method: args.method,
-          status: "confirmed_test",
-          reference,
-          commissionMxn: commission,
-          proNetMxn: proNet,
-        })
-        .returning({ id: schema.payments.id });
-      const payoutReference = ref("KYVA-LIQ");
-      await db.insert(schema.payouts).values({
-        paymentId: pay!.id,
-        professionalId: c.professionalId,
-        contractId: c.id,
-        grossMxn: log.totalAmountMxn,
-        commissionMxn: commission,
-        netMxn: proNet,
-        status: "guaranteed",
-        reference: payoutReference,
-      });
-      const now = new Date();
-      await db.update(schema.weeklyLogs).set({ status: "paid", paymentId: pay!.id, paidAt: now, updatedAt: now }).where(eq(schema.weeklyLogs.id, log.id));
-      // El importe del contrato por hora es la suma de sus semanas pagadas.
-      const paidLogs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
-      const paidTotal = paidLogs.filter((l) => l.status === "paid").reduce((a, l) => a + l.totalAmountMxn, 0);
-      await db.update(schema.contracts).set({ amount: paidTotal, updatedAt: now }).where(eq(schema.contracts.id, c.id));
-      await notify(db, c.professionalId, "payment", `Semana pagada (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.`);
-      await notify(db, args.userId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}).`);
+      if (await hasPendingVerification(db, args.userId, "contract", null, null, log.id)) {
+        throw new Error("Ya tienes un pago SPEI en verificación para este registro semanal. Espera la revisión de KYVA antes de intentar otro pago.");
+      }
+      if (args.method === "spei") {
+        await requireVerifiedIdentity(db, args.userId);
+        if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo tal como aparece en la cuenta bancaria desde la que transferiste.");
+        if (!args.proofImage) throw new Error("Sube el comprobante de tu transferencia SPEI: sin comprobante el pago no puede verificarse.");
+        const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
+        const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+        await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
+        const reference = ref("KYVA-PAY");
+        const [v] = await db
+          .insert(schema.paymentVerifications)
+          .values({
+            userId: args.userId,
+            channel: "spei",
+            kind: "contract",
+            contractId: log.contractId,
+            weeklyLogId: log.id,
+            amountMxn: log.totalAmountMxn,
+            reference,
+            payerName: args.payerName.trim(),
+            transferKey: args.transferKey.trim(),
+            proofBlobKey,
+            status: "pendiente",
+          })
+          .returning({ id: schema.paymentVerifications.id });
+        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(log.totalAmountMxn)} por el registro semanal del ${log.weekStart} (referencia ${reference}). Está EN VERIFICACIÓN: la semana se marcará pagada en cuanto KYVA confirme que el dinero llegó.`);
+        const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+        for (const a of admins) {
+          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(log.totalAmountMxn)} de un registro semanal por hora (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`);
+        }
+        ctx.invalidateQueries();
+        return { paymentId: 0, reference, commission: 0, proNet: 0, payoutReference: "", pendingVerification: true, verificationId: v!.id };
+      }
+      const settled = await settleWeeklyLogPayment(db, log, args.userId, args.method);
       ctx.invalidateQueries();
-      return { paymentId: pay!.id, reference, commission, proNet, payoutReference };
+      return { ...settled, pendingVerification: false, verificationId: 0 };
     },
   }),
 
@@ -6482,13 +6678,57 @@ export const Actions = {
       userId: z.number().int().positive(),
       plan: z.enum(["client", "professional"]),
       method: z.enum(["card", "spei"]),
+      // SPEI only (antifraud): sender name, tracking key and receipt
+      // image — the membership only activates once KYVA verifies the
+      // transfer really arrived.
+      payerName: z.string().trim().max(120).default(""),
+      transferKey: z.string().trim().max(60).default(""),
+      proofImage: z
+        .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
+        .optional(),
     }),
-    response: z.object({ subscription: subscriptionShape, reference: z.string() }),
+    response: z.object({ subscription: subscriptionShape.nullable(), reference: z.string(), pendingVerification: z.boolean(), verificationId: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
       const current = await activeSub(db, args.userId, args.plan);
       if (current) throw new Error("Ya tienes esta membresía activa.");
+      if (args.method === "spei") {
+        await requireVerifiedIdentity(db, args.userId);
+        if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo tal como aparece en la cuenta bancaria desde la que transferiste.");
+        if (!args.proofImage) throw new Error("Sube el comprobante de tu transferencia SPEI: sin comprobante el pago no puede verificarse.");
+        const pendingRows = await db
+          .select()
+          .from(schema.paymentVerifications)
+          .where(and(eq(schema.paymentVerifications.userId, args.userId), eq(schema.paymentVerifications.status, "pendiente"), eq(schema.paymentVerifications.kind, "subscription"), eq(schema.paymentVerifications.plan, args.plan)));
+        if (pendingRows.length > 0) throw new Error("Ya tienes un pago SPEI de esta membresía en verificación. Espera la revisión de KYVA.");
+        const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
+        const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+        await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
+        const reference = ref("KYVA-SUB");
+        const [v] = await db
+          .insert(schema.paymentVerifications)
+          .values({
+            userId: args.userId,
+            channel: "spei",
+            kind: "subscription",
+            plan: args.plan,
+            amountMxn: 50,
+            reference,
+            payerName: args.payerName.trim(),
+            transferKey: args.transferKey.trim(),
+            proofBlobKey,
+            status: "pendiente",
+          })
+          .returning({ id: schema.paymentVerifications.id });
+        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(50)} por tu membresía (referencia ${reference}). Está EN VERIFICACIÓN: se activará en cuanto KYVA confirme que el dinero llegó.`);
+        const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+        for (const a of admins) {
+          await notify(db, a.id, "payment", `Membresía SPEI por verificar: ${moneyFmt(50)} (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`);
+        }
+        ctx.invalidateQueries();
+        return { subscription: null, reference, pendingVerification: true, verificationId: v!.id };
+      }
       const reference = ref("KYVA-SUB");
       // Subscriptions go 100% to KYVA (no professional split): the full
       // amount is recorded as platform revenue on the payment row.
@@ -6528,7 +6768,7 @@ export const Actions = {
       }
       await notify(db, args.userId, "subscription", `Tu membresía ${args.plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL"} está activa hasta el ${end.toLocaleDateString("es-MX")}.`);
       ctx.invalidateQueries();
-      return { subscription: toSub(sub), reference };
+      return { subscription: toSub(sub), reference, pendingVerification: false, verificationId: 0 };
     },
   }),
 
@@ -6849,12 +7089,51 @@ export const Actions = {
       userId: z.number().int().positive(),
       amount: z.number().int().min(50).max(100000),
       method: z.enum(["card", "spei"]).default("card"),
+      // SPEI only (antifraud): sender name, tracking key and receipt
+      // image — the deposit is only credited once KYVA verifies the
+      // transfer really arrived.
+      payerName: z.string().trim().max(120).default(""),
+      transferKey: z.string().trim().max(60).default(""),
+      proofImage: z
+        .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
+        .optional(),
     }),
-    response: z.object({ depositId: z.number(), reference: z.string(), grossMxn: z.number(), feeMxn: z.number(), netMxn: z.number(), balance: z.number() }),
+    response: z.object({ depositId: z.number(), reference: z.string(), grossMxn: z.number(), feeMxn: z.number(), netMxn: z.number(), balance: z.number(), pendingVerification: z.boolean(), verificationId: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
       await enforceRateLimit(db, `user:${args.userId}`, "wallet_deposit", 10, 60);
+      if (args.method === "spei") {
+        await requireVerifiedIdentity(db, args.userId);
+        if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo tal como aparece en la cuenta bancaria desde la que transferiste.");
+        if (!args.proofImage) throw new Error("Sube el comprobante de tu transferencia SPEI: sin comprobante el depósito no puede verificarse.");
+        const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
+        const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+        await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
+        const reference = ref("KYVA-WALLET");
+        const [v] = await db
+          .insert(schema.paymentVerifications)
+          .values({
+            userId: args.userId,
+            channel: "spei",
+            kind: "wallet_deposit",
+            amountMxn: args.amount,
+            reference,
+            payerName: args.payerName.trim(),
+            transferKey: args.transferKey.trim(),
+            proofBlobKey,
+            status: "pendiente",
+          })
+          .returning({ id: schema.paymentVerifications.id });
+        const meRow = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
+        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de depósito de ${moneyFmt(args.amount)} (referencia ${reference}). Está EN VERIFICACIÓN: se acreditará a tu KYVA WALLET en cuanto KYVA confirme que el dinero llegó.`);
+        const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+        for (const a of admins) {
+          await notify(db, a.id, "payment", `Depósito SPEI por verificar: ${moneyFmt(args.amount)} a KYVA WALLET (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`);
+        }
+        ctx.invalidateQueries();
+        return { depositId: 0, reference, grossMxn: args.amount, feeMxn: Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), netMxn: args.amount - Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), balance: meRow[0]?.walletBalanceMxn ?? 0, pendingVerification: true, verificationId: v!.id };
+      }
       const feeMxn = Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE);
       const netMxn = args.amount - feeMxn;
       const reference = ref("KYVA-WALLET");
@@ -6867,7 +7146,7 @@ export const Actions = {
       await db.update(schema.users).set({ walletBalanceMxn: balance }).where(eq(schema.users.id, args.userId));
       await notify(db, args.userId, "payment", `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`);
       ctx.invalidateQueries();
-      return { depositId: d!.id, reference, grossMxn: args.amount, feeMxn, netMxn, balance };
+      return { depositId: d!.id, reference, grossMxn: args.amount, feeMxn, netMxn, balance, pendingVerification: false, verificationId: 0 };
     },
   }),
 
@@ -6941,6 +7220,11 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
       await enforceRateLimit(db, `user:${args.userId}`, "mp_payment", 15, 60);
+      // Antifraud gate (owner rule): the whole Mercado Pago rail —
+      // card, MP account and OXXO cash alike — requires a verified
+      // legal identity on file, so every payment on this rail is tied
+      // to an identified person.
+      await requireVerifiedIdentity(db, args.userId);
       let amountMxn = 0;
       let contractId: number | null = null;
       let plan = "";
@@ -6955,6 +7239,9 @@ export const Actions = {
           .from(schema.payments)
           .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.status, "confirmed_test")));
         if (existing.length > 0) throw new Error("Este pago ya fue registrado (protección contra pagos duplicados).");
+        if (await hasPendingVerification(db, args.userId, "contract", c.id, null)) {
+          throw new Error("Ya tienes un pago SPEI en verificación para esta contratación. Espera la revisión de KYVA antes de pagar por otro canal.");
+        }
         amountMxn = c.amount;
         contractId = c.id;
       } else if (args.purpose === "subscription") {
@@ -7034,10 +7321,15 @@ export const Actions = {
   }),
 
   confirmMpPayment: defineAction({
-    description: "Confirms a pending Mercado Pago / OXXO payment and applies its effects (contract settlement, membership or wallet credit). In production this confirmation arrives from Mercado Pago's webhook; in the labeled test mode the payer confirms from the app to simulate the cash landing. Expired slips can never be confirmed.",
+    description: "The payer reports an OXXO cash payment by uploading the store receipt (comprobante) and the name on it: the payment moves to EN VERIFICACIÓN and NOTHING is settled on the payer's word. KYVA ADMIN verifies the receipt against the slip (amount, ticket reference, verified identity) and only then are the effects applied (contract settlement, membership or wallet credit). In production the same approval is what Mercado Pago's webhook confirms automatically; the manual review is the anti-fraud gate for cash. Expired slips can never enter verification.",
     request: z.object({
       userId: z.number().int().positive(),
       mpPaymentId: z.number().int().positive(),
+      payerName: z.string().trim().max(120).default(""),
+      transferKey: z.string().trim().max(60).default(""),
+      proofImage: z
+        .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
+        .optional(),
     }),
     response: z.object({ ok: z.literal(true), status: z.string() }),
     async handler(ctx, args): Promise<{ ok: true; status: string }> {
@@ -7049,11 +7341,392 @@ export const Actions = {
       if (!mp || mp.userId !== args.userId) throw new Error("Pago no encontrado.");
       if (mp.status === "confirmed_test") return { ok: true as const, status: mp.status };
       if (mp.status === "expired") throw new Error("Esta ficha de OXXO ya venció. Genera una nueva para pagar.");
+      if (mp.status === "en_verificacion") throw new Error("Este pago ya está en verificación: KYVA está revisando tu comprobante. Te avisaremos en cuanto se apruebe o se rechace.");
       if (mp.status !== "pending") throw new Error("Este pago ya no puede confirmarse.");
-      await confirmMpPaymentRow(db, mp);
-      await notify(db, args.userId, "payment", `Pago confirmado con Mercado Pago (entorno de pruebas): ${moneyFmt(mp.amountMxn)}. Referencia ${mp.reference}.`);
+      await requireVerifiedIdentity(db, args.userId);
+      if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo de quien pagó en el OXXO, tal como aparece en el comprobante de la tienda.");
+      if (!args.proofImage) throw new Error("Sube la foto o captura de tu comprobante de pago de OXXO: sin comprobante el pago en efectivo no puede verificarse.");
+      const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
+      const proofBlobKey = `payment-proofs/user-${args.userId}-${Date.now()}`;
+      await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
+      const [v] = await db
+        .insert(schema.paymentVerifications)
+        .values({
+          userId: args.userId,
+          channel: "oxxo",
+          kind: mp.purpose,
+          contractId: mp.contractId,
+          mpPaymentId: mp.id,
+          plan: mp.plan,
+          amountMxn: mp.amountMxn,
+          reference: mp.reference,
+          payerName: args.payerName.trim(),
+          transferKey: args.transferKey.trim() || mp.oxxoTicket,
+          proofBlobKey,
+          status: "pendiente",
+        })
+        .returning({ id: schema.paymentVerifications.id });
+      await db.update(schema.mpPayments).set({ status: "en_verificacion", updatedAt: new Date() }).where(eq(schema.mpPayments.id, mp.id));
+      await notify(db, args.userId, "payment", `Recibimos tu comprobante de pago en OXXO de ${moneyFmt(mp.amountMxn)} (referencia ${mp.reference}). Está EN VERIFICACIÓN: KYVA confirmará que el efectivo llegó antes de aplicar tu pago. Verificación #${v!.id}.`);
+      const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+      for (const a of admins) {
+        await notify(db, a.id, "payment", `Pago en OXXO por verificar: ${moneyFmt(mp.amountMxn)} (referencia ${mp.reference}, ficha ${mp.oxxoTicket}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`);
+      }
       ctx.invalidateQueries();
-      return { ok: true as const, status: "confirmed_test" };
+      return { ok: true as const, status: "en_verificacion" };
+    },
+  }),
+
+  // ---------- Antifraud: identity verification (KYC) ----------
+
+  submitIdentityVerification: defineAction({
+    description: "Submits (or resubmits) the user's legal identity for manual KYVA review: official document type, legal name, document number, CURP, address and the document's front/back images as owned blobs. A verified identity is REQUIRED to pay through SPEI, OXXO or Mercado Pago — the platform's anti-fraud / anti-money-laundering rule, for clients and professionals alike. The data is KYVA's legal evidence in case of fraud and is never public.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      docType: z.enum(["ine", "pasaporte", "licencia", "otro"]),
+      legalName: z.string().trim().min(5).max(140),
+      docNumber: z.string().trim().min(4).max(40),
+      curp: z.string().trim().max(18).default(""),
+      address: z.string().trim().min(10).max(300),
+      frontImage: z.object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) }),
+      backImage: z
+        .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
+        .optional(),
+    }),
+    response: z.object({ id: z.number(), status: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "identity_verification", 6, 1440);
+      const curp = args.curp.trim().toUpperCase();
+      if (curp !== "" && !/^[A-Z]{4}\d{6}[HM][A-ZÑ]{5}[A-Z0-9]\d$/.test(curp)) {
+        throw new Error("La CURP no tiene un formato válido (18 caracteres: 4 letras, 6 dígitos de fecha, H/M, 5 letras y 2 caracteres). Revisa tu documento y vuelve a escribirla.");
+      }
+      const frontBytes = decodeImageUpload(args.frontImage.dataBase64, args.frontImage.mimeType);
+      const frontBlobKey = `identity/user-${args.userId}-front-${Date.now()}`;
+      await ctx.blobs.put(frontBlobKey, frontBytes, { contentType: args.frontImage.mimeType });
+      let backBlobKey = "";
+      if (args.backImage) {
+        const backBytes = decodeImageUpload(args.backImage.dataBase64, args.backImage.mimeType);
+        backBlobKey = `identity/user-${args.userId}-back-${Date.now()}`;
+        await ctx.blobs.put(backBlobKey, backBytes, { contentType: args.backImage.mimeType });
+      }
+      const existing = await getIdentity(db, args.userId);
+      const values = {
+        docType: args.docType,
+        legalName: args.legalName.trim(),
+        docNumber: args.docNumber.trim(),
+        curp,
+        address: args.address.trim(),
+        frontBlobKey,
+        backBlobKey,
+        status: "pendiente" as const,
+        reviewNote: "",
+        reviewedBy: null,
+        reviewedAt: null,
+        updatedAt: new Date(),
+      };
+      let id = existing?.id ?? 0;
+      if (existing) {
+        await db.update(schema.identityVerifications).set(values).where(eq(schema.identityVerifications.id, existing.id));
+      } else {
+        const [row] = await db.insert(schema.identityVerifications).values({ userId: args.userId, ...values }).returning({ id: schema.identityVerifications.id });
+        id = row!.id;
+      }
+      await notify(db, args.userId, "verification", "Recibimos tu documento de identidad: está EN REVISIÓN. En cuanto KYVA lo apruebe podrás pagar por SPEI, OXXO y Mercado Pago. Si algo no coincide, te diremos qué corregir.");
+      const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+      for (const a of admins) {
+        await notify(db, a.id, "verification", `Nueva identidad por verificar (antifraude): usuario #${args.userId} subió su ${args.docType === "ine" ? "credencial de elector (INE)" : "documento oficial"}. Revísala en KYVA ADMIN → Identidades antifraude.`);
+      }
+      ctx.invalidateQueries();
+      return { id, status: "pendiente" };
+    },
+  }),
+
+  myIdentityVerification: defineAction({
+    description: "Returns the user's own legal-identity verification state (none, pendiente, verificada or rechazada) with the data they submitted and previews of their own document images.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      identity: z
+        .object({
+          id: z.number(),
+          docType: z.string(),
+          legalName: z.string(),
+          docNumber: z.string(),
+          curp: z.string(),
+          address: z.string(),
+          status: z.string(),
+          reviewNote: z.string(),
+          frontUrl: z.string(),
+          backUrl: z.string(),
+          updatedAt: z.string(),
+        })
+        .nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const idv = await getIdentity(db, args.userId);
+      if (!idv) return { identity: null };
+      return {
+        identity: {
+          id: idv.id,
+          docType: idv.docType,
+          legalName: idv.legalName,
+          docNumber: idv.docNumber,
+          curp: idv.curp,
+          address: idv.address,
+          status: idv.status,
+          reviewNote: idv.reviewNote,
+          frontUrl: await blobUrl(ctx, idv.frontBlobKey),
+          backUrl: await blobUrl(ctx, idv.backBlobKey),
+          updatedAt: idv.updatedAt.toISOString(),
+        },
+      };
+    },
+  }),
+
+  myPaymentVerifications: defineAction({
+    description: "Lists the user's own manual payment verifications (SPEI and OXXO) with their review state, so the payer can see what is still being verified, what was approved and what was rejected (and why).",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      verifications: z.array(
+        z.object({
+          id: z.number(),
+          channel: z.string(),
+          kind: z.string(),
+          contractTitle: z.string(),
+          plan: z.string(),
+          amountMxn: z.number(),
+          reference: z.string(),
+          payerName: z.string(),
+          status: z.string(),
+          reviewNote: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.paymentVerifications)
+        .where(eq(schema.paymentVerifications.userId, args.userId))
+        .orderBy(desc(schema.paymentVerifications.id));
+      const out = [];
+      for (const v of rows) {
+        let contractTitle = "";
+        if (v.contractId) {
+          const c = await db.select().from(schema.contracts).where(eq(schema.contracts.id, v.contractId)).limit(1);
+          contractTitle = c[0]?.title ?? "";
+        }
+        out.push({
+          id: v.id,
+          channel: v.channel,
+          kind: v.kind,
+          contractTitle,
+          plan: v.plan,
+          amountMxn: v.amountMxn,
+          reference: v.reference,
+          payerName: v.payerName,
+          status: v.status,
+          reviewNote: v.reviewNote,
+          createdAt: v.createdAt.toISOString(),
+        });
+      }
+      return { verifications: out };
+    },
+  }),
+
+  adminIdentityQueue: defineAction({
+    description: "KYVA ADMIN anti-fraud queue: legal-identity submissions awaiting review (plus the most recent reviewed ones), with the document images, the legal data and the account behind each one. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      items: z.array(
+        z.object({
+          id: z.number(),
+          userId: z.number(),
+          userName: z.string(),
+          userEmail: z.string(),
+          accountType: z.string(),
+          docType: z.string(),
+          legalName: z.string(),
+          docNumber: z.string(),
+          curp: z.string(),
+          address: z.string(),
+          frontUrl: z.string(),
+          backUrl: z.string(),
+          status: z.string(),
+          reviewNote: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.identityVerifications).orderBy(desc(schema.identityVerifications.id)).limit(60);
+      const out = [];
+      for (const r of rows) {
+        const u = (await db.select().from(schema.users).where(eq(schema.users.id, r.userId)).limit(1))[0];
+        out.push({
+          id: r.id,
+          userId: r.userId,
+          userName: u?.name ?? "",
+          userEmail: u?.email ?? "",
+          accountType: u?.accountType ?? "",
+          docType: r.docType,
+          legalName: r.legalName,
+          docNumber: r.docNumber,
+          curp: r.curp,
+          address: r.address,
+          frontUrl: await blobUrl(ctx, r.frontBlobKey),
+          backUrl: await blobUrl(ctx, r.backBlobKey),
+          status: r.status,
+          reviewNote: r.reviewNote,
+          createdAt: r.createdAt.toISOString(),
+        });
+      }
+      return { items: out };
+    },
+  }),
+
+  adminReviewIdentityVerification: defineAction({
+    description: "KYVA ADMIN approves or rejects a legal-identity (KYC) submission. Approval marks the identity verificada (and lights the profile's identity-verified badge) so the account can pay through SPEI, OXXO and Mercado Pago; rejection records the reason the user must fix. Admin accounts only.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      identityId: z.number().int().positive(),
+      decision: z.enum(["verificada", "rechazada"]),
+      note: z.string().trim().max(400).default(""),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.identityVerifications).where(eq(schema.identityVerifications.id, args.identityId)).limit(1);
+      const r = rows[0];
+      if (!r) throw new Error("Verificación de identidad no encontrada.");
+      if (r.status !== "pendiente") throw new Error("Esta identidad ya fue revisada.");
+      if (args.decision === "rechazada" && args.note.trim().length < 5) throw new Error("Escribe el motivo del rechazo: el usuario necesita saber qué corregir.");
+      await db
+        .update(schema.identityVerifications)
+        .set({ status: args.decision, reviewNote: args.note.trim(), reviewedBy: args.adminId, reviewedAt: new Date(), updatedAt: new Date() })
+        .where(eq(schema.identityVerifications.id, r.id));
+      if (args.decision === "verificada") {
+        await db.update(schema.profiles).set({ identityVerified: true }).where(eq(schema.profiles.userId, r.userId));
+        await notify(db, r.userId, "verification", "Tu identidad quedó VERIFICADA: ya puedes pagar por SPEI, OXXO y Mercado Pago. Tu documento queda resguardado como evidencia legal antifraude de tus operaciones.");
+      } else {
+        await notify(db, r.userId, "verification", `Tu verificación de identidad fue rechazada: ${args.note.trim()} Corrige el dato o vuelve a subir tu documento en Mi cuenta → Verificación de identidad.`);
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  adminPaymentQueue: defineAction({
+    description: "KYVA ADMIN anti-fraud queue: manual payment verifications (SPEI transfers and OXXO cash) awaiting review, each with the receipt image, the operation it pays for and the payer's verified-identity state, so the reviewer can match amount, reference and person before any money settles. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      items: z.array(
+        z.object({
+          id: z.number(),
+          userId: z.number(),
+          userName: z.string(),
+          userEmail: z.string(),
+          channel: z.string(),
+          kind: z.string(),
+          contractTitle: z.string(),
+          plan: z.string(),
+          amountMxn: z.number(),
+          reference: z.string(),
+          payerName: z.string(),
+          transferKey: z.string(),
+          proofUrl: z.string(),
+          status: z.string(),
+          reviewNote: z.string(),
+          identityStatus: z.string(),
+          identityLegalName: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.paymentVerifications).orderBy(desc(schema.paymentVerifications.id)).limit(60);
+      const out = [];
+      for (const v of rows) {
+        const u = (await db.select().from(schema.users).where(eq(schema.users.id, v.userId)).limit(1))[0];
+        const idv = await getIdentity(db, v.userId);
+        let contractTitle = "";
+        if (v.contractId) {
+          const c = await db.select().from(schema.contracts).where(eq(schema.contracts.id, v.contractId)).limit(1);
+          contractTitle = c[0]?.title ?? "";
+        }
+        out.push({
+          id: v.id,
+          userId: v.userId,
+          userName: u?.name ?? "",
+          userEmail: u?.email ?? "",
+          channel: v.channel,
+          kind: v.kind,
+          contractTitle,
+          plan: v.plan,
+          amountMxn: v.amountMxn,
+          reference: v.reference,
+          payerName: v.payerName,
+          transferKey: v.transferKey,
+          proofUrl: await blobUrl(ctx, v.proofBlobKey),
+          status: v.status,
+          reviewNote: v.reviewNote,
+          identityStatus: idv?.status ?? "sin_documento",
+          identityLegalName: idv?.legalName ?? "",
+          createdAt: v.createdAt.toISOString(),
+        });
+      }
+      return { items: out };
+    },
+  }),
+
+  adminReviewPaymentVerification: defineAction({
+    description: "KYVA ADMIN approves or rejects a manual payment verification (SPEI / OXXO). Approval applies the payment's real effects exactly once (contract settlement with the 95/5 split, wallet credit net of the 2% fee, or membership activation); rejection returns an OXXO slip to pending so the payer can resubmit, and records the reason. Either way the payer is notified and the review stays on the audit trail. Admin accounts only.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      verificationId: z.number().int().positive(),
+      decision: z.enum(["verificado", "rechazado"]),
+      note: z.string().trim().max(400).default(""),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.paymentVerifications).where(eq(schema.paymentVerifications.id, args.verificationId)).limit(1);
+      const v = rows[0];
+      if (!v) throw new Error("Verificación de pago no encontrada.");
+      if (v.status !== "pendiente") throw new Error("Esta verificación ya fue revisada.");
+      if (args.decision === "rechazado" && args.note.trim().length < 5) throw new Error("Escribe el motivo del rechazo: el pagador necesita saber qué corregir.");
+      if (args.decision === "verificado") {
+        // Applies the effects; throws (leaving the row pending) when
+        // the operation can no longer be settled, so the admin sees
+        // the exact conflict instead of a silent double-charge.
+        await applyPaymentVerification(db, v);
+      } else if (v.channel === "oxxo" && v.mpPaymentId) {
+        await db.update(schema.mpPayments).set({ status: "pending", updatedAt: new Date() }).where(and(eq(schema.mpPayments.id, v.mpPaymentId), eq(schema.mpPayments.status, "en_verificacion")));
+      }
+      await db
+        .update(schema.paymentVerifications)
+        .set({ status: args.decision, reviewNote: args.note.trim(), reviewedBy: args.adminId, reviewedAt: new Date(), updatedAt: new Date() })
+        .where(eq(schema.paymentVerifications.id, v.id));
+      if (args.decision === "verificado") {
+        await notify(db, v.userId, "payment", `Tu pago por ${v.channel === "oxxo" ? "OXXO" : "SPEI"} de ${moneyFmt(v.amountMxn)} (referencia ${v.reference}) quedó VERIFICADO: el dinero se confirmó y tu operación ya se aplicó. Gracias por pagar con comprobante: así KYVA se mantiene libre de fraude.`);
+      } else {
+        await notify(db, v.userId, "payment", `Tu pago por ${v.channel === "oxxo" ? "OXXO" : "SPEI"} de ${moneyFmt(v.amountMxn)} (referencia ${v.reference}) NO pudo verificarse: ${args.note.trim()} Revisa tu comprobante y vuelve a enviarlo; tu operación sigue pendiente y no se aplicó ningún cargo.`);
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 
@@ -10286,6 +10959,9 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.clientId);
       await enforceRateLimit(db, `user:${args.clientId}`, "recurring_plan", 5, 60);
+      // A SPEI recurring plan is a standing transfer mandate: it also
+      // requires the payer's verified legal identity (antifraud rule).
+      if (args.method === "spei") await requireVerifiedIdentity(db, args.clientId);
       if (args.professionalId === args.clientId) throw new Error("No puedes crear un plan recurrente contigo mismo.");
       const proUser = await db.select().from(schema.users).where(eq(schema.users.id, args.professionalId)).limit(1);
       if (!proUser[0] || proUser[0].status !== "active") throw new Error("Profesional no encontrado.");
