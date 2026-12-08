@@ -40,6 +40,10 @@ import { z, type Ctx } from "@hatch/space-sdk";
 import { Actions, ensureCatalogSeed } from "../../server/src/actions.js";
 import * as schema from "../../server/src/schema.js";
 import { MIGRATIONS } from "../_migrations.js";
+import {
+  EXPECTED_MIGRATIONS,
+  EXPECTED_MIGRATION_COUNT,
+} from "../_migration-manifest.js";
 
 type Db = LibSQLDatabase<typeof schema>;
 
@@ -58,6 +62,144 @@ function databaseUrl(): string {
   // file lives in /tmp and is EPHEMERAL — production must set
   // DATABASE_URL to the owner's Turso database (see DEPLOY-VERCEL.md).
   return process.env.VERCEL ? "file:/tmp/kyva-agency.db" : "file:./kyva-local.db";
+}
+
+// ---------- startup migration-coverage guard ----------
+// Permanent protection against the 2026-12-07 empty-marketplace
+// incident, whose root cause was a STALE migration bundle: the
+// deployed api/_migrations.ts stopped at 0013 while the code already
+// selected columns from 0014–0016, so every read failed and the client
+// rendered honest empty states over a full database. The build-time
+// guard (scripts/check-migrations.mjs) now fails any build whose
+// bundle drifts from drizzle/; this runtime check is the second line
+// of defense for a bundle that reaches production by any other path
+// (a hand-copied deploy, a skipped build step).
+//
+// The guard compares THREE sources, because any two can be stale in
+// the same way: the first version of this guard compared only the
+// bundle against the database's kyva_migrations record — and in the
+// exact production state of the incident (bundle at 0013, database
+// also at 0013) the two agreed and it logged "migration guard OK"
+// over the broken deployment. The third source is the independent
+// expectation: api/_migration-manifest.ts, generated at build time
+// from drizzle/ (scripts/gen-migration-manifest.mjs), carrying the
+// expected migration list, count and the SHA-256 of every migration's
+// exact SQL. On every cold start the bundle must match the manifest
+// name-by-name AND hash-by-hash, be internally consistent (no
+// numbering gaps, no duplicates), and match the database's recorded
+// migrations exactly — otherwise it SHOUTS in the server log instead
+// of ever letting the site serve silent empty states. It never
+// throws: the tolerant applier above has already healed everything
+// the bundle knows about, and a loud log the owner can see beats a
+// bricked site.
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(text),
+  );
+  return Array.from(new Uint8Array(digest), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+async function verifyMigrationCoverage(client: Client): Promise<void> {
+  const problems: string[] = [];
+
+  const bundleNames = MIGRATIONS.map((m) => m.name);
+  if (new Set(bundleNames).size !== bundleNames.length) {
+    problems.push("the bundle contains duplicated migration entries");
+  }
+  bundleNames.forEach((name, i) => {
+    const num = Number.parseInt(name.slice(0, 4), 10);
+    if (num !== i + 1) {
+      problems.push(
+        `numbering gap in the bundle: expected migration ${String(i + 1).padStart(4, "0")}, found ${name}`,
+      );
+    }
+  });
+
+  // --- bundle vs the independent build-time manifest ---
+  // This is the check that closes the original hole: the manifest is
+  // generated from drizzle/ at build time and owes nothing to the
+  // bundle or the database, so a stale bundle is caught even when the
+  // database was migrated by that same stale bundle and matches it.
+  if (EXPECTED_MIGRATIONS.length !== EXPECTED_MIGRATION_COUNT) {
+    problems.push(
+      `the expected-migrations manifest is internally inconsistent: it lists ${EXPECTED_MIGRATIONS.length} migrations but declares a count of ${EXPECTED_MIGRATION_COUNT} — regenerate it (bun run build:api-assets)`,
+    );
+  }
+  if (bundleNames.length !== EXPECTED_MIGRATION_COUNT) {
+    problems.push(
+      `the bundle carries ${bundleNames.length} migrations but the build-time manifest expects ${EXPECTED_MIGRATION_COUNT} — the bundle is STALE (or the manifest was not regenerated with it)`,
+    );
+  }
+  const expectedNames = EXPECTED_MIGRATIONS.map((m) => m.name);
+  for (const name of expectedNames) {
+    if (!bundleNames.includes(name)) {
+      problems.push(
+        `migration ${name} is expected by the build-time manifest but is MISSING from the deployed bundle — the bundle is STALE`,
+      );
+    }
+  }
+  for (const name of bundleNames) {
+    if (!expectedNames.includes(name)) {
+      problems.push(
+        `migration ${name} is in the deployed bundle but the build-time manifest does not expect it — the bundle and the manifest come from different builds`,
+      );
+    }
+  }
+  const bundleByName = new Map(MIGRATIONS.map((m) => [m.name, m.sql]));
+  for (const expected of EXPECTED_MIGRATIONS) {
+    const sql = bundleByName.get(expected.name);
+    if (sql === undefined) continue; // already reported as missing above
+    const actual = await sha256Hex(sql);
+    if (actual !== expected.sha256) {
+      problems.push(
+        `migration ${expected.name} is in the bundle but its SQL does not match the build-time manifest (sha256 ${actual.slice(0, 12)}… != expected ${expected.sha256.slice(0, 12)}…) — the bundle was edited or comes from a different build`,
+      );
+    }
+  }
+
+  // --- bundle vs the database's applied record ---
+  const recordedRows = await client.execute("SELECT name FROM kyva_migrations");
+  const recorded = new Set(recordedRows.rows.map((r) => String(r.name)));
+  for (const name of bundleNames) {
+    if (!recorded.has(name)) {
+      problems.push(`migration ${name} is in the bundle but was not recorded as applied`);
+    }
+  }
+  for (const name of recorded) {
+    if (!bundleNames.includes(name)) {
+      problems.push(
+        `the database has migration ${name} applied but the deployed bundle does not contain it — the bundle is OLDER than the database`,
+      );
+    }
+  }
+
+  if (problems.length > 0) {
+    console.error("");
+    console.error("================================================================");
+    console.error("  KYVA MIGRATION GUARD — BUNDLE / MANIFEST / DATABASE MISMATCH");
+    console.error("================================================================");
+    for (const p of problems) console.error(`  - ${p}`);
+    console.error("");
+    console.error("  The deployed api/_migrations.ts does not cover every");
+    console.error("  migration the build-time manifest expects. Reads that touch");
+    console.error("  newer schema WILL fail and the marketplace can render empty");
+    console.error("  even though the data exists.");
+    console.error("  Fix: regenerate the bundle and the manifest together");
+    console.error("  (bun run build:api-assets) and redeploy — the build now");
+    console.error("  refuses to pass with a stale bundle.");
+    console.error("================================================================");
+    console.error("");
+    return;
+  }
+  console.log(
+    `kyva: migration guard OK — bundle matches the build-time manifest ` +
+      `(${EXPECTED_MIGRATION_COUNT} migrations, names + sha256 verified, ` +
+      `latest: ${expectedNames[expectedNames.length - 1] ?? "none"}) and the database is in sync.`,
+  );
 }
 
 async function initDatabase(): Promise<{ client: Client; db: Db }> {
@@ -106,6 +248,11 @@ async function initDatabase(): Promise<{ client: Client; db: Db }> {
       args: [migration.name, Date.now()],
     });
   }
+
+  // Second line of defense (see verifyMigrationCoverage above): prove
+  // at every cold start that the bundle matches the independent
+  // build-time manifest AND the database's applied record, loudly.
+  await verifyMigrationCoverage(client);
 
   const db = drizzle(client, { schema });
 

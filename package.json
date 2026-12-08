@@ -5,9 +5,10 @@
   "packageManager": "bun@1.3.10",
   "scripts": {
     "typecheck": "bun x tsc --noEmit -p client/tsconfig.json && bun x tsc --noEmit -p server/tsconfig.json",
-    "build": "bun run build:server && bun run build:api-assets && bun run build:client",
+    "build": "bun run check:migrations && bun run build:server && bun run build:api-assets && bun run build:client",
+    "check:migrations": "bun scripts/check-migrations.mjs",
     "build:server": "cd server && bun build ./src/actions.ts --target=bun --outfile=./dist/actions.js",
-    "build:api-assets": "bun scripts/gen-vercel-migrations.mjs",
+    "build:api-assets": "bun scripts/gen-vercel-migrations.mjs && bun scripts/gen-migration-manifest.mjs",
     "build:client": "bun ./client/build.mjs"
   },
   "dependencies": {
