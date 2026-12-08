@@ -12,7 +12,7 @@ import type { Shell } from "./types";
 import {
 Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, LevelBadge, Logo, PasswordChecklist, PasswordField, ShareButtons, availabilityInfo, modalityLabel,
 ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel, passwordMeetsPolicy,
-VerifiedBadges, fmtDate, money, moneyShort, useParallax, type Profile
+VerifiedBadges, fmtDate, money, moneyShort, useParallax, COUNTRIES, placeLabel, type Profile
 } from "./ui";
 import { categoryImage, heroPros, phone3d, shield3d } from "./catimg";
 import { cmsHidden, cmsImage, cmsText } from "./cms";
@@ -1160,6 +1160,8 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
   const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
   const [query, setQuery] = useState(initialQuery);
   const [category, setCategory] = useState(initialCategory);
+  const [subcategory, setSubcategory] = useState("");
+  const [country, setCountry] = useState("");
   const [location, setLocation] = useState("");
   const [modality, setModality] = useState<"" | "presencial" | "remoto" | "ambos">("");
   const [maxPrice, setMaxPrice] = useState(0);
@@ -1169,8 +1171,8 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
   const [showFilters, setShowFilters] = useState(false);
 
   const results = useQuery({
-    queryKey: ["search", { query, category, location, modality, maxPrice, availableOnly, verifiedOnly, sort }],
-    queryFn: () => api.searchProfessionals({ query, category, location, modality, maxPrice, availableOnly, verifiedOnly, sort }),
+    queryKey: ["search", { query, category, subcategory, country, location, modality, maxPrice, availableOnly, verifiedOnly, sort }],
+    queryFn: () => api.searchProfessionals({ query, category, subcategory, country, location, modality, maxPrice, availableOnly, verifiedOnly, sort }),
     // Calificaciones y conteos de reseñas EN VIVO en las tarjetas:
     // la búsqueda se refresca sola cada 15 s sin perder los filtros.
     refetchInterval: 15000,
@@ -1409,7 +1411,7 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
         <DragRail group label={t("explore.categories")} className="rail-chips mt-2 gap-2">
           <button
             type="button"
-            onClick={() => setCategory("")}
+            onClick={() => { setCategory(""); setSubcategory(""); }}
             aria-pressed={category === ""}
             className={`shrink-0 rounded-full px-4 py-2 text-sm font-bold transition active:scale-95 ${category === "" ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}
           >
@@ -1419,7 +1421,7 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
             <button
               key={c.id}
               type="button"
-              onClick={() => setCategory(category === c.name ? "" : c.name)}
+              onClick={() => { setCategory(category === c.name ? "" : c.name); setSubcategory(""); }}
               className={`inline-flex shrink-0 items-center gap-2 rounded-full py-1.5 pl-1.5 pr-4 text-sm font-bold transition active:scale-95 ${category === c.name ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}
               aria-pressed={category === c.name}
             >
@@ -1428,10 +1430,43 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
             </button>
           ))}
         </DragRail>
+
+        {/* SUBCATEGORY RAIL — the chosen branch's own taxonomy, one
+            tap to narrow the marketplace to that specialty. */}
+        {category && (boot.data?.categories.find((c) => c.name === category)?.subcategories.length ?? 0) > 0 && (
+          <DragRail group label={t("explore.subcategory")} className="rail-chips mt-1 gap-2">
+            <button
+              type="button"
+              onClick={() => setSubcategory("")}
+              aria-pressed={subcategory === ""}
+              className={`shrink-0 rounded-full px-3.5 py-1.5 text-[13px] font-bold transition active:scale-95 ${subcategory === "" ? "bg-[var(--accent)] text-white shadow-[0_8px_18px_rgba(36,107,253,0.35)]" : "glass text-[var(--dim)]"}`}
+            >
+              {t("explore.allSub")}
+            </button>
+            {boot.data?.categories.find((c) => c.name === category)?.subcategories.map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => setSubcategory(subcategory === s ? "" : s)}
+                aria-pressed={subcategory === s}
+                className={`shrink-0 rounded-full px-3.5 py-1.5 text-[13px] font-bold transition active:scale-95 ${subcategory === s ? "bg-[var(--accent)] text-white shadow-[0_8px_18px_rgba(36,107,253,0.35)]" : "glass text-[var(--dim)]"}`}
+              >
+                {s}
+              </button>
+            ))}
+          </DragRail>
+        )}
       </div>
 
       {showFilters && (
         <div className="glass kyva-rise mt-2 grid gap-4 rounded-[26px] p-5 sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <label htmlFor="f-country" className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("explore.country")}</label>
+            <select id="f-country" {...FIELDS.searchProfessionals.country} value={country} onChange={(e) => setCountry(e.target.value)} className="mt-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]">
+              <option value="">{t("explore.allCountries")}</option>
+              {COUNTRIES.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </div>
           <div>
             <label htmlFor="f-location" className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("explore.location")}</label>
             <input id="f-location" {...FIELDS.searchProfessionals.location} value={location} onChange={(e) => setLocation(e.target.value)} placeholder={t("explore.locationPh")} className="mt-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
@@ -1550,6 +1585,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   const [recDetail, setRecDetail] = useState("4 sesiones al mes");
   const pickService = (id: number) => { setSelectedServiceId(id); setTierIndex(-1); setExtraSel([]); };
   const [booking, setBooking] = useState({ date: "", time: "10:00", durationMin: 60, modality: "remoto" as "presencial" | "remoto", note: "" });
+  const [bookingContractId, setBookingContractId] = useState(0);
 
   const book = useMutation({
     mutationFn: async () =>
@@ -1557,6 +1593,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
         clientId: shell.user!.id,
         professionalId: data.data!.profile.userId,
         profileId,
+        contractId: bookingContractId,
         date: booking.date,
         time: booking.time,
         durationMin: booking.durationMin,
@@ -1629,7 +1666,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   }
   if (data.error || !data.data) return <div className="mx-auto max-w-5xl px-4 py-10"><EmptyState title="Perfil no disponible" body="Este perfil ya no está publicado en KYVA." /></div>;
 
-  const { profile, services, reviews, serviceStats, viewerHasPaidContract } = data.data;
+  const { profile, services, reviews, serviceStats, viewerHasPaidContract, viewerPaidContracts } = data.data;
   const statsByService = new Map(serviceStats.map((s) => [s.serviceId, s]));
   const isOwn = shell.user?.id === profile.userId;
   // Direct chat door: unlocked only when the viewer already paid this
@@ -1817,7 +1854,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
             <h3 className="mt-8 text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("detail.practical")}</h3>
             <div className="mt-3 grid grid-cols-2 gap-3">
               {[
-                { Icon: MapPin, label: t("detail.location"), value: profile.location },
+                { Icon: MapPin, label: t("detail.location"), value: placeLabel(profile.location, profile.country) },
                 { Icon: Globe, label: t("detail.modality"), value: modalityLabel(profile.modality) },
                 { Icon: Award, label: t("detail.experience"), value: `${profile.yearsExperience} ${t("detail.yearsShort")}` },
                 { Icon: Zap, label: t("detail.availability"), value: `KYVA LIVE · ${live.label}` },
@@ -1832,6 +1869,25 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               ))}
             </div>
           </Reveal>
+
+          {(profile.officeAddress || profile.mapsUrl) && (
+            <Reveal>
+              <div className="glass lift mt-6 flex flex-wrap items-center gap-3.5 rounded-[20px] px-4 py-3.5">
+                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+                  <MapPin size={18} aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{shell.lang === "en" ? "Branch / office" : "Sucursal · Despacho"}</span>
+                  <span className="block truncate text-sm font-extrabold text-[var(--text)]" title={profile.officeAddress}>{profile.officeAddress || placeLabel(profile.location, profile.country)}</span>
+                </span>
+                {profile.mapsUrl && (
+                  <a href={profile.mapsUrl} target="_blank" rel="noopener noreferrer" className="shrink-0 rounded-full bg-[var(--accent)] px-4 py-2.5 text-[13px] font-extrabold text-white transition hover:opacity-90 active:scale-95">
+                    {t("chat.openMaps")}
+                  </a>
+                )}
+              </div>
+            </Reveal>
+          )}
 
           <Reveal>
             <h2 className="mt-10 text-lg font-extrabold text-[var(--text)]">{t("portfolio.title")}</h2>
@@ -1937,11 +1993,11 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                 {proStories.data!.stories.map((s, i) => {
                   const cover = s.thumbUrl || (s.mediaType === "image" ? s.mediaUrl : "") || categoryImage(s.category);
                   return (
-                    <Reveal key={s.id} delay={i * 60}>
+                    <Reveal key={s.id} delay={i * 60} className="min-w-0">
                       <button
                         type="button"
                         onClick={() => shell.go({ name: "story", storyId: s.id })}
-                        className="glass lift block w-full overflow-hidden rounded-[24px] text-left"
+                        className="glass lift block w-full min-w-0 overflow-hidden rounded-[24px] text-left"
                         aria-label={`Ver caso de éxito: ${s.title}`}
                       >
                         <span className="relative block">
@@ -1957,13 +2013,16 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                             </span>
                           )}
                         </span>
-                        <span className="block p-4">
-                          <span className="block truncate text-sm font-extrabold text-[var(--text)]">{s.title}</span>
-                          {s.resultText && <span className="mt-1 line-clamp-2 block text-[13px] font-semibold leading-snug text-[#14704f]">{s.resultText}</span>}
-                          <span className="mt-3 flex items-center gap-4 text-xs font-bold text-[var(--dim)]">
+                        <span className="block min-w-0 p-4">
+                          {/* The title WRAPS (never truncate): a nowrap
+                              title's min-content width was blowing the
+                              whole card past the phone's right edge. */}
+                          <span className="block break-words text-sm font-extrabold leading-snug text-[var(--text)]">{s.title}</span>
+                          {s.resultText && <span className="mt-1 line-clamp-2 block break-words text-[13px] font-semibold leading-snug text-[#14704f]">{s.resultText}</span>}
+                          <span className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs font-bold text-[var(--dim)]">
                             <span className="inline-flex items-center gap-1.5"><Eye size={14} className="text-[var(--accent)]" aria-hidden="true" /> {s.viewsCount} {t("stories.views")}</span>
                             <span className="inline-flex items-center gap-1.5"><Heart size={14} className="text-[var(--red)]" aria-hidden="true" /> {s.likesCount} {t("stories.likes")}</span>
-                            <span className="ml-auto font-extrabold text-[var(--accent)]">{t("stories.viewCase")}</span>
+                            <span className="ml-auto whitespace-nowrap font-extrabold text-[var(--accent)]">{t("stories.viewCase")}</span>
                           </span>
                         </span>
                       </button>
@@ -2229,6 +2288,47 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   }}
                 >
                   <p className="text-sm font-extrabold text-[var(--text)]">{t("booking.title")} · KYVA BOOKING</p>
+                  {viewerPaidContracts.length === 0 ? (
+                    <div className="mt-3 rounded-2xl bg-[var(--amber-soft)] px-4 py-3.5">
+                      <p className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+                        <Lock size={15} className="shrink-0 text-[var(--amber)]" aria-hidden="true" /> {t("agenda.lockedTitle")}
+                      </p>
+                      <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">{t("agenda.lockedBody")}</p>
+                    </div>
+                  ) : (
+                  <>
+                  {viewerPaidContracts.length > 1 ? (
+                    <div className="mt-3">
+                      <label htmlFor="bk-contract" className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("agenda.pickContract")}</label>
+                      <select id="bk-contract" value={bookingContractId} onChange={(e) => setBookingContractId(Number(e.target.value))} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm text-[var(--text)]">
+                        <option value={0}>{t("agenda.contract")}</option>
+                        {viewerPaidContracts.map((c) => <option key={c.id} value={c.id}>{c.title}</option>)}
+                      </select>
+                    </div>
+                  ) : (
+                    <p className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--green-soft)] px-3 py-1.5 text-xs font-extrabold text-[#14704f]">
+                      <BadgeCheck size={13} aria-hidden="true" /> {t("agenda.contract")}: {viewerPaidContracts[0]?.title}
+                    </p>
+                  )}
+                  <div className="mt-3 rounded-2xl bg-[var(--surface-2)] px-3.5 py-3">
+                    <p className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("agenda.daysTitle")}</p>
+                    {profile.weeklyHours.filter((d) => d.open).length === 0 ? (
+                      <p className="mt-1 text-[13px] font-semibold leading-relaxed text-[var(--dim)]">{t("agenda.noDays")}</p>
+                    ) : (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {[1, 2, 3, 4, 5, 6, 0].map((day) => {
+                          const d = profile.weeklyHours.find((x) => x.day === day);
+                          if (!d?.open) return null;
+                          const names = shell.lang === "en" ? ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] : ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+                          return (
+                            <span key={day} className="rounded-full bg-[var(--surface)] px-2.5 py-1 text-[11px] font-extrabold text-[var(--text)]">
+                              {names[day]} {d.from}–{d.to}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                   <div className="mt-3 grid grid-cols-2 gap-2.5 [&>*]:min-w-0">
                     <div>
                       <label htmlFor="bk-date" className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("booking.date")}</label>
@@ -2259,6 +2359,8 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   <button type="submit" disabled={book.isPending} className="mt-3.5 w-full rounded-full bg-[var(--accent)] py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50">
                     {t("booking.submit")}
                   </button>
+                  </>
+                  )}
                 </form>
               )}
 
@@ -2414,10 +2516,11 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
 export function RequestsBoard({ shell, initialCategory = "" }: { shell: Shell; initialCategory?: string }) {
   const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
   const [category, setCategory] = useState(initialCategory);
+  const [country, setCountry] = useState("");
   const [query, setQuery] = useState("");
   const list = useQuery({
-    queryKey: ["requests", { category, query }],
-    queryFn: () => api.listRequests({ category, query, modality: "" }),
+    queryKey: ["requests", { category, country, query }],
+    queryFn: () => api.listRequests({ category, country, query, modality: "" }),
   });
   return (
     <div className="mx-auto max-w-6xl px-4 pb-8 pt-6 sm:pt-8">
@@ -2440,6 +2543,13 @@ export function RequestsBoard({ shell, initialCategory = "" }: { shell: Shell; i
         <Search className="shrink-0 text-[var(--accent)]" size={20} aria-hidden="true" />
         <label htmlFor="req-search" className="sr-only">Buscar solicitudes</label>
         <input id="req-search" {...FIELDS.listRequests.query} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar solicitudes por palabra clave…" className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold text-[var(--text)] outline-none placeholder:font-medium placeholder:text-[var(--faint)]" />
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <label htmlFor="req-country" className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("explore.country")}</label>
+        <select id="req-country" {...FIELDS.listRequests.country} value={country} onChange={(e) => setCountry(e.target.value)} className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
+          <option value="">{t("explore.allCountries")}</option>
+          {COUNTRIES.map((c) => <option key={c} value={c}>{c}</option>)}
+        </select>
       </div>
       <DragRail group label="Filtrar por categoría" className="rail-chips mt-2 gap-2">
         <button type="button" onClick={() => setCategory("")} aria-pressed={category === ""} className={`shrink-0 rounded-full px-4 py-2 text-sm font-bold transition active:scale-95 ${category === "" ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "glass text-[var(--dim)]"}`}>Todas</button>

@@ -96,6 +96,11 @@ export const categories = sqliteTable("categories", {
   slug: text("slug").notNull().unique(),
   blurb: text("blurb").notNull().default(""),
   icon: text("icon").notNull().default("briefcase"),
+  // Subcategory taxonomy of the branch, stored as a JSON array of
+  // names (e.g. ["Derecho familiar", "Divorcio", …]). Feeds the
+  // Explore subcategory filter, the profile specialty suggestions
+  // and the publish-request specialty picker. Empty = none defined.
+  subcategories: text("subcategories").notNull().default(""),
 });
 
 export const profiles = sqliteTable("profiles", {
@@ -109,6 +114,23 @@ export const profiles = sqliteTable("profiles", {
   specialties: text("specialties").notNull().default(""), // comma separated
   bio: text("bio").notNull().default(""),
   location: text("location").notNull().default(""),
+  // Country the professional works from (free text from the shared
+  // country list, default México). KYVA is international: profiles
+  // and requests from any country are searchable and filterable.
+  country: text("country").notNull().default("México"),
+  // Physical branch / office (sucursal, despacho, consultorio) the
+  // professional can share in KYVA CONNECT: its street address and
+  // its Google Maps link. Both empty when they work without a
+  // physical office — then they can still share a Maps link or their
+  // live position from the chat itself.
+  officeAddress: text("office_address").notNull().default(""),
+  mapsUrl: text("maps_url").notNull().default(""),
+  // KYVA AGENDA availability: the days and hours this professional
+  // accepts appointments, as JSON [{day 0-6 (0 = Sunday), open, from,
+  // to}]. Empty = no schedule published (appointments are not
+  // day-restricted). The professional edits it anytime and bookings
+  // validate against the live value.
+  weeklyHours: text("weekly_hours").notNull().default(""),
   modality: text("modality", { enum: ["presencial", "remoto", "ambos"] })
     .notNull()
     .default("ambos"),
@@ -189,6 +211,10 @@ export const requests = sqliteTable("requests", {
   description: text("description").notNull().default(""),
   budget: integer("budget").notNull().default(0), // MXN, 0 = a cotizar
   location: text("location").notNull().default(""),
+  // Country the request is published from (default México); the
+  // requests board filters by it so demand from anywhere in the
+  // world is findable.
+  country: text("country").notNull().default("México"),
   modality: text("modality", { enum: ["presencial", "remoto", "ambos"] })
     .notNull()
     .default("ambos"),
@@ -258,8 +284,11 @@ export const messages = sqliteTable("messages", {
   // voice note (audio blob below; the body holds the E2EE-encrypted
   // LIVE transcript the sender's device produced while recording —
   // empty when the browser could not transcribe — and `payload` JSON
-  // carries the clip's duration in seconds).
-  kind: text("kind", { enum: ["text", "image", "service", "charge", "call", "voice"] })
+  // carries the clip's duration in seconds) or a shared location
+  // (payload JSON carries the place label, its address and the
+  // Google Maps URL — the provider's sucursal/despacho link or a
+  // live position — while the body holds the E2EE-encrypted label).
+  kind: text("kind", { enum: ["text", "image", "service", "charge", "call", "voice", "location"] })
     .notNull()
     .default("text"),
   imageBlobKey: text("image_blob_key").notNull().default(""),
@@ -587,6 +616,23 @@ export const bookings = sqliteTable("bookings", {
     .references(() => users.id),
   profileId: integer("profile_id").references(() => profiles.id),
   serviceId: integer("service_id").references(() => services.id),
+  // The PAID contract (asesoría/contratación) this appointment belongs
+  // to. KYVA AGENDA only unlocks with a confirmed payment between the
+  // pair: createBooking resolves and stores the contract here, so the
+  // agenda is always traceable to the asesoría that was paid for.
+  contractId: integer("contract_id").references(() => contracts.id),
+  // When the 24 h reminder was delivered to both parties (in-app +
+  // Web Push via notify). Null until sent; stamped once, so nobody
+  // is reminded twice about the same appointment.
+  reminderSentAt: integer("reminder_sent_at", { mode: "timestamp_ms" }),
+  // Cancellation ledger (owner rule): cancelling an appointment
+  // costs the canceller $100 MXN — $80 go to the other party and
+  // $20 to KYVA — settled through KYVA WALLET at cancel time and
+  // recorded here so the split is always auditable.
+  cancelledBy: integer("cancelled_by"),
+  cancelFeeMxn: integer("cancel_fee_mxn").notNull().default(0),
+  cancelFeeOtherMxn: integer("cancel_fee_other_mxn").notNull().default(0),
+  cancelFeePlatformMxn: integer("cancel_fee_platform_mxn").notNull().default(0),
   date: text("date").notNull().default(""), // YYYY-MM-DD, event-local
   time: text("time").notNull().default(""), // HH:MM, event-local
   durationMin: integer("duration_min").notNull().default(60),

@@ -299,8 +299,10 @@ function StorySlide({
         </span>
       </div>
 
-      {/* Bottom info block */}
-      <div className="absolute inset-x-0 bottom-0 p-4 pr-24 text-white">
+      {/* Bottom info block — on phones it reserves the bottom
+          menu's height (pb-24) so the caption and the Ver caso
+          button never hide under the now-always-visible nav bar. */}
+      <div className="absolute inset-x-0 bottom-0 p-4 pb-24 pr-24 text-white lg:pb-4">
         <p className="flex flex-wrap items-center gap-2 text-sm font-extrabold">
           {story.businessName || story.providerName}
           {story.credentialsReviewed && (
@@ -697,7 +699,7 @@ export function StoryDetail({ shell, storyId }: { shell: Shell; storyId: number 
 
   const cover = story.thumbUrl || (story.mediaType === "image" ? story.mediaUrl : "") || categoryImage(story.category);
   return (
-    <div className="mx-auto max-w-3xl px-4 py-4 sm:py-6">
+    <div className="mx-auto max-w-3xl px-4 pb-24 pt-4 sm:pt-6 lg:pb-8">
       {backBtn}
       {notice && (
         <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--text)]" role="status">{notice}</p>

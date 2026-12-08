@@ -122,7 +122,19 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0028_live_site_editor_super_admin_content_overrides.sql",
     "sha256": "57fd068760dea04e9744ff8f10de47a70cc59a018c5a7f6980a3fc85b7aa453d"
+  },
+  {
+    "name": "0029_countries_office_location_subcategories_chat_location.sql",
+    "sha256": "59ed03dd6dfbeba09fad754cbb542c6465b72885ae9220b2a7425bd35144952c"
+  },
+  {
+    "name": "0030_booking_contract_link_and_reminder.sql",
+    "sha256": "c44b8b7cba1ff47b0a11f50d5e014242a5cfebd8ca56eb7f473c1af82cf3c4d0"
+  },
+  {
+    "name": "0031_provider_weekly_hours_and_booking_cancellation_fee.sql",
+    "sha256": "82ca8fc1924fce92abebfbfd786ef65d8a70fe15e2fc12908df7f708cfd509e8"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 28;
+export const EXPECTED_MIGRATION_COUNT: number = 31;

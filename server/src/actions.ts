@@ -1818,6 +1818,106 @@ async function pairHasPaidContract(db: Db, clientId: number, professionalId: num
   return pays.length > 0;
 }
 
+// ---------- KYVA AGENDA helpers ----------
+
+// Cancellation fee (owner rule): whoever cancels an appointment
+// pays $100 MXN — $80 go to the other party, $20 to KYVA — settled
+// through KYVA WALLET at cancel time and recorded on the booking.
+const BOOKING_CANCEL_FEE_MXN = 100;
+const BOOKING_CANCEL_FEE_OTHER_MXN = 80;
+const BOOKING_CANCEL_FEE_PLATFORM_MXN = 20;
+
+/**
+ * The pair's contracts that carry a CONFIRMED service payment
+ * (newest first), excluding refunded/cancelled ones. This is the
+ * agenda's key: an appointment can only exist on top of one of
+ * these — "ya pagaron la asesoría" is a database fact, not a flag.
+ */
+async function paidContractsBetween(db: Db, clientId: number, professionalId: number): Promise<ContractRow[]> {
+  const contracts = await db
+    .select()
+    .from(schema.contracts)
+    .where(and(eq(schema.contracts.clientId, clientId), eq(schema.contracts.professionalId, professionalId)))
+    .orderBy(desc(schema.contracts.id));
+  const alive = contracts.filter((c) => c.status !== "refunded" && c.status !== "cancelled");
+  if (alive.length === 0) return [];
+  const pays = await db
+    .select({ contractId: schema.payments.contractId })
+    .from(schema.payments)
+    .where(
+      and(
+        inArray(schema.payments.contractId, alive.map((c) => c.id)),
+        eq(schema.payments.userId, clientId),
+        eq(schema.payments.counterpartyId, professionalId),
+        eq(schema.payments.kind, "service"),
+        eq(schema.payments.status, "confirmed_test"),
+      ),
+    );
+  const paidIds = new Set(pays.map((p) => p.contractId));
+  return alive.filter((c) => paidIds.has(c.id));
+}
+
+function timeToMin(t: string): number {
+  const [h = 0, m = 0] = t.split(":").map(Number);
+  return h * 60 + m;
+}
+
+/**
+ * The instant an appointment starts, in epoch ms. Booking date/time
+ * are wall-clock in Mexico City time; Mexico has kept CST (UTC-6)
+ * year-round since 2022, so the conversion is a fixed offset.
+ */
+function bookingInstantMs(date: string, time: string): number {
+  const [y = 1970, mo = 1, d = 1] = date.split("-").map(Number);
+  return Date.UTC(y, mo - 1, d, 0, timeToMin(time)) + 6 * 3600_000;
+}
+
+/** Appointments are future-only: a slot at or before now is rejected. */
+function assertBookingFuture(date: string, time: string): void {
+  if (bookingInstantMs(date, time) <= Date.now()) {
+    throw new Error("Elige una fecha y hora futuras para la cita: ese momento ya pasó.");
+  }
+}
+
+const WEEKDAY_ES = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+
+/**
+ * Slot validation against the professional's live agenda: their
+ * published available days/hours (when they set a schedule) and no
+ * overlap with any other active appointment that day. Runs at
+ * creation and at every reschedule, so the agenda can never double-
+ * book a professional.
+ */
+async function assertBookingSlot(db: Db, professionalId: number, date: string, time: string, durationMin: number, excludeBookingId: number): Promise<void> {
+  const startMin = timeToMin(time);
+  const endMin = startMin + durationMin;
+  const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, professionalId)).limit(1))[0];
+  const hours = prof ? parseWeeklyHours(prof.weeklyHours) : [];
+  if (hours.length > 0) {
+    const weekday = new Date(`${date}T12:00:00Z`).getUTCDay();
+    const day = hours.find((h) => h.day === weekday);
+    if (!day || !day.open) {
+      throw new Error(`El profesional no atiende los ${WEEKDAY_ES[weekday] ?? "ese día"}: elige uno de sus días disponibles.`);
+    }
+    if (startMin < timeToMin(day.from) || endMin > timeToMin(day.to)) {
+      throw new Error(`Ese horario está fuera de su horario de atención (${day.from}–${day.to}): ajusta la hora de la cita.`);
+    }
+  }
+  const sameDay = await db
+    .select()
+    .from(schema.bookings)
+    .where(and(eq(schema.bookings.professionalId, professionalId), eq(schema.bookings.date, date)));
+  for (const b of sameDay) {
+    if (b.id === excludeBookingId) continue;
+    if (b.status !== "pending" && b.status !== "confirmed" && b.status !== "rescheduled") continue;
+    const oStart = timeToMin(b.time);
+    const oEnd = oStart + b.durationMin;
+    if (startMin < oEnd && oStart < endMin) {
+      throw new Error(`El profesional ya tiene una cita ese día a las ${b.time} (${b.durationMin} min): elige otro horario.`);
+    }
+  }
+}
+
 type ChatAccessReason = "contract" | "proposal" | "purchase" | "membership" | "purchase_required" | "plan_required";
 type ChatAccess = { canSend: boolean; reason: ChatAccessReason; needsPlan: string };
 
@@ -2074,6 +2174,10 @@ const profileShape = z.object({
   specialties: z.array(z.string()),
   bio: z.string(),
   location: z.string(),
+  country: z.string(),
+  officeAddress: z.string(),
+  mapsUrl: z.string(),
+  weeklyHours: z.array(z.object({ day: z.number(), open: z.boolean(), from: z.string(), to: z.string() })),
   modality: z.string(),
   priceFrom: z.number(),
   yearsExperience: z.number(),
@@ -2190,6 +2294,10 @@ async function toProfile(db: Db, p: ProfileRow, ctx?: Ctx) {
     specialties: p.specialties ? p.specialties.split(",").map((s) => s.trim()).filter(Boolean) : [],
     bio: p.bio,
     location: p.location,
+    country: p.country,
+    officeAddress: p.officeAddress,
+    mapsUrl: p.mapsUrl,
+    weeklyHours: parseWeeklyHours(p.weeklyHours),
     modality: p.modality,
     priceFrom: p.priceFrom,
     yearsExperience: p.yearsExperience,
@@ -2217,22 +2325,47 @@ async function toProfile(db: Db, p: ProfileRow, ctx?: Ctx) {
 
 // ---------- seed: taxonomy + starter catalog (seeded once) ----------
 
-const CATEGORIES: Array<[string, string, string, string]> = [
-  ["Legal", "legal", "Abogados y asesoría jurídica", "scale"],
-  ["Salud y psicología", "salud-psicologia", "Psicólogos, médicos y terapeutas", "heart"],
-  ["Diseño", "diseno", "Diseño gráfico, UX/UI y branding", "pen"],
-  ["Tecnología", "tecnologia", "Desarrollo web, apps y soporte técnico", "code"],
-  ["Hogar y construcción", "hogar-construccion", "Remodelaciones, arquitectura y oficios", "home"],
-  ["Oficios técnicos", "oficios", "Electricistas, plomeros, mecánicos y técnicos", "wrench"],
-  ["Finanzas y contabilidad", "finanzas", "Contadores, fiscalistas y asesores", "calculator"],
-  ["Marketing", "marketing", "Agencias, publicidad y redes sociales", "megaphone"],
-  ["Fotografía y video", "fotografia-video", "Fotógrafos y productores audiovisuales", "camera"],
-  ["Educación", "educacion", "Profesores, tutores y cursos", "book"],
-  ["Eventos", "eventos", "Organización y servicios para eventos", "party"],
-  ["Limpieza", "limpieza", "Servicios de limpieza profesional", "sparkles"],
-  ["Transporte", "transporte", "Mudanzas, fletes y transporte", "truck"],
-  ["Consultoría", "consultoria", "Consultores de negocio y estrategia", "compass"],
-  ["Belleza y bienestar", "belleza", "Estilismo, spa y cuidado personal", "flower"],
+// The full KYVA taxonomy: every branch where an asesoría or a
+// contract can exist, each with its subcategory list. Subcategories
+// feed the Explore filter, the profile specialty suggestions and
+// the publish-request specialty picker. The seed is per-slug
+// insert-missing (plus a subcategory backfill), so categories added
+// here reach databases that were seeded with an earlier, shorter
+// list — the catalog grows without ever duplicating or renaming a
+// category a profile already uses.
+const CATEGORIES: Array<[string, string, string, string, string[]]> = [
+  ["Legal", "legal", "Abogados y asesoría jurídica", "scale", ["Derecho familiar", "Divorcio y pensión alimenticia", "Contratos", "Derecho laboral", "Derecho mercantil", "Arrendamiento e inmobiliario", "Derecho penal", "Trámites y notaría", "Propiedad intelectual", "Migración"]],
+  ["Salud y psicología", "salud-psicologia", "Psicólogos, médicos y terapeutas", "heart", ["Ansiedad", "Depresión", "Terapia de pareja", "Psicología infantil", "Terapia familiar", "Medicina general", "Nutrición", "Fisioterapia", "Psiquiatría", "Adicciones"]],
+  ["Diseño", "diseno", "Diseño gráfico, UX/UI y branding", "pen", ["Identidad visual y branding", "Diseño UX/UI", "Diseño editorial", "Ilustración", "Diseño web", "Motion graphics", "Diseño de empaques", "Presentaciones"]],
+  ["Tecnología", "tecnologia", "Desarrollo web, apps y soporte técnico", "code", ["Desarrollo web", "Aplicaciones móviles", "Tiendas en línea", "Soporte técnico", "Redes y servidores", "Ciberseguridad", "Automatización", "Bases de datos"]],
+  ["Hogar y construcción", "hogar-construccion", "Remodelaciones, arquitectura y oficios", "home", ["Remodelaciones", "Arquitectura", "Interiorismo", "Albañilería", "Carpintería", "Herrería", "Pintura", "Impermeabilización"]],
+  ["Oficios técnicos", "oficios", "Electricistas, plomeros, mecánicos y técnicos", "wrench", ["Electricidad", "Plomería", "Mecánica", "Clima y refrigeración", "Cerrajería", "Electrodomésticos", "Instalaciones de gas", "Soldadura"]],
+  ["Finanzas y contabilidad", "finanzas", "Contadores, fiscalistas y asesores", "calculator", ["Impuestos y SAT", "Nómina", "Facturación CFDI", "Auditoría", "Asesoría financiera", "Crédito y financiamiento", "Seguros", "Contabilidad de negocios"]],
+  ["Marketing", "marketing", "Agencias, publicidad y redes sociales", "megaphone", ["Redes sociales", "Publicidad digital", "SEO y contenidos", "Estrategia de marca", "Email marketing", "Producción publicitaria", "Relaciones públicas", "Investigación de mercado"]],
+  ["Fotografía y video", "fotografia-video", "Fotógrafos y productores audiovisuales", "camera", ["Eventos sociales", "Retrato corporativo", "Producto y e-commerce", "Video comercial", "Bodas", "Dron", "Edición de video", "Streaming y OBS"]],
+  ["Educación", "educacion", "Profesores, tutores y cursos", "book", ["Matemáticas", "Idiomas", "Música", "Programación", "Regularización escolar", "Preparación de exámenes", "Cursos y talleres", "Tesis y trabajos académicos"]],
+  ["Eventos", "eventos", "Organización y servicios para eventos", "party", ["Bodas", "Eventos corporativos", "Banquetes y catering", "Música y DJ", "Decoración", "Renta de mobiliario", "Coordinación", "Producción de eventos"]],
+  ["Limpieza", "limpieza", "Servicios de limpieza profesional", "sparkles", ["Limpieza de hogares", "Limpieza de oficinas", "Post-construcción", "Tapicería y alfombras", "Vidrios y fachadas", "Desinfección"]],
+  ["Transporte", "transporte", "Mudanzas, fletes y transporte", "truck", ["Mudanzas", "Fletes", "Mensajería", "Transporte privado", "Renta de vehículos", "Logística"]],
+  ["Consultoría", "consultoria", "Consultores de negocio y estrategia", "compass", ["Estrategia de negocio", "Operaciones", "Ventas", "Transformación digital", "Franquicias", "Comercio exterior", "Calidad y procesos"]],
+  ["Belleza y bienestar", "belleza", "Estilismo, spa y cuidado personal", "flower", ["Estilismo y barbería", "Maquillaje", "Uñas", "Spa y masajes", "Cuidado de la piel", "Tatuajes y piercings"]],
+  ["Ingeniería", "ingenieria", "Ingenieros civiles, industriales y de software", "hardhat", ["Ingeniería civil", "Ingeniería industrial", "Ingeniería eléctrica", "Topografía", "Estructuras", "Ingeniería de software", "Energías renovables", "Peritajes"]],
+  ["Bienes raíces", "bienes-raices", "Agentes, avalúos y administración de inmuebles", "building", ["Compraventa", "Rentas", "Avalúos", "Administración de inmuebles", "Asesoría hipotecaria", "Desarrollo inmobiliario"]],
+  ["Mascotas", "mascotas", "Veterinaria, estética y cuidado de mascotas", "paw", ["Veterinaria", "Estética canina", "Paseos y cuidado", "Adiestramiento", "Hospedaje", "Nutrición animal"]],
+  ["Deportes y fitness", "deportes-fitness", "Entrenadores, yoga y nutrición deportiva", "dumbbell", ["Entrenamiento personal", "Yoga", "Nutrición deportiva", "Clases grupales", "Rehabilitación física", "Artes marciales"]],
+  ["Música y entretenimiento", "musica-entretenimiento", "Clases de música, producción y shows", "music", ["Clases de música", "Producción musical", "DJ y sonido", "Animación", "Magia y shows", "Renta de equipo de audio"]],
+  ["Idiomas y traducción", "idiomas-traduccion", "Traductores e intérpretes certificados", "languages", ["Traducción de documentos", "Interpretación", "Clases de inglés", "Traducción jurada", "Localización", "Subtitulado"]],
+  ["Escritura y contenido", "escritura-contenido", "Redactores, correctores y guionistas", "penline", ["Redacción", "Corrección de estilo", "Copywriting", "Guiones", "Contenido para redes", "Edición de libros"]],
+  ["Gastronomía", "gastronomia", "Chefs, catering y repostería", "utensils", ["Chef privado", "Catering", "Repostería", "Cursos de cocina", "Menús y consultoría culinaria", "Food trucks"]],
+  ["Cuidado de personas", "cuidado-personas", "Niñeras, enfermería y cuidado de adultos mayores", "heartshake", ["Niñeras", "Cuidado de adultos mayores", "Enfermería a domicilio", "Acompañamiento", "Cuidado postoperatorio"]],
+  ["Automotriz", "automotriz", "Talleres, hojalatería y auxilio vial", "car", ["Mecánica general", "Hojalatería y pintura", "Diagnóstico eléctrico", "Llantas y suspensión", "Detallado", "Grúas y auxilio vial"]],
+  ["Jardinería y exteriores", "jardineria-exteriores", "Jardineros, paisajismo y riego", "leaf", ["Diseño de jardines", "Mantenimiento", "Poda de árboles", "Sistemas de riego", "Paisajismo", "Fumigación"]],
+  ["Seguridad", "seguridad", "Vigilancia, alarmas y seguridad para eventos", "shield", ["Vigilancia", "Alarmas y CCTV", "Seguridad privada", "Control de accesos", "Seguridad para eventos"]],
+  ["Moda y confección", "moda-confeccion", "Sastres, diseñadores de moda y confección", "shirt", ["Confección a medida", "Sastrería", "Diseño de moda", "Arreglos y ajustes", "Bordado", "Renta de vestuario"]],
+  ["Arte y artesanías", "arte-artesanias", "Artistas, artesanos y restauradores", "palette", ["Pintura y murales", "Escultura", "Artesanías", "Restauración de arte", "Grabado", "Cerámica"]],
+  ["Recursos humanos", "recursos-humanos", "Reclutamiento, capacitación y clima laboral", "users", ["Reclutamiento", "Capacitación", "Clima laboral", "Headhunting", "Evaluación de personal", "Outplacement"]],
+  ["Agricultura y campo", "agricultura-campo", "Asesoría agrícola, ganadería y maquinaria", "sprout", ["Asesoría agrícola", "Riego tecnificado", "Ganadería", "Maquinaria agrícola", "Certificaciones", "Huertos y cultivo"]],
+  ["Gaming y streaming", "gaming-streaming", "Producción de streams, OBS y esports", "gamepad", ["Configuración de OBS", "Overlays y alertas", "Producción de streams", "Edición de clips", "Coaching de esports", "Diseño para streamers"]],
 ];
 
 // ---------- seed health record (admin-visible diagnostics) ----------
@@ -2301,10 +2434,19 @@ async function seedCatalog(db: Db) {
   // cold serverless function timing out against the remote database,
   // a transient network error — therefore HEALS on the next call
   // instead of bricking the catalog forever behind an early return.
-  const existingCats = await db.select().from(schema.categories).limit(1);
-  if (existingCats.length === 0) {
-    for (const [name, slug, blurb, icon] of CATEGORIES) {
-      await db.insert(schema.categories).values({ name, slug, blurb, icon });
+  // Per-slug insert-missing: a database seeded with an earlier,
+  // shorter taxonomy gains the new categories on the next seed run
+  // (and existing rows gain their subcategory list) without ever
+  // duplicating a slug or renaming a category in use.
+  const existingCats = await db.select().from(schema.categories);
+  const catBySlug = new Map(existingCats.map((c) => [c.slug, c]));
+  for (const [name, slug, blurb, icon, subs] of CATEGORIES) {
+    const subJson = JSON.stringify(subs);
+    const row = catBySlug.get(slug);
+    if (!row) {
+      await db.insert(schema.categories).values({ name, slug, blurb, icon, subcategories: subJson });
+    } else if (!row.subcategories) {
+      await db.update(schema.categories).set({ subcategories: subJson }).where(eq(schema.categories.id, row.id));
     }
   }
   // EVERY seeded account (starter catalog, showcase profiles and the
@@ -2736,9 +2878,68 @@ const categoryShape = z.object({
   slug: z.string(),
   blurb: z.string(),
   icon: z.string(),
+  subcategories: z.array(z.string()),
   professionalCount: z.number(),
   requestCount: z.number(),
 });
+
+/** Parses a category's stored subcategory JSON; corrupt or legacy
+ * values degrade to an empty list instead of breaking reads. */
+function parseSubcategories(raw: string): string[] {
+  try {
+    const v = JSON.parse(raw || "[]") as unknown;
+    if (!Array.isArray(v)) return [];
+    return v.filter((s): s is string => typeof s === "string" && s.trim() !== "").slice(0, 16);
+  } catch {
+    return [];
+  }
+}
+
+type WeeklyHour = { day: number; open: boolean; from: string; to: string };
+
+/** Parses a profile's stored KYVA AGENDA weekly-hours JSON into a
+ * clean 7-day list (day 0 = Sunday … 6 = Saturday). Empty/corrupt =
+ * no schedule published. */
+function parseWeeklyHours(raw: string): WeeklyHour[] {
+  try {
+    const v = JSON.parse(raw || "[]") as unknown;
+    if (!Array.isArray(v)) return [];
+    const out: WeeklyHour[] = [];
+    for (const e of v) {
+      if (!e || typeof e !== "object") continue;
+      const r = e as Record<string, unknown>;
+      const day = typeof r.day === "number" ? r.day : -1;
+      if (day < 0 || day > 6) continue;
+      const from = typeof r.from === "string" && /^\d{2}:\d{2}$/.test(r.from) ? r.from : "09:00";
+      const to = typeof r.to === "string" && /^\d{2}:\d{2}$/.test(r.to) ? r.to : "18:00";
+      out.push({ day, open: r.open === true, from, to });
+    }
+    return out.sort((a, b) => a.day - b.day);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * True when a URL is a Google Maps link a location card may carry:
+ * an https URL on google.com/maps, maps.google.com,
+ * maps.app.goo.gl or goo.gl/maps. Anything else is rejected, so a
+ * location card can never become a phishing shortcut.
+ */
+function isGoogleMapsUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase();
+    if (host === "maps.app.goo.gl") return true;
+    if (host === "goo.gl") return u.pathname.startsWith("/maps");
+    if (host === "maps.google.com") return true;
+    if (host === "www.google.com" || host === "google.com") return u.pathname.startsWith("/maps");
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 const tierShape = z.object({
   name: z.string().trim().min(1).max(60),
@@ -2888,6 +3089,7 @@ const requestShape = z.object({
   description: z.string(),
   budget: z.number(),
   location: z.string(),
+  country: z.string(),
   modality: z.string(),
   urgency: z.string(),
   desiredDate: z.string(),
@@ -2911,6 +3113,7 @@ async function toRequest(db: Db, r: RequestRow) {
     description: r.description,
     budget: r.budget,
     location: r.location,
+    country: r.country,
     modality: r.modality,
     urgency: r.urgency,
     desiredDate: r.desiredDate,
@@ -3353,6 +3556,7 @@ export const Actions = {
           slug: c.slug,
           blurb: c.blurb,
           icon: c.icon,
+          subcategories: parseSubcategories(c.subcategories),
           professionalCount: allProfiles.filter((p) => p.category === c.name).length,
           requestCount: openReqs.filter((r) => r.category === c.name).length,
         })),
@@ -4064,6 +4268,11 @@ export const Actions = {
       specialties: z.string().trim().max(300),
       bio: z.string().trim().max(1200),
       location: z.string().trim().max(120),
+      country: z.string().trim().max(60).default("México"),
+      // Sucursal / despacho / consultorio: street address plus its
+      // Google Maps link, shareable from the profile and the chat.
+      officeAddress: z.string().trim().max(200).default(""),
+      mapsUrl: z.string().trim().max(500).default(""),
       modality: z.enum(["presencial", "remoto", "ambos"]),
       priceFrom: z.number().int().min(0).max(10000000),
       yearsExperience: z.number().int().min(0).max(70),
@@ -4082,6 +4291,9 @@ export const Actions = {
       if (ownerRows[0]?.accountType === "company" && !args.businessName.trim()) {
         throw new Error("Las cuentas de empresa deben indicar el nombre de la empresa: es el nombre que verán los clientes en el marketplace.");
       }
+      if (args.mapsUrl && !isGoogleMapsUrl(args.mapsUrl)) {
+        throw new Error("El enlace de ubicación debe ser un enlace de Google Maps (google.com/maps, maps.app.goo.gl…).");
+      }
       const values = {
         businessName: args.businessName,
         headline: args.headline,
@@ -4089,6 +4301,9 @@ export const Actions = {
         specialties: args.specialties,
         bio: args.bio,
         location: args.location,
+        country: args.country.trim() || "México",
+        officeAddress: args.officeAddress,
+        mapsUrl: args.mapsUrl,
         modality: args.modality,
         priceFrom: args.priceFrom,
         yearsExperience: args.yearsExperience,
@@ -4404,6 +4619,8 @@ export const Actions = {
     request: z.object({
       query: z.string().trim().max(120).default(""),
       category: z.string().trim().max(60).default(""),
+      subcategory: z.string().trim().max(80).default(""),
+      country: z.string().trim().max(60).default(""),
       location: z.string().trim().max(120).default(""),
       modality: z.enum(["", "presencial", "remoto", "ambos"]).default(""),
       maxPrice: z.number().int().min(0).max(10000000).default(0),
@@ -4424,13 +4641,20 @@ export const Actions = {
       const nameOfUser = new Map(userRows.map((u) => [u.id, u.name]));
       const q = args.query.trim();
       const loc = normalizeText(args.location);
+      const ctry = normalizeText(args.country);
       const filtered = rows.filter((p) => {
         if (args.category && p.category !== args.category) return false;
+        // País: KYVA es internacional — un profesional de cualquier
+        // país se encuentra filtrando por el suyo; sin filtro, todos.
+        if (ctry && normalizeText(p.country) !== ctry) return false;
+        // Subcategoría: coincide contra las especialidades y el
+        // titular del perfil (el vocabulario de la taxonomía).
+        if (args.subcategory && !textMatches(`${p.specialties} ${p.headline} ${p.businessName}`, args.subcategory)) return false;
         if (args.modality && p.modality !== args.modality && p.modality !== "ambos") return false;
         if (args.maxPrice > 0 && p.priceFrom > args.maxPrice) return false;
         if (args.availableOnly && p.availabilityStatus !== "disponible") return false;
         if (args.verifiedOnly && !p.identityVerified) return false;
-        if (loc && !normalizeText(p.location).includes(loc)) return false;
+        if (loc && !normalizeText(p.location).includes(loc) && !normalizeText(p.country).includes(loc)) return false;
         if (q) {
           const hay = `${nameOfUser.get(p.userId) ?? ""} ${p.businessName} ${p.headline} ${p.category} ${p.specialties} ${p.location}`;
           if (!textMatches(hay, q)) return false;
@@ -4465,6 +4689,11 @@ export const Actions = {
       // anonymous or new viewers) means the profile's message door
       // shows the buy-first panel instead of opening a chat.
       viewerHasPaidContract: z.boolean(),
+      // The viewer's own PAID contracts with this professional
+      // (newest first): KYVA AGENDA binds each appointment to one of
+      // these, so the booking form offers exactly the asesorías the
+      // client already paid for. Empty for anonymous viewers.
+      viewerPaidContracts: z.array(z.object({ id: z.number(), title: z.string() })),
       reviews: z.array(
         z.object({
           id: z.number(),
@@ -4546,6 +4775,10 @@ export const Actions = {
         args.viewerId > 0 && args.viewerId !== p.userId
           ? await pairHasPaidContract(db, args.viewerId, p.userId)
           : false;
+      const viewerPaidContracts =
+        args.viewerId > 0 && args.viewerId !== p.userId
+          ? (await paidContractsBetween(db, args.viewerId, p.userId)).map((c) => ({ id: c.id, title: c.title }))
+          : [];
       return {
         profile,
         services: svcs.map(toService),
@@ -4553,6 +4786,7 @@ export const Actions = {
         serviceStats,
         isFavorite,
         viewerHasPaidContract,
+        viewerPaidContracts,
       };
     },
   }),
@@ -4706,6 +4940,7 @@ export const Actions = {
       description: z.string().trim().min(20).max(2000),
       budget: z.number().int().min(0).max(100000000).default(0),
       location: z.string().trim().max(120).default(""),
+      country: z.string().trim().max(60).default("México"),
       modality: z.enum(["presencial", "remoto", "ambos"]).default("ambos"),
       urgency: z.enum(["baja", "media", "alta"]).default("media"),
       desiredDate: z.string().trim().max(20).default(""),
@@ -4725,6 +4960,7 @@ export const Actions = {
           description: args.description,
           budget: args.budget,
           location: args.location,
+          country: args.country.trim() || "México",
           modality: args.modality,
           urgency: args.urgency,
           desiredDate: args.desiredDate,
@@ -4747,9 +4983,10 @@ export const Actions = {
   }),
 
   listRequests: defineAction({
-    description: "Lists open marketplace requests, optionally filtered by category, text or modality (opportunities for professionals).",
+    description: "Lists open marketplace requests, optionally filtered by category, country, text or modality (opportunities for professionals).",
     request: z.object({
       category: z.string().trim().max(60).default(""),
+      country: z.string().trim().max(60).default(""),
       query: z.string().trim().max(120).default(""),
       modality: z.enum(["", "presencial", "remoto", "ambos"]).default(""),
     }),
@@ -4763,10 +5000,12 @@ export const Actions = {
         .where(eq(schema.requests.status, "open"))
         .orderBy(desc(schema.requests.id));
       const q = args.query.trim();
+      const ctry = normalizeText(args.country);
       const filtered = rows.filter((r) => {
         if (args.category && r.category !== args.category) return false;
+        if (ctry && normalizeText(r.country) !== ctry) return false;
         if (args.modality && r.modality !== args.modality && r.modality !== "ambos") return false;
-        if (q && !textMatches(`${r.title} ${r.description} ${r.specialty} ${r.location}`, q)) return false;
+        if (q && !textMatches(`${r.title} ${r.description} ${r.specialty} ${r.location} ${r.country}`, q)) return false;
         return true;
       });
       return { requests: await Promise.all(filtered.map((r) => toRequest(db, r))) };
@@ -5168,8 +5407,8 @@ export const Actions = {
           // from the body: the preview shows "Llamada / Videollamada"
           // or "Mensaje de voz" instead of the encrypted label's
           // (or the encrypted transcript's) lock placeholder.
-          lastMessage: last && last.kind !== "call" && last.kind !== "voice" && !last.body.startsWith("e2ee1:") ? last.body : "",
-          lastEncrypted: !!last && last.kind !== "call" && last.kind !== "voice" && last.body.startsWith("e2ee1:"),
+          lastMessage: last && last.kind !== "call" && last.kind !== "voice" && last.kind !== "location" && !last.body.startsWith("e2ee1:") ? last.body : "",
+          lastEncrypted: !!last && last.kind !== "call" && last.kind !== "voice" && last.kind !== "location" && last.body.startsWith("e2ee1:"),
           lastKind: last?.kind ?? "text",
           lastAt: (last?.createdAt ?? c.createdAt).toISOString(),
           unread: msgs.filter((m) => m.senderId !== args.userId && m.readAt === null).length,
@@ -5228,6 +5467,12 @@ export const Actions = {
           callOutcome: z.string(),
           callDurationSec: z.number(),
           conferenceId: z.number(),
+          // Location-card metadata (kind "location"): the place
+          // label, its address and the Google Maps URL, from the
+          // payload; the body stays the E2EE-encrypted label.
+          locationLabel: z.string(),
+          locationAddress: z.string(),
+          locationMapsUrl: z.string(),
         }),
       ),
       otherName: z.string(),
@@ -5345,6 +5590,9 @@ export const Actions = {
           callOutcome: typeof payload.outcome === "string" ? payload.outcome : "",
           callDurationSec: typeof payload.durationSec === "number" ? payload.durationSec : 0,
           conferenceId: typeof payload.conferenceId === "number" ? payload.conferenceId : 0,
+          locationLabel: typeof payload.label === "string" ? payload.label : "",
+          locationAddress: typeof payload.address === "string" ? payload.address : "",
+          locationMapsUrl: typeof payload.mapsUrl === "string" ? payload.mapsUrl : "",
         });
       }
       return {
@@ -5403,6 +5651,7 @@ export const Actions = {
       const m = rows[0];
       if (!m || m.senderId !== args.userId) throw new Error("Mensaje no encontrado.");
       if (m.kind === "image") throw new Error("Las fotos no se pueden editar; envía una nueva si quieres cambiarla.");
+      if (m.kind === "location") throw new Error("Las ubicaciones no se pueden editar; comparte una nueva si quieres corregirla.");
       await assertAccountActive(db, args.userId);
       // Editing is writing: a read-only conversation (e.g. a direct
       // chat still waiting for the client's first purchase) rejects
@@ -5565,6 +5814,48 @@ export const Actions = {
       await notify(db, conv.clientId, "contract", `Tienes un proyecto en KYVA CONNECT: “${args.title}” por $${args.amount.toLocaleString("es-MX")} MXN${deliveryDate ? `, con entrega el ${deliveryDate}` : ""}.`);
       ctx.invalidateQueries();
       return { id: m!.id, contractId: contract!.id };
+    },
+  }),
+
+  sendChatLocation: defineAction({
+    description: "Shares a location inside a KYVA CONNECT conversation as a location card: the provider's sucursal / despacho / consultorio (its label, address and Google Maps link, e.g. the one saved on their profile) or a live position sent as coordinates, from which the server builds the Google Maps URL. Only Google Maps URLs are accepted, so a location card can never become a phishing shortcut. The label travels E2EE-encrypted in the body like every other card; the place data rides in the payload.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      senderId: z.number().int().positive(),
+      body: z.string().trim().min(1).max(4000),
+      label: z.string().trim().min(1).max(120),
+      address: z.string().trim().max(240).default(""),
+      mapsUrl: z.string().trim().max(600).default(""),
+      lat: z.number().min(-90).max(90).optional(),
+      lng: z.number().min(-180).max(180).optional(),
+    }),
+    response: z.object({ id: z.number(), mapsUrl: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = await assertCanSendMessage(db, args.conversationId, args.senderId);
+      await enforceRateLimit(db, `user:${args.senderId}`, "chat_location", 30, 60);
+      let mapsUrl = args.mapsUrl;
+      if (args.lat !== undefined && args.lng !== undefined) {
+        mapsUrl = `https://www.google.com/maps/search/?api=1&query=${args.lat},${args.lng}`;
+      }
+      if (!mapsUrl || !isGoogleMapsUrl(mapsUrl)) {
+        throw new Error("Comparte un enlace válido de Google Maps o usa tu ubicación actual.");
+      }
+      const payload = JSON.stringify({
+        label: args.label,
+        address: args.address,
+        mapsUrl,
+        lat: args.lat ?? null,
+        lng: args.lng ?? null,
+      });
+      const [m] = await db
+        .insert(schema.messages)
+        .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "location", payload })
+        .returning({ id: schema.messages.id });
+      const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
+      await notify(db, otherId, "message", `Te compartieron una ubicación en KYVA CONNECT: “${args.label}”.`);
+      ctx.invalidateQueries();
+      return { id: m!.id, mapsUrl };
     },
   }),
 
@@ -8635,22 +8926,23 @@ export const Actions = {
     },
   }),
 
-  // ---------- KYVA BOOKING ----------
+  // ---------- KYVA BOOKING / AGENDA ----------
 
   createBooking: defineAction({
-    description: "KYVA BOOKING: creates an appointment request with a professional (date, time, duration, modality) and notifies them.",
+    description: "KYVA AGENDA: books an appointment day/time with a professional and notifies them instantly (in-app + Web Push). Solid-infrastructure rules, all enforced server-side: the agenda unlocks ONLY with a confirmed payment — the appointment binds to one of the client's paid contracts (asesorías) with this professional; the date/time must be in the future; it must fall inside the professional's published available days/hours when they set a schedule; and it can never overlap another active appointment of the professional.",
     request: z.object({
       clientId: z.number().int().positive(),
       professionalId: z.number().int().positive(),
       profileId: z.number().int().min(0).default(0),
       serviceId: z.number().int().min(0).default(0),
+      contractId: z.number().int().min(0).default(0),
       date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, "Fecha inválida"),
-      time: z.string().trim().regex(/^\d{2}:\d{2}$/, "Hora inválida"),
+      time: z.string().trim().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Hora inválida"),
       durationMin: z.number().int().min(15).max(480).default(60),
       modality: z.enum(["presencial", "remoto"]).default("remoto"),
       note: z.string().trim().max(500).default(""),
     }),
-    response: z.object({ id: z.number() }),
+    response: z.object({ id: z.number(), contractId: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       if (args.clientId === args.professionalId) throw new Error("No puedes reservar una cita contigo mismo.");
@@ -8658,13 +8950,27 @@ export const Actions = {
       await enforceRateLimit(db, `user:${args.clientId}`, "create_booking", 30, 60);
       const pro = await db.select().from(schema.users).where(eq(schema.users.id, args.professionalId)).limit(1);
       if (!pro[0]) throw new Error("Profesional no encontrado.");
+      if (Number.isNaN(new Date(`${args.date}T00:00:00`).getTime())) throw new Error("Fecha inválida.");
+      // THE PAID GATE: no confirmed payment, no agenda. The
+      // appointment binds to a real paid contract of the pair.
+      const paid = await paidContractsBetween(db, args.clientId, args.professionalId);
+      if (paid.length === 0) {
+        throw new Error("La agenda se desbloquea con el pago: primero paga la asesoría o contratación con este profesional y después podrás agendar tu cita.");
+      }
+      const contract = args.contractId > 0 ? paid.find((c) => c.id === args.contractId) : paid[0];
+      if (!contract) throw new Error("Esa contratación no tiene un pago confirmado con este profesional.");
+      // Future-only + the professional's published days/hours + no
+      // overlap with their other active appointments.
+      assertBookingFuture(args.date, args.time);
+      await assertBookingSlot(db, args.professionalId, args.date, args.time, args.durationMin, 0);
       const [b] = await db
         .insert(schema.bookings)
         .values({
           clientId: args.clientId,
           professionalId: args.professionalId,
           profileId: args.profileId > 0 ? args.profileId : null,
-          serviceId: args.serviceId > 0 ? args.serviceId : null,
+          serviceId: args.serviceId > 0 ? args.serviceId : (contract.serviceId ?? null),
+          contractId: contract.id,
           date: args.date,
           time: args.time,
           durationMin: args.durationMin,
@@ -8673,14 +8979,74 @@ export const Actions = {
           status: "pending",
         })
         .returning({ id: schema.bookings.id });
-      await notify(db, args.professionalId, "booking", `Nueva solicitud de cita para el ${args.date} a las ${args.time} (${args.durationMin} min, ${args.modality === "remoto" ? "virtual" : "presencial"}). Confírmala en Reservas.`);
+      await notify(db, args.professionalId, "booking", `Nueva cita agendada para tu asesoría “${contract.title}”: ${args.date} a las ${args.time} (${args.durationMin} min, ${args.modality === "remoto" ? "virtual" : "presencial"}). Confírmala en tu Agenda.`);
       ctx.invalidateQueries();
-      return { id: b!.id };
+      return { id: b!.id, contractId: contract.id };
+    },
+  }),
+
+  saveWeeklyHours: defineAction({
+    description: "KYVA AGENDA: the professional publishes the days and hours they accept appointments (their live availability schedule). Bookings validate against it at creation and reschedule time; clients see it on the profile before picking a day.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      hours: z.array(z.object({
+        day: z.number().int().min(0).max(6),
+        open: z.boolean(),
+        from: z.string().trim().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+        to: z.string().trim().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+      })).max(7),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1))[0];
+      if (!prof) throw new Error("Primero crea tu perfil profesional.");
+      for (const h of args.hours) {
+        if (h.open && timeToMin(h.from) >= timeToMin(h.to)) {
+          throw new Error("La hora de cierre debe ser después de la hora de apertura en cada día activo.");
+        }
+      }
+      const clean = [...args.hours].sort((a, b) => a.day - b.day);
+      await db.update(schema.profiles).set({ weeklyHours: JSON.stringify(clean) }).where(eq(schema.profiles.id, prof.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  runBookingReminders: defineAction({
+    description: "KYVA AGENDA reminders: delivers the 24-hour reminder (in-app + Web Push) for the caller's upcoming appointments to BOTH parties, stamping each booking so nobody is reminded twice. The client calls it when the agenda opens; it is idempotent and safe to call often.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({ sent: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.bookings)
+        .where(or(eq(schema.bookings.clientId, args.userId), eq(schema.bookings.professionalId, args.userId)));
+      const now = Date.now();
+      let sent = 0;
+      for (const b of rows) {
+        if (b.status !== "pending" && b.status !== "confirmed" && b.status !== "rescheduled") continue;
+        if (b.reminderSentAt !== null) continue;
+        const start = bookingInstantMs(b.date, b.time);
+        const end = start + b.durationMin * 60_000;
+        if (start - now > 24 * 3600_000 || end <= now) continue;
+        const client = (await db.select().from(schema.users).where(eq(schema.users.id, b.clientId)).limit(1))[0];
+        const pro = (await db.select().from(schema.users).where(eq(schema.users.id, b.professionalId)).limit(1))[0];
+        const when = `${b.date} a las ${b.time}`;
+        await notify(db, b.clientId, "booking", `Recordatorio de tu cita con ${pro?.name ?? "tu profesional"}: ${when} (${b.durationMin} min, ${b.modality === "remoto" ? "virtual" : "presencial"}).`);
+        await notify(db, b.professionalId, "booking", `Recordatorio de tu cita con ${client?.name ?? "tu cliente"}: ${when} (${b.durationMin} min, ${b.modality === "remoto" ? "virtual" : "presencial"}).`);
+        await db.update(schema.bookings).set({ reminderSentAt: new Date() }).where(eq(schema.bookings.id, b.id));
+        sent++;
+      }
+      if (sent > 0) ctx.invalidateQueries();
+      return { sent };
     },
   }),
 
   listBookings: defineAction({
-    description: "Lists the user's appointments (as client and as professional) with both parties' names.",
+    description: "Lists the user's KYVA AGENDA appointments (as client and as professional) with both parties' names, the paid contract each appointment belongs to and its cancellation-fee record. Appointments whose time already passed are settled lazily on read: confirmed ones complete; never-confirmed ones expire as cancelled with no fee.",
     request: z.object({ userId: z.number().int().positive() }),
     response: z.object({
       bookings: z.array(
@@ -8691,12 +9057,18 @@ export const Actions = {
           professionalId: z.number(),
           professionalName: z.string(),
           profileId: z.number().nullable(),
+          contractId: z.number(),
+          contractTitle: z.string(),
           date: z.string(),
           time: z.string(),
           durationMin: z.number(),
           modality: z.string(),
           note: z.string(),
           status: z.string(),
+          cancelledBy: z.number(),
+          cancelFeeMxn: z.number(),
+          cancelFeeOtherMxn: z.number(),
+          cancelFeePlatformMxn: z.number(),
           role: z.string(),
           createdAt: z.string(),
         }),
@@ -8709,10 +9081,22 @@ export const Actions = {
         .from(schema.bookings)
         .where(or(eq(schema.bookings.clientId, args.userId), eq(schema.bookings.professionalId, args.userId)))
         .orderBy(desc(schema.bookings.id));
+      const now = Date.now();
       const out = [];
       for (const b of rows) {
+        // Lazy settlement: an appointment whose end already passed
+        // closes itself on read — no scheduler needed, and the
+        // agenda the user sees is always current ("al momento").
+        let status = b.status;
+        if ((status === "pending" || status === "confirmed" || status === "rescheduled") && bookingInstantMs(b.date, b.time) + b.durationMin * 60_000 <= now) {
+          status = status === "pending" ? "cancelled" : "completed";
+          await db.update(schema.bookings).set({ status, updatedAt: new Date() }).where(eq(schema.bookings.id, b.id));
+        }
         const client = await db.select().from(schema.users).where(eq(schema.users.id, b.clientId)).limit(1);
         const pro = await db.select().from(schema.users).where(eq(schema.users.id, b.professionalId)).limit(1);
+        const contract = b.contractId
+          ? (await db.select().from(schema.contracts).where(eq(schema.contracts.id, b.contractId)).limit(1))[0]
+          : undefined;
         out.push({
           id: b.id,
           clientId: b.clientId,
@@ -8720,12 +9104,18 @@ export const Actions = {
           professionalId: b.professionalId,
           professionalName: pro[0]?.name ?? "",
           profileId: b.profileId ?? null,
+          contractId: b.contractId ?? 0,
+          contractTitle: contract?.title ?? "",
           date: b.date,
           time: b.time,
           durationMin: b.durationMin,
           modality: b.modality,
           note: b.note,
-          status: b.status,
+          status,
+          cancelledBy: b.cancelledBy ?? 0,
+          cancelFeeMxn: b.cancelFeeMxn,
+          cancelFeeOtherMxn: b.cancelFeeOtherMxn,
+          cancelFeePlatformMxn: b.cancelFeePlatformMxn,
           role: b.clientId === args.userId ? "client" : "professional",
           createdAt: b.createdAt.toISOString(),
         });
@@ -8735,7 +9125,7 @@ export const Actions = {
   }),
 
   updateBooking: defineAction({
-    description: "Confirms, reschedules or cancels an appointment; the other party is notified (reminder trail).",
+    description: "Confirms, reschedules or cancels a KYVA AGENDA appointment; the other party is notified at once (in-app + Web Push). Rescheduling re-validates the future + the professional's days/hours + overlap. CANCELLATION FEE (owner rule): cancelling costs the canceller $100 MXN, settled through KYVA WALLET in the same operation — $80 are credited to the other party and $20 stay with KYVA — and the full split is recorded on the booking and stated in both notifications.",
     request: z.object({
       userId: z.number().int().positive(),
       bookingId: z.number().int().positive(),
@@ -8757,13 +9147,33 @@ export const Actions = {
         await db.update(schema.bookings).set({ status: "confirmed", updatedAt: new Date() }).where(eq(schema.bookings.id, b.id));
         await notify(db, otherId, "booking", `Tu cita del ${b.date} a las ${b.time} fue confirmada. Te recordaremos antes de la sesión.`);
       } else if (args.action === "cancel") {
-        await db.update(schema.bookings).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.bookings.id, b.id));
-        await notify(db, otherId, "booking", `La cita del ${b.date} a las ${b.time} fue cancelada.`);
+        // The cancellation fee settles through KYVA WALLET in the
+        // same operation: $100 leave the canceller's wallet, $80
+        // land in the other party's wallet, $20 stay with KYVA —
+        // and the booking row keeps the auditable split forever.
+        await creditWallet(db, args.userId, -BOOKING_CANCEL_FEE_MXN);
+        await creditWallet(db, otherId, BOOKING_CANCEL_FEE_OTHER_MXN);
+        await db
+          .update(schema.bookings)
+          .set({
+            status: "cancelled",
+            cancelledBy: args.userId,
+            cancelFeeMxn: BOOKING_CANCEL_FEE_MXN,
+            cancelFeeOtherMxn: BOOKING_CANCEL_FEE_OTHER_MXN,
+            cancelFeePlatformMxn: BOOKING_CANCEL_FEE_PLATFORM_MXN,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.bookings.id, b.id));
+        const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+        await notify(db, otherId, "booking", `${me?.name ?? "La otra parte"} canceló la cita del ${b.date} a las ${b.time}. Por la cancelación se te acreditaron ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} en tu KYVA WALLET (el 80% de la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)}; el 20% restante es de KYVA).`);
+        await notify(db, args.userId, "booking", `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET — ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} para la otra parte y ${moneyFmt(BOOKING_CANCEL_FEE_PLATFORM_MXN)} para KYVA.`);
       } else {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(args.date) || !/^\d{2}:\d{2}$/.test(args.time)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(args.date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(args.time)) {
           throw new Error("Para reprogramar indica la nueva fecha y hora.");
         }
-        await db.update(schema.bookings).set({ status: "rescheduled", date: args.date, time: args.time, updatedAt: new Date() }).where(eq(schema.bookings.id, b.id));
+        assertBookingFuture(args.date, args.time);
+        await assertBookingSlot(db, b.professionalId, args.date, args.time, b.durationMin, b.id);
+        await db.update(schema.bookings).set({ status: "rescheduled", date: args.date, time: args.time, reminderSentAt: null, updatedAt: new Date() }).where(eq(schema.bookings.id, b.id));
         await notify(db, otherId, "booking", `La cita fue reprogramada al ${args.date} a las ${args.time}.`);
       }
       ctx.invalidateQueries();

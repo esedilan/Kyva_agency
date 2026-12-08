@@ -116,5 +116,17 @@ export const MIGRATIONS: Array<{ name: string; sql: string }> = [
   {
     "name": "0028_live_site_editor_super_admin_content_overrides.sql",
     "sql": "CREATE TABLE `site_content` (\n\t`key` text PRIMARY KEY NOT NULL,\n\t`kind` text DEFAULT 'text' NOT NULL,\n\t`value` text DEFAULT '' NOT NULL,\n\t`value_en` text DEFAULT '' NOT NULL,\n\t`updated_by_id` integer DEFAULT 0 NOT NULL,\n\t`updated_by_name` text DEFAULT '' NOT NULL,\n\t`created_at` integer DEFAULT 0 NOT NULL,\n\t`updated_at` integer DEFAULT 0 NOT NULL\n);\n--> statement-breakpoint\nCREATE TABLE `site_content_events` (\n\t`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n\t`actor_id` integer NOT NULL,\n\t`actor_name` text DEFAULT '' NOT NULL,\n\t`slot_key` text NOT NULL,\n\t`slot_label` text DEFAULT '' NOT NULL,\n\t`action` text NOT NULL,\n\t`detail` text DEFAULT '' NOT NULL,\n\t`created_at` integer DEFAULT 0 NOT NULL\n);\n"
+  },
+  {
+    "name": "0029_countries_office_location_subcategories_chat_location.sql",
+    "sql": "ALTER TABLE `profiles` ADD COLUMN `country` text DEFAULT 'México' NOT NULL;\n--> statement-breakpoint\nALTER TABLE `profiles` ADD COLUMN `office_address` text DEFAULT '' NOT NULL;\n--> statement-breakpoint\nALTER TABLE `profiles` ADD COLUMN `maps_url` text DEFAULT '' NOT NULL;\n--> statement-breakpoint\nALTER TABLE `requests` ADD COLUMN `country` text DEFAULT 'México' NOT NULL;\n--> statement-breakpoint\nALTER TABLE `categories` ADD COLUMN `subcategories` text DEFAULT '' NOT NULL;\n"
+  },
+  {
+    "name": "0030_booking_contract_link_and_reminder.sql",
+    "sql": "ALTER TABLE `bookings` ADD COLUMN `contract_id` integer REFERENCES `contracts`(`id`);\n--> statement-breakpoint\nALTER TABLE `bookings` ADD COLUMN `reminder_sent_at` integer;\n"
+  },
+  {
+    "name": "0031_provider_weekly_hours_and_booking_cancellation_fee.sql",
+    "sql": "ALTER TABLE `profiles` ADD COLUMN `weekly_hours` text DEFAULT '' NOT NULL;\n--> statement-breakpoint\nALTER TABLE `bookings` ADD COLUMN `cancelled_by` integer;\n--> statement-breakpoint\nALTER TABLE `bookings` ADD COLUMN `cancel_fee_mxn` integer DEFAULT 0 NOT NULL;\n--> statement-breakpoint\nALTER TABLE `bookings` ADD COLUMN `cancel_fee_other_mxn` integer DEFAULT 0 NOT NULL;\n--> statement-breakpoint\nALTER TABLE `bookings` ADD COLUMN `cancel_fee_platform_mxn` integer DEFAULT 0 NOT NULL;\n"
   }
 ];

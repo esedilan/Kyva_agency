@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Barcode, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Eye, EyeOff, FileCheck2,
-GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Mic, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
+GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MapPin, MessageCircle, Mic, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -14,7 +14,7 @@ import type { Shell } from "./types";
 import {
 Avatar, Chip, EmptyState, FIELDS, LevelBadge, PasswordChecklist, PasswordField, RatingSummary, ShareButtons, Stars, VerifiedBadges,
 contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort,
-passwordMeetsPolicy, proposalStatus, urgencyLabel,
+passwordMeetsPolicy, proposalStatus, urgencyLabel, COUNTRIES,
 } from "./ui";
 import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody, rewrapChatKeyBackup } from "./e2ee";
 import { ImageCropper } from "./cropper";
@@ -45,7 +45,7 @@ export function PublishRequest({ shell }: { shell: Shell }) {
   const [done, setDone] = useState<{ id: number; matched: number } | null>(null);
   const [form, setForm] = useState({
     title: "", category: "", specialty: "", description: "", budget: "",
-    location: "", modality: "ambos" as "presencial" | "remoto" | "ambos",
+    location: "", country: "México", modality: "ambos" as "presencial" | "remoto" | "ambos",
     urgency: "media" as "baja" | "media" | "alta", desiredDate: "",
   });
 
@@ -59,6 +59,7 @@ export function PublishRequest({ shell }: { shell: Shell }) {
         description: form.description,
         budget: Number(form.budget || 0),
         location: form.location,
+        country: form.country,
         modality: form.modality,
         urgency: form.urgency,
         desiredDate: form.desiredDate,
@@ -96,6 +97,7 @@ export function PublishRequest({ shell }: { shell: Shell }) {
         description: r.description,
         budget: brief.budget,
         location: brief.location,
+        country: "México",
         modality: brief.modality,
         urgency: "media",
         desiredDate: brief.desiredDate,
@@ -252,6 +254,21 @@ export function PublishRequest({ shell }: { shell: Shell }) {
             <div className="mt-4">
               <label htmlFor="pub-specialty" className={labelCls}>Especialidad (opcional)</label>
               <input id="pub-specialty" {...FIELDS.createRequest.specialty} value={form.specialty} onChange={(e) => setForm({ ...form, specialty: e.target.value })} placeholder="Ej. Derecho familiar, Ansiedad, Tiendas en línea" className={inputCls} />
+              {(boot.data?.categories.find((c) => c.name === form.category)?.subcategories.length ?? 0) > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {boot.data?.categories.find((c) => c.name === form.category)?.subcategories.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      aria-pressed={form.specialty === s}
+                      onClick={() => setForm({ ...form, specialty: form.specialty === s ? "" : s })}
+                      className={`rounded-full px-3 py-1.5 text-xs font-bold transition active:scale-95 ${form.specialty === s ? "bg-[var(--accent)] text-white" : "bg-[var(--surface-2)] text-[var(--dim)]"}`}
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </fieldset>
         )}
@@ -279,6 +296,13 @@ export function PublishRequest({ shell }: { shell: Shell }) {
             <div>
               <label htmlFor="pub-location" className={labelCls}>Ubicación</label>
               <input id="pub-location" {...FIELDS.createRequest.location} value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} placeholder="Ciudad, Estado" className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="pub-country" className={labelCls}>País</label>
+              <select id="pub-country" {...FIELDS.createRequest.country} value={form.country} onChange={(e) => setForm({ ...form, country: e.target.value })} className={inputCls}>
+                {COUNTRIES.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+              <p className="mt-1 text-xs text-[var(--faint)]">Puedes publicar desde cualquier país: los profesionales de todo el mundo verán tu solicitud.</p>
             </div>
             <div>
               <label htmlFor="pub-modality" className={labelCls}>Modalidad</label>
@@ -1743,6 +1767,20 @@ export function Bookings({ shell }: { shell: Shell }) {
   const data = useQuery({ queryKey: ["bookings", userId], queryFn: () => api.listBookings({ userId }) });
   const [notice, setNotice] = useState("");
   const [reschedule, setReschedule] = useState<Record<number, { date: string; time: string }>>({});
+  const [confirmCancelId, setConfirmCancelId] = useState<number | null>(null);
+
+  // 24 h reminders: opening the agenda fires the reminder sweep, so
+  // any appointment starting within the next day reminds BOTH
+  // parties (in-app + Web Push) exactly once — the server stamps the
+  // booking, so re-opening the page never double-sends.
+  const reminders = useMutation({
+    mutationFn: async () => await api.runBookingReminders({ userId }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["bookings", userId] }),
+  });
+  useEffect(() => {
+    reminders.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const update = useMutation({
     mutationFn: async (args: { bookingId: number; action: "confirm" | "cancel" | "reschedule"; date?: string; time?: string }) =>
@@ -1781,7 +1819,19 @@ export function Bookings({ shell }: { shell: Shell }) {
                     {b.role === "client" ? `${t("booking.withPro")} ${b.professionalName}` : `${t("booking.withClient")} ${b.clientName}`}
                     {` · ${b.modality === "remoto" ? t("booking.virtual") : t("booking.inPerson")}`}
                   </p>
+                  {b.contractTitle && (
+                    <p className="mt-1.5">
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-[11px] font-extrabold text-[#14704f]">
+                        <BadgeCheck size={12} aria-hidden="true" /> {t("agenda.contract")}: {b.contractTitle}
+                      </span>
+                    </p>
+                  )}
                   {b.note && <p className="mt-1 text-sm text-[var(--dim)]">{b.note}</p>}
+                  {b.status === "cancelled" && b.cancelFeeMxn > 0 && (
+                    <p className="mt-1.5 text-[13px] font-semibold text-[var(--dim)]">
+                      {b.cancelledBy === userId ? t("agenda.cancelledByMe") : t("agenda.cancelledByOther")} · {t("agenda.feeLine")}
+                    </p>
+                  )}
                 </div>
                 <Chip tone={b.status === "confirmed" ? "green" : b.status === "cancelled" ? "neutral" : "amber"}>{bstatus(b.status)}</Chip>
               </div>
@@ -1801,7 +1851,28 @@ export function Bookings({ shell }: { shell: Shell }) {
                     </span>
                     <button type="button" disabled={update.isPending || !rs.date} onClick={() => update.mutate({ bookingId: b.id, action: "reschedule", date: rs.date, time: rs.time })} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">{t("booking.reschedule")}</button>
                   </span>
-                  <button type="button" disabled={update.isPending} onClick={() => update.mutate({ bookingId: b.id, action: "cancel" })} className="rounded-lg px-3 py-2 text-sm font-semibold text-[var(--red)]">{t("booking.cancel")}</button>
+                  <button type="button" disabled={update.isPending} onClick={() => setConfirmCancelId(confirmCancelId === b.id ? null : b.id)} aria-expanded={confirmCancelId === b.id} className="rounded-lg px-3 py-2 text-sm font-semibold text-[var(--red)]">{t("booking.cancel")}</button>
+                </div>
+              )}
+              {b.status !== "cancelled" && b.status !== "completed" && confirmCancelId === b.id && (
+                <div className="menu-in mt-3 rounded-2xl bg-[var(--red-soft)] px-4 py-3.5" role="alertdialog" aria-label={t("booking.cancel")}>
+                  <p className="flex items-start gap-2 text-sm font-semibold leading-relaxed text-[var(--text)]">
+                    <TriangleAlert size={16} className="mt-0.5 shrink-0 text-[var(--red)]" aria-hidden="true" />
+                    {t("agenda.cancelFeeWarn")}
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={update.isPending}
+                      onClick={() => { update.mutate({ bookingId: b.id, action: "cancel" }); setConfirmCancelId(null); }}
+                      className="rounded-lg bg-[var(--red)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
+                    >
+                      {t("agenda.cancelFeeBtn")}
+                    </button>
+                    <button type="button" onClick={() => setConfirmCancelId(null)} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">
+                      {t("agenda.keepBtn")}
+                    </button>
+                  </div>
                 </div>
               )}
             </li>
@@ -2153,6 +2224,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
               serviceId: 0, serviceTitle: "", servicePrice: 0, contractId: 0, chargeAmount: 0, chargeStatus: "",
               chargeScope: "", chargeDeliverables: "", chargeDeliveryDate: "",
               callId: 0, callKind: "", callOutcome: "", callDurationSec: 0, conferenceId: 0,
+              locationLabel: "", locationAddress: "", locationMapsUrl: "",
             },
           ],
         });
@@ -2496,7 +2568,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   }, [active]);
 
   // ---- In-chat panels: offer a service / charge the client ----
-  const [panel, setPanel] = useState<"none" | "offer" | "charge">("none");
+  const [panel, setPanel] = useState<"none" | "offer" | "charge" | "location">("none");
   const myServices = useQuery({
     queryKey: ["myServices", userId],
     queryFn: () => api.myServices({ userId }),
@@ -2536,6 +2608,51 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
   });
+  // ---- Share location: the provider's sucursal / despacho, or a
+  // Google Maps link when they have no physical place. The label is
+  // E2EE-encrypted into the body like every other card; the place
+  // data (address + Maps URL, or live coordinates) rides the payload.
+  const [locForm, setLocForm] = useState({ label: "", address: "", mapsUrl: "" });
+  const [locCoords, setLocCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [locBusy, setLocBusy] = useState(false);
+  const locationMut = useMutation({
+    mutationFn: async () => {
+      const label = locForm.label.trim() || t("chat.locationCard");
+      const cipher = await encryptBody(convKey!, label);
+      return await api.sendChatLocation({
+        conversationId: active!,
+        senderId: userId,
+        body: cipher,
+        label,
+        address: locForm.address.trim(),
+        mapsUrl: locCoords ? "" : locForm.mapsUrl.trim(),
+        ...(locCoords ? { lat: locCoords.lat, lng: locCoords.lng } : {}),
+      });
+    },
+    onSuccess: () => {
+      setPanel("none");
+      setLocForm({ label: "", address: "", mapsUrl: "" });
+      setLocCoords(null);
+      invalidateThread();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+  const useMyLocation = () => {
+    if (!("geolocation" in navigator)) { setNotice(t("chat.locationGeoError")); return; }
+    setLocBusy(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocBusy(false);
+        setLocCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        setNotice("");
+      },
+      () => {
+        setLocBusy(false);
+        setNotice(t("chat.locationGeoError"));
+      },
+      { enableHighAccuracy: true, timeout: 12000 },
+    );
+  };
   const hireMut = useMutation({
     mutationFn: async (svc: { serviceId: number; title: string; price: number }) =>
       await api.hireService({ clientId: userId, serviceId: svc.serviceId }),
@@ -2659,6 +2776,8 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         <span className="inline-flex items-center gap-1"><Phone size={11} aria-hidden="true" /> {t("call.label")}</span>
                       ) : c.lastKind === "voice" ? (
                         <span className="inline-flex items-center gap-1"><Mic size={11} aria-hidden="true" /> {t("chat.voiceNote")}</span>
+                      ) : c.lastKind === "location" ? (
+                        <span className="inline-flex items-center gap-1"><MapPin size={11} aria-hidden="true" /> {t("chat.locationShared")}</span>
                       ) : c.lastKind === "image" && !c.lastMessage ? (
                         <span className="inline-flex items-center gap-1"><Camera size={11} aria-hidden="true" /> {t("chat.photoPreview")}</span>
                       ) : c.lastEncrypted ? (
@@ -2743,7 +2862,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   <div key={m.id} className={`msg-in msg-row flex items-end gap-1.5 ${m.mine ? "flex-row-reverse" : "flex-row"}`}>
                     <div
                       className={`max-w-[82%] shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
-                        m.kind === "image" || m.kind === "service" || m.kind === "charge" || m.kind === "call" || m.kind === "voice"
+                        m.kind === "image" || m.kind === "service" || m.kind === "charge" || m.kind === "call" || m.kind === "voice" || m.kind === "location"
                           ? "overflow-hidden rounded-[20px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
                           : m.mine
                             ? "rounded-[20px] rounded-br-md bg-[var(--accent)] px-3.5 py-2.5 text-white"
@@ -2869,6 +2988,29 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                             )}
                           </div>
                         </div>
+                      ) : m.kind === "location" ? (
+                        <div className="w-[min(72vw,320px)]">
+                          <div className="flex items-center gap-2 bg-[var(--green)] px-3.5 py-2 text-[11px] font-extrabold uppercase tracking-wide text-white">
+                            <MapPin size={13} aria-hidden="true" /> {t("chat.locationCard")}
+                          </div>
+                          <div className="px-3.5 py-3">
+                            <p className="text-sm font-extrabold leading-snug text-[var(--text)]">{m.locationLabel || m.plain || t("chat.locationCard")}</p>
+                            {m.locationAddress && <p className="mt-0.5 text-[13px] leading-snug text-[var(--dim)]">{m.locationAddress}</p>}
+                            <p className="mt-0.5 text-[10px] font-semibold text-[var(--faint)]">
+                              {timeOf(m.createdAt)}{m.mine && (m.read ? " · Leído" : " · Enviado")}
+                            </p>
+                            {m.locationMapsUrl && (
+                              <a
+                                href={m.locationMapsUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98]"
+                              >
+                                <MapPin size={14} aria-hidden="true" /> {t("chat.openMaps")}
+                              </a>
+                            )}
+                          </div>
+                        </div>
                       ) : m.kind === "call" ? (
                         <div className="w-[min(72vw,320px)]">
                           <div className="flex items-center gap-2 bg-[var(--navy)] px-3.5 py-2 text-[11px] font-extrabold uppercase tracking-wide text-white">
@@ -2933,7 +3075,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         </>
                       )}
                     </div>
-                    {m.mine && editingId !== m.id && m.kind !== "image" && m.kind !== "call" && m.kind !== "voice" && m.id > 0 && (
+                    {m.mine && editingId !== m.id && m.kind !== "image" && m.kind !== "call" && m.kind !== "voice" && m.kind !== "location" && m.id > 0 && (
                       <button
                         type="button"
                         onClick={() => { setEditingId(m.id); setEditDraft(m.plain); setNotice(""); }}
@@ -3120,6 +3262,92 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         className="mt-2.5 w-full rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99] disabled:opacity-50"
                       >
                         {t("chat.chargeSend")}
+                      </button>
+                    </form>
+                  )}
+                  {!composerBlocked && panel === "location" && (
+                    <form
+                      className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!convKey) return;
+                        if (!locCoords && !locForm.mapsUrl.trim()) { setNotice(t("chat.locationNeedUrl")); return; }
+                        setNotice("");
+                        locationMut.mutate();
+                      }}
+                    >
+                      <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
+                        <MapPin size={13} aria-hidden="true" /> {t("chat.locationTitle")}
+                      </p>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">{t("chat.locationHint")}</p>
+                      {shell.profile?.mapsUrl && (
+                        <button
+                          type="button"
+                          disabled={locationMut.isPending || !convKey}
+                          onClick={() => {
+                            setLocForm({
+                              label: shell.profile!.businessName || shell.profile!.headline || t("chat.locationCard"),
+                              address: shell.profile!.officeAddress || shell.profile!.location || "",
+                              mapsUrl: shell.profile!.mapsUrl,
+                            });
+                            setLocCoords(null);
+                          }}
+                          className="mt-2.5 w-full rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-left text-[13px] font-extrabold text-[var(--accent-strong)] transition hover:opacity-90 active:scale-[0.99] disabled:opacity-50"
+                        >
+                          {t("chat.locationFromProfile")} · {shell.profile.officeAddress || shell.profile.location}
+                        </button>
+                      )}
+                      <div className="mt-2.5 grid gap-2">
+                        <div>
+                          <label htmlFor="loc-label" className="sr-only">{t("chat.locationLabelPh")}</label>
+                          <input
+                            id="loc-label"
+                            {...FIELDS.sendChatLocation.label}
+                            value={locForm.label}
+                            onChange={(e) => setLocForm({ ...locForm, label: e.target.value })}
+                            placeholder={t("chat.locationLabelPh")}
+                            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="loc-address" className="sr-only">{t("chat.locationAddressPh")}</label>
+                          <input
+                            id="loc-address"
+                            {...FIELDS.sendChatLocation.address}
+                            value={locForm.address}
+                            onChange={(e) => setLocForm({ ...locForm, address: e.target.value })}
+                            placeholder={t("chat.locationAddressPh")}
+                            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="loc-url" className="sr-only">{t("chat.locationUrlPh")}</label>
+                          <input
+                            id="loc-url"
+                            {...FIELDS.sendChatLocation.mapsUrl}
+                            value={locCoords ? "Ubicación actual lista para enviar" : locForm.mapsUrl}
+                            onChange={(e) => { setLocCoords(null); setLocForm({ ...locForm, mapsUrl: e.target.value }); }}
+                            placeholder={t("chat.locationUrlPh")}
+                            inputMode="url"
+                            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={locBusy}
+                        onClick={useMyLocation}
+                        className="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-[13px] font-extrabold text-[var(--text)] transition hover:border-[var(--accent)] active:scale-95 disabled:opacity-50"
+                      >
+                        <MapPin size={14} className="text-[var(--accent)]" aria-hidden="true" />
+                        {locBusy ? t("chat.locationGetting") : t("chat.locationUseMine")}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={locationMut.isPending || !convKey}
+                        className="mt-2.5 w-full rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99] disabled:opacity-50"
+                      >
+                        {t("chat.locationSend")}
                       </button>
                     </form>
                   )}
@@ -3332,6 +3560,16 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                           <CircleDollarSign size={19} aria-hidden="true" />
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => setPanel(panel === "location" ? "none" : "location")}
+                        disabled={composerBlocked}
+                        aria-label={t("chat.shareLocation")}
+                        aria-pressed={panel === "location"}
+                        className={`grid h-10 w-10 place-items-center rounded-full transition active:scale-90 disabled:cursor-not-allowed disabled:opacity-40 ${panel === "location" ? "bg-[var(--accent)] text-white" : "text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"}`}
+                      >
+                        <MapPin size={19} aria-hidden="true" />
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -4751,6 +4989,23 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
     availabilityStatus: (p?.availabilityStatus ?? "disponible") as "disponible" | "ocupado" | "no_disponible" | "pronto",
     responseTime: p?.responseTime ?? "",
     socialLinks: p?.socialLinks ?? "",
+    country: p?.country ?? "México",
+    officeAddress: p?.officeAddress ?? "",
+    mapsUrl: p?.mapsUrl ?? "",
+  });
+  // KYVA AGENDA availability: the provider's weekly appointment
+  // hours, edited as seven day rows and saved on their own action so
+  // a change is live for clients the moment it is saved.
+  const [hours, setHours] = useState(() =>
+    [0, 1, 2, 3, 4, 5, 6].map((day) => {
+      const found = p?.weeklyHours.find((d) => d.day === day);
+      return { day, open: found?.open ?? (day >= 1 && day <= 5), from: found?.from ?? "09:00", to: found?.to ?? "18:00" };
+    }),
+  );
+  const saveHours = useMutation({
+    mutationFn: async () => await api.saveWeeklyHours({ userId, hours }),
+    onSuccess: () => { setNotice("Horario de agenda guardado: ya rige para las nuevas citas."); qc.invalidateQueries(); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar el horario."),
   });
   const [svc, setSvc] = useState({ title: "", description: "", price: "", deliveryTime: "", billingType: "fixed" as "fixed" | "hourly" });
   const [svcTiers, setSvcTiers] = useState<TierDraft[]>([]);
@@ -4779,6 +5034,9 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
         availabilityStatus: form.availabilityStatus,
         responseTime: form.responseTime,
         socialLinks: form.socialLinks,
+        country: form.country,
+        officeAddress: form.officeAddress,
+        mapsUrl: form.mapsUrl,
       }),
     onSuccess: () => { setNotice("Perfil guardado. Ya aparece actualizado en el marketplace."); qc.invalidateQueries(); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar el perfil."),
@@ -4921,6 +5179,28 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
         <div>
           <label htmlFor="pe-specialties" className={labelCls}>Especialidades (separadas por comas)</label>
           <input id="pe-specialties" {...FIELDS.saveProfile.specialties} value={form.specialties} onChange={(e) => setForm({ ...form, specialties: e.target.value })} placeholder="Ej. Derecho familiar, Arrendamiento, Contratos" className={inputCls} />
+          {(boot.data?.categories.find((c) => c.name === form.category)?.subcategories.length ?? 0) > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {boot.data?.categories.find((c) => c.name === form.category)?.subcategories.map((s) => {
+                const active = form.specialties.split(",").map((x) => x.trim().toLowerCase()).includes(s.toLowerCase());
+                return (
+                  <button
+                    key={s}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      const parts = form.specialties.split(",").map((x) => x.trim()).filter(Boolean);
+                      const next = active ? parts.filter((x) => x.toLowerCase() !== s.toLowerCase()) : [...parts, s];
+                      setForm({ ...form, specialties: next.join(", ") });
+                    }}
+                    className={`rounded-full px-3 py-1.5 text-xs font-bold transition active:scale-95 ${active ? "bg-[var(--accent)] text-white" : "bg-[var(--surface-2)] text-[var(--dim)]"}`}
+                  >
+                    {s}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
         <div>
           <label htmlFor="pe-bio" className={labelCls}>Descripción</label>
@@ -4930,6 +5210,22 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
           <div>
             <label htmlFor="pe-location" className={labelCls}>Ubicación</label>
             <input id="pe-location" {...FIELDS.saveProfile.location} value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} placeholder="Ciudad, Estado" className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="pe-country" className={labelCls}>País</label>
+            <select id="pe-country" {...FIELDS.saveProfile.country} value={form.country} onChange={(e) => setForm({ ...form, country: e.target.value })} className={inputCls}>
+              {COUNTRIES.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+            <p className="mt-1 text-xs text-[var(--faint)]">KYVA es internacional: puedes ofrecer tus servicios desde cualquier país.</p>
+          </div>
+          <div>
+            <label htmlFor="pe-office" className={labelCls}>Dirección de tu sucursal o despacho (opcional)</label>
+            <input id="pe-office" {...FIELDS.saveProfile.officeAddress} value={form.officeAddress} onChange={(e) => setForm({ ...form, officeAddress: e.target.value })} placeholder="Ej. Av. Insurgentes Sur 1234, CDMX" className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="pe-maps" className={labelCls}>Enlace de Google Maps de tu ubicación (opcional)</label>
+            <input id="pe-maps" {...FIELDS.saveProfile.mapsUrl} value={form.mapsUrl} onChange={(e) => setForm({ ...form, mapsUrl: e.target.value })} placeholder="https://maps.app.goo.gl/…" className={inputCls} />
+            <p className="mt-1 text-xs text-[var(--faint)]">Si tienes sucursal o despacho se muestra en tu perfil con el botón «Abrir en Google Maps», y también puedes compartirla por el chat.</p>
           </div>
           <div>
             <label htmlFor="pe-modality" className={labelCls}>Modalidad de atención</label>
@@ -4983,6 +5279,49 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
           )}
         </div>
       </form>
+
+      {p && (
+        <section aria-labelledby="pe-hours-h" className="mt-9 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+          <h2 id="pe-hours-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+            <CalendarClock size={20} className="text-[var(--accent)]" aria-hidden="true" /> Mi agenda · días y horarios de atención
+          </h2>
+          <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+            Elige qué días atiendes citas: los clientes que ya pagaron su asesoría solo podrán agendar dentro de estos días y horarios, y cada cambio rige al momento para las citas nuevas. Recuerda: cancelar una cita cuesta $100 MXN ($80 a la otra parte y $20 a KYVA), y lo mismo paga el cliente si cancela él.
+          </p>
+          <div className="mt-4 space-y-2">
+            {[1, 2, 3, 4, 5, 6, 0].map((day) => {
+              const row = hours.find((h) => h.day === day)!;
+              const names = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
+              return (
+                <div key={day} className="flex flex-wrap items-center gap-3 rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+                  <label className="flex min-w-32 cursor-pointer items-center gap-2.5 text-sm font-extrabold text-[var(--text)]">
+                    <input
+                      type="checkbox"
+                      checked={row.open}
+                      onChange={(e) => setHours(hours.map((h) => (h.day === day ? { ...h, open: e.target.checked } : h)))}
+                      className="h-5 w-5 accent-[#246bfd]"
+                      aria-label={`Atiendo los ${names[day]}`}
+                    />
+                    {names[day]}
+                  </label>
+                  {row.open ? (
+                    <span className="flex items-center gap-2 text-sm font-semibold text-[var(--dim)]">
+                      <input type="time" aria-label={`Hora de inicio del ${names[day]}`} value={row.from} onChange={(e) => setHours(hours.map((h) => (h.day === day ? { ...h, from: e.target.value } : h)))} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-sm text-[var(--text)]" />
+                      –
+                      <input type="time" aria-label={`Hora de fin del ${names[day]}`} value={row.to} onChange={(e) => setHours(hours.map((h) => (h.day === day ? { ...h, to: e.target.value } : h)))} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-sm text-[var(--text)]" />
+                    </span>
+                  ) : (
+                    <span className="text-sm font-semibold text-[var(--faint)]">No atiendo</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <button type="button" disabled={saveHours.isPending} onClick={() => saveHours.mutate()} className="mt-4 rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white disabled:opacity-50">
+            {saveHours.isPending ? "Guardando…" : "Guardar horario de agenda"}
+          </button>
+        </section>
+      )}
 
       {p && (
         <>

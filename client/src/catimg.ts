@@ -45,6 +45,20 @@ const BY_SLUG: Record<string, string> = {
   transporte,
   consultoria,
   belleza,
+  ingenieria: hogar,
+  "bienes-raices": heroCity,
+  "idiomas-traduccion": educacion,
+  "escritura-contenido": marketing,
+  "deportes-fitness": salud,
+  "musica-entretenimiento": eventos,
+  "gaming-streaming": tecnologia,
+  automotriz: oficios,
+  "jardineria-exteriores": hogar,
+  "cuidado-personas": salud,
+  gastronomia: eventos,
+  "moda-confeccion": diseno,
+  "arte-artesanias": diseno,
+  "recursos-humanos": consultoria,
 };
 
 const BY_NAME: Record<string, string> = {
@@ -63,6 +77,23 @@ const BY_NAME: Record<string, string> = {
   Transporte: transporte,
   Consultoría: consultoria,
   "Belleza y bienestar": belleza,
+  // Taxonomy expansion (2026-12-08): the new branches reuse the
+  // closest existing editorial scene until they get their own
+  // cover — never a portrait, always a workspace/setting.
+  Ingeniería: hogar,
+  "Bienes raíces": heroCity,
+  "Idiomas y traducción": educacion,
+  "Escritura y contenido": marketing,
+  "Deportes y fitness": salud,
+  "Música y entretenimiento": eventos,
+  "Gaming y streaming": tecnologia,
+  Automotriz: oficios,
+  "Jardinería y exteriores": hogar,
+  "Cuidado de personas": salud,
+  Gastronomía: eventos,
+  "Moda y confección": diseno,
+  "Arte y artesanías": diseno,
+  "Recursos humanos": consultoria,
 };
 
 // Live-editor image overrides: the super admin can replace any
@@ -90,6 +121,23 @@ const NAME_TO_SLUG: Record<string, string> = {
   Transporte: "transporte",
   Consultoría: "consultoria",
   "Belleza y bienestar": "belleza",
+  Ingeniería: "ingenieria",
+  "Bienes raíces": "bienes-raices",
+  Mascotas: "mascotas",
+  "Deportes y fitness": "deportes-fitness",
+  "Música y entretenimiento": "musica-entretenimiento",
+  "Idiomas y traducción": "idiomas-traduccion",
+  "Escritura y contenido": "escritura-contenido",
+  Gastronomía: "gastronomia",
+  "Cuidado de personas": "cuidado-personas",
+  Automotriz: "automotriz",
+  "Jardinería y exteriores": "jardineria-exteriores",
+  Seguridad: "seguridad",
+  "Moda y confección": "moda-confeccion",
+  "Arte y artesanías": "arte-artesanias",
+  "Recursos humanos": "recursos-humanos",
+  "Agricultura y campo": "agricultura-campo",
+  "Gaming y streaming": "gaming-streaming",
 };
 
 export function categoryImage(category: string, slug?: string): string {

@@ -834,7 +834,11 @@ export function App() {
   const isAdmin = user?.accountType === "admin";
   // Immersive detail routes carry their own bottom action bar, so the app
   // navigation slides away instead of covering it (Fever-style detail).
-  const isDetailRoute = route.name === "professional" || route.name === "request" || route.name === "stories" || route.name === "story";
+  // STORIES is NOT one of them anymore (owner's phone report: the case
+  // feed and the case detail left him with no way back) — the bottom
+  // menu stays visible on both stories screens, with the Casos item
+  // lit as the current section.
+  const isDetailRoute = route.name === "professional" || route.name === "request";
   // The account hub sheet lives inside the header's stacking context, so
   // the root-level bottom navigation would paint over its lower rows
   // (language, logout). While the hub is open the nav slides away too —
@@ -1238,8 +1242,9 @@ export function App() {
           feed's shortcut). Its 48px footprint fits inside the slide's
           own right-hand reserve — the caption keeps pr-24 clear and
           the like/views rail rides higher (bottom-32) — so it covers
-          nothing in the feed, and the bottom nav is already slid away
-          on this route. */}
+          nothing in the feed. The bottom menu stays visible on this
+          route too (owner's report), so the medallion docks ABOVE
+          the bar (mb-20) instead of on the screen's bottom edge. */}
       {!menuOpen && !splash && route.name === "stories" && (
         <button
           type="button"
@@ -1247,7 +1252,7 @@ export function App() {
           aria-label={t("fab.openAimatch")}
           aria-hidden={!fabDocked}
           tabIndex={fabDocked ? 0 : -1}
-          className={`fab-pulse glass-strong fixed bottom-safe-offset-4 right-4 z-40 grid h-12 w-12 place-items-center rounded-full transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-90 lg:hidden ${fabDocked ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-6 opacity-0"}`}
+          className={`fab-pulse glass-strong fixed bottom-safe-offset-4 right-4 z-40 mb-20 grid h-12 w-12 place-items-center rounded-full transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-90 lg:hidden ${fabDocked ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-6 opacity-0"}`}
         >
           <span className="grid h-9 w-9 place-items-center rounded-full bg-[linear-gradient(135deg,var(--accent),#7fb0ff)] text-white shadow-[0_8px_18px_rgba(36,107,253,0.45)]">
             <Sparkles size={17} aria-hidden="true" />
@@ -1268,7 +1273,7 @@ export function App() {
           {[
             { label: t("navm.home"), Icon: Home, r: { name: "home" } as Route, active: route.name === "home" },
             { label: t("navm.explore"), Icon: Search, r: { name: "explore" } as Route, active: route.name === "explore" },
-            { label: t("navm.stories"), Icon: Play, r: { name: "stories" } as Route, active: route.name === "stories" },
+            { label: t("navm.stories"), Icon: Play, r: { name: "stories" } as Route, active: route.name === "stories" || route.name === "story" },
             { label: t("navm.messages"), Icon: MessageCircle, r: { name: "chat" } as Route, active: route.name === "chat", badge: unreadM },
             { label: user ? t("navm.panel") : t("navm.help"), Icon: user ? LayoutDashboard : HelpCircle, r: (user ? { name: "dashboard" } : { name: "help" }) as Route, active: route.name === "dashboard" || (!user && route.name === "help") },
           ].map(({ label, Icon, r, active, badge }) => (
@@ -1310,7 +1315,7 @@ export function App() {
           where first-screen calls to action live — the home hero's
           "Offer my services" landed exactly under him — and covering
           one of those would break the one rule of his perch. */}
-      {!splash && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
+      {!splash && route.name !== "stories" && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
         <div
           className={`pointer-events-none fixed inset-x-0 bottom-0 z-40 px-4 pb-safe-offset-4 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden || !kubiDocked ? "translate-y-[240%] opacity-0" : ""}`}
           aria-hidden={navHidden || !kubiDocked}

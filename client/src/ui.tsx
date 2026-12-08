@@ -6,6 +6,8 @@ BookOpen, Briefcase, Calculator, Camera, Compass, Flower2, Hammer, HeartPulse,
 Home, MapPin, Megaphone, PartyPopper, PenTool, Scale, Sparkles, Truck, Code2, Star,
 BadgeCheck, ShieldCheck, MailCheck, PhoneCall, FileCheck2, Check, CircleDashed,
 Crown, TriangleAlert, Building2, ChevronLeft, ChevronRight, Eye, EyeOff, Share2,
+HardHat, PawPrint, Dumbbell, Music, Languages, PenLine, UtensilsCrossed,
+HeartHandshake, Car, Leaf, Shield, Shirt, Palette, Users, Sprout, Gamepad2,
 } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -324,9 +326,46 @@ export function CategoryIcon({ icon, size = 22 }: { icon: string; size?: number 
     compass: Compass,
     flower: Flower2,
     briefcase: Briefcase,
+    hardhat: HardHat,
+    building: Building2,
+    paw: PawPrint,
+    dumbbell: Dumbbell,
+    music: Music,
+    languages: Languages,
+    penline: PenLine,
+    utensils: UtensilsCrossed,
+    heartshake: HeartHandshake,
+    car: Car,
+    leaf: Leaf,
+    shield: Shield,
+    shirt: Shirt,
+    palette: Palette,
+    users: Users,
+    sprout: Sprout,
+    gamepad: Gamepad2,
   };
   const Icon = map[icon] ?? Briefcase;
   return <Icon size={size} aria-hidden="true" />;
+}
+
+/** Countries KYVA profiles and requests can be published from —
+ * the platform is international: anyone, anywhere in the world can
+ * offer or ask for asesorías, and Explore filters by country. */
+export const COUNTRIES = [
+  "México", "Estados Unidos", "Canadá", "Guatemala", "Belice", "Honduras", "El Salvador",
+  "Nicaragua", "Costa Rica", "Panamá", "Colombia", "Ecuador", "Perú", "Venezuela",
+  "Chile", "Argentina", "Uruguay", "Paraguay", "Bolivia", "Brasil", "Cuba",
+  "República Dominicana", "Puerto Rico", "España", "Portugal", "Francia", "Italia",
+  "Alemania", "Reino Unido", "Irlanda", "Países Bajos", "Suiza", "Otro país",
+];
+
+/** "Ciudad · País" for cards: the country is appended only when it
+ * adds information (a non-México country), so Mexican listings stay
+ * exactly as they always read. */
+export function placeLabel(location: string, country: string): string {
+  const loc = location || "";
+  if (!country || country === "México") return loc;
+  return loc ? `${loc} · ${country}` : country;
 }
 
 export function modalityLabel(v: string): string {
@@ -873,7 +912,22 @@ export function ShareButtons({
   dropUp?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  // Which edge of the button the panel hangs from. Measured at open
+  // time from the button's real position: a right-hung panel whose
+  // button sits near the phone's left edge used to slide off-screen
+  // and show cut labels ("hatsApp", "acebook") — now the panel
+  // flips to the button's left edge whenever the right-hung one
+  // would leave the viewport, and its width is capped by the
+  // viewport itself, so it is ALWAYS fully visible.
+  const [align, setAlign] = useState<"left" | "right">("right");
   const wrapRef = useRef<HTMLSpanElement>(null);
+  const toggle = () => {
+    if (!open && wrapRef.current) {
+      const r = wrapRef.current.getBoundingClientRect();
+      setAlign(r.right - 224 < 8 ? "left" : "right");
+    }
+    setOpen((v) => !v);
+  };
   const url = KYVA_PUBLIC_URL;
   const full = `${text} ${url}`;
   const enc = encodeURIComponent;
@@ -905,7 +959,7 @@ export function ShareButtons({
       {variant === "icon" ? (
         <button
           type="button"
-          onClick={() => setOpen((v) => !v)}
+          onClick={toggle}
           aria-expanded={open}
           aria-label={t("share.cta")}
           className="glass-chip grid h-10 w-10 place-items-center rounded-full transition active:scale-90"
@@ -915,7 +969,7 @@ export function ShareButtons({
       ) : (
         <button
           type="button"
-          onClick={() => setOpen((v) => !v)}
+          onClick={toggle}
           aria-expanded={open}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent-strong)] active:scale-95"
         >
@@ -923,7 +977,10 @@ export function ShareButtons({
         </button>
       )}
       {open && (
-        <span className={`menu-in absolute right-0 z-40 block w-56 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 text-left shadow-[0_24px_60px_rgba(9,13,19,0.3)] ${dropUp ? "bottom-[calc(100%+8px)]" : "top-[calc(100%+8px)]"}`}>
+        <span
+          style={{ transformOrigin: `${dropUp ? "bottom" : "top"} ${align}` }}
+          className={`menu-in absolute z-40 block w-[min(14rem,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 text-left shadow-[0_24px_60px_rgba(9,13,19,0.3)] ${align === "left" ? "left-0" : "right-0"} ${dropUp ? "bottom-[calc(100%+8px)]" : "top-[calc(100%+8px)]"}`}
+        >
           {canNativeShare && (
             <button
               type="button"
@@ -1022,7 +1079,7 @@ export function ProCard({
               )}
             </span>
             <span className="flex items-center gap-1 text-[11px] font-semibold text-white/75">
-              <MapPin size={11} aria-hidden="true" /> {profile.location}
+              <MapPin size={11} aria-hidden="true" /> {placeLabel(profile.location, profile.country)}
             </span>
           </span>
         </span>
@@ -1105,7 +1162,7 @@ export function RequestCard({
           <span className="mt-1.5 line-clamp-2 block text-sm text-[var(--dim)]">{request.description}</span>
           <span className="flex-1" aria-hidden="true" />
           <span className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3 text-xs text-[var(--faint)]">
-            <span>{request.location || t("common.noLocation")} · {fmtDate(request.createdAt)}</span>
+            <span>{placeLabel(request.location, request.country) || t("common.noLocation")} · {fmtDate(request.createdAt)}</span>
             <span className="font-bold text-[var(--text)]">
               {request.budget > 0 ? `${t("common.budget")} ${moneyShort(request.budget)}` : t("common.toQuote")}
             </span>
