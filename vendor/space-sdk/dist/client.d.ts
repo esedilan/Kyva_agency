@@ -1,17 +1,17 @@
 import "../styles.css";
 import { QueryClient } from "@tanstack/react-query";
 import type { input as ZodInput, ZodType } from "zod";
-export { setFailureNoticeText, type FailureNoticeText } from "./client/failure-notice";
-import { type SpaceActionIssue } from "./client/request-issues";
-import { type SpaceViewer, type SpaceViewerEvent } from "./client/viewer";
-import type { ActionResponse } from "./index";
-export { SafeAreaTopScrim } from "./client/safe-area";
-export type { SafeAreaTopScrimProps, SafeAreaTopScrimVariant, } from "./client/safe-area";
-export { OneScreen } from "./client/one-screen";
-export type { OneScreenFillProps, OneScreenProps } from "./client/one-screen";
-export { bytesToBase64, fileToBase64 } from "./client/file-encoding";
-export type { SpaceActionIssue } from "./client/request-issues";
-export type { SpacePerson, SpacePresentPerson, SpaceRole, SpaceViewer, SpaceViewerEvent, } from "./client/viewer";
+export { setFailureNoticeText, type FailureNoticeText } from "./client/failure-notice.js";
+import { type SpaceActionIssue } from "./client/request-issues.js";
+import { type SpaceViewer, type SpaceViewerEvent } from "./client/viewer.js";
+import type { ActionResponse } from "./index.js";
+export { SafeAreaTopScrim } from "./client/safe-area.js";
+export type { SafeAreaTopScrimProps, SafeAreaTopScrimVariant, } from "./client/safe-area.js";
+export { OneScreen } from "./client/one-screen.js";
+export type { OneScreenFillProps, OneScreenProps } from "./client/one-screen.js";
+export { bytesToBase64, fileToBase64 } from "./client/file-encoding.js";
+export type { SpaceActionIssue } from "./client/request-issues.js";
+export type { SpacePerson, SpacePresentPerson, SpaceRole, SpaceViewer, SpaceViewerEvent, } from "./client/viewer.js";
 /**
  * Error thrown by a {@link createActionClient} call when the daemon returns a
  * non-OK HTTP response. Carries the HTTP `status` so retry policy can tell a

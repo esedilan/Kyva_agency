@@ -2,7 +2,7 @@
 // client imports `actionFields` without `with { type: "macro" }`.
 // Returns `null` instead of throwing when the Space's actions cannot be read.
 // A plain import has never failed a build, and an error here would fail it.
-import { actionFields } from "./fields";
+import { actionFields } from "./fields.js";
 export function actionFieldsOrNull() {
     try {
         return actionFields();

@@ -15,7 +15,7 @@
 import { cp, readFile, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import tailwindPlugin from "bun-plugin-tailwind";
-import { SCHEMA_INPUT_LIMITS_VERSION } from "./input-limits-version";
+import { SCHEMA_INPUT_LIMITS_VERSION } from "./input-limits-version.js";
 const ENTRY = "./client/index.html";
 const OUTDIR = "./client/dist";
 const PDFJS_ASSET_ROOT = "./assets/pdfjs/";
