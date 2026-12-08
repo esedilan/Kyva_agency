@@ -13,6 +13,7 @@ LayoutDashboard, LogOut, MessageCircle, Play, PlusCircle, Receipt, Search, Setti
 ShieldCheck, Sparkles, Trash2, TriangleAlert, User, Wallet, FileText, X,
 } from "lucide-react";
 import { api } from "./api";
+import { kubi } from "./catimg";
 import type { Route, Shell } from "./types";
 import { Avatar, Logo, fmtDate, type SessionUser } from "./ui";
 import { getLang, setLang as setLangModule, t, type Lang, type ThemePref } from "./i18n";
@@ -45,11 +46,12 @@ function scrollRootEl(): HTMLElement | null {
   return document.querySelector<HTMLElement>("[data-generated-space-root]");
 }
 
-// Routes where the AI MATCH shortcut (desktop floating pill + mobile
-// header medallion) steps aside: AI MATCH itself (you are already
-// there) and the routes whose own bottom action bar or focused task
-// owns the screen (case and professional detail, chat, checkout, the
-// admin surfaces and their login gates).
+// Routes where the AI MATCH shortcut (desktop floating pill + the
+// mobile KUBI dock floating above the bottom nav) steps aside: AI
+// MATCH itself (you are already there) and the routes whose own
+// bottom action bar or focused task owns the screen (case and
+// professional detail, chat, checkout, the admin surfaces and their
+// login gates).
 const AI_MATCH_HIDDEN_ROUTES: readonly string[] = ["aimatch", "story", "professional", "request", "chat", "checkout", "admin", "superadmin", "admin-login", "superadmin-login"];
 function scrollToTop() {
   const el = scrollRootEl();
@@ -339,8 +341,20 @@ export function App() {
   // after the reader has scrolled 600px into the feed (and undocks
   // above 520px, so it cannot flicker at the threshold). Desktop
   // shows its pill always; every other phone route relies on the
-  // header medallion instead.
+  // KUBI dock floating above the bottom nav instead (the bottom nav
+  // itself slides away on STORIES, taking the KUBI dock with it).
   const [fabDocked, setFabDocked] = useState(false);
+  // KUBI's perch has the same dock-in discipline, for the opposite
+  // reason: at the very top of a page the band above the bottom nav
+  // is exactly where first-screen calls to action land (the home
+  // hero's "Offer my services" sat right under his medallion), and
+  // KUBI may cover NOTHING. So he stays tucked away until the reader
+  // has scrolled 160px — by then the hero's buttons have scrolled
+  // clear — and tucks back under 90px near the top (hysteresis, so
+  // he cannot flicker at the threshold). A page too short to scroll
+  // those 160px keeps him docked: there his band holds only the
+  // page's own tail, never a first-screen CTA.
+  const [kubiDocked, setKubiDocked] = useState(false);
   useEffect(() => {
     let raf = 0;
     const onScroll = (e?: Event) => {
@@ -368,6 +382,10 @@ export function App() {
         // dock: the feed's snap container scrolls without moving the
         // root, so its offset is the one that crosses 600px there.
         setFabDocked((prev) => (prev ? top > 520 : top >= 600));
+        // KUBI's dock-in (see kubiDocked above): pages that cannot
+        // scroll 160px keep him perched; taller pages dock him in
+        // once the first screen's calls to action have scrolled away.
+        setKubiDocked((prev) => (max <= 160 ? true : prev ? top > 90 : top >= 160));
       });
     };
     onScroll();
@@ -820,28 +838,6 @@ export function App() {
             {navLink(t("nav.contact"), { name: "contact" }, route.name === "contact", "hidden xl:inline-flex")}
           </nav>
           <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
-            {/* AI MATCH in the header panel (phones and tablets): the
-                bottom-right floating pill is desktop-only, so on mobile
-                the shortcut lives up here — always visible, one tap to
-                AI MATCH, and because it sits INSIDE the bar it can
-                never cover page content (not the STORIES feed, not the
-                home hero's own calls to action). Icon medallion on
-                narrow phones; the label joins from 480px up, where the
-                row has room for it. Hidden on the same routes where
-                the desktop pill steps aside. */}
-            {!menuOpen && !splash && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
-              <button
-                type="button"
-                onClick={() => go({ name: "aimatch" })}
-                aria-label={t("fab.openAimatch")}
-                className="flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent-soft)] py-1 pl-1 pr-1 transition active:scale-95 min-[480px]:pr-3 lg:hidden"
-              >
-                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[linear-gradient(135deg,var(--accent),#7fb0ff)] text-white shadow-[0_6px_14px_rgba(36,107,253,0.4)]">
-                  <Sparkles size={15} aria-hidden="true" />
-                </span>
-                <span className="hidden text-[11px] font-extrabold tracking-tight text-[var(--accent-strong)] min-[480px]:block">AI MATCH</span>
-              </button>
-            )}
             <span className="hidden xl:inline-flex">
               <ThemeToggle value={theme} onChange={setTheme} />
             </span>
@@ -1109,10 +1105,11 @@ export function App() {
           route that does not hide it (STORIES included), and clear of
           the routes whose own bottom action bar owns the edge (case
           and professional detail, chat composer, checkout). On phones
-          the pill itself never renders — the header panel carries the
-          always-visible shortcut (see the header's right cluster) —
-          EXCEPT on STORIES, where the compact dock below joins it
-          once the reader is 600px into the feed. */}
+          the pill itself never renders — the KUBI dock below (perched
+          above the mobile bottom nav) carries the shortcut instead —
+          EXCEPT on STORIES, where the bottom nav slides away and the
+          compact dock below joins once the reader is 600px into the
+          feed. */}
       {!menuOpen && !splash && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
         <button
           type="button"
@@ -1134,10 +1131,11 @@ export function App() {
           button also lives on the STORIES feed: a compact liquid-glass
           medallion that docks in at the bottom right once the reader
           has scrolled 600px into the feed, and slips away again near
-          the top (the header medallion above stays the always-visible
-          shortcut). Its 48px footprint fits inside the slide's own
-          right-hand reserve — the caption keeps pr-24 clear and the
-          like/views rail rides higher (bottom-32) — so it covers
+          the top (the KUBI dock above the bottom nav is slid away
+          with the bar itself on this route, so this medallion is the
+          feed's shortcut). Its 48px footprint fits inside the slide's
+          own right-hand reserve — the caption keeps pr-24 clear and
+          the like/views rail rides higher (bottom-32) — so it covers
           nothing in the feed, and the bottom nav is already slid away
           on this route. */}
       {!menuOpen && !splash && route.name === "stories" && (
@@ -1187,6 +1185,57 @@ export function App() {
           ))}
         </div>
       </nav>
+
+      {/* KUBI AI MATCH dock (PHONES) — KUBI himself is the mobile AI
+          MATCH shortcut now: he floats just above the bottom nav,
+          perched on the seam between Mensajes and Ayuda (the 80% mark
+          of the five-column bar), close enough to tap in one motion
+          yet covering nothing — the bar below him stays fully usable
+          and the page content scrolls under a 56px medallion at the
+          very edge. He bobs on his perch and sways like he is waving,
+          and every few seconds a little speech bubble pops in —
+          "¿Te ayudo?" — then tucks away again, so he reads as present
+          and eager to help rather than as another menu item. The
+          wrapper mirrors the nav's exact geometry (same inset,
+          safe-area offset and max width) so the perch tracks the bar
+          at every width, and it slides away WITH the bar on the
+          routes where the bar steps aside (detail routes, account
+          hub). Hidden outright on the AI MATCH hidden routes (chat,
+          checkout, admin…); on STORIES the compact dock above takes
+          over. Desktop never renders it — the glass pill stays. And
+          he only climbs onto the perch once the reader has scrolled
+          160px (kubiDocked): at the very top of a page his band is
+          where first-screen calls to action live — the home hero's
+          "Offer my services" landed exactly under him — and covering
+          one of those would break the one rule of his perch. */}
+      {!splash && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
+        <div
+          className={`pointer-events-none fixed inset-x-0 bottom-0 z-40 px-4 pb-safe-offset-4 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden || !kubiDocked ? "translate-y-[240%] opacity-0" : ""}`}
+          aria-hidden={navHidden || !kubiDocked}
+        >
+          <div className="relative mx-auto h-14 max-w-[26rem]">
+            <button
+              type="button"
+              onClick={() => go({ name: "aimatch" })}
+              aria-label={t("fab.openAimatch")}
+              tabIndex={navHidden || !kubiDocked ? -1 : 0}
+              className={`absolute bottom-full left-[80%] mb-2 -translate-x-1/2 transition active:scale-90 ${navHidden || !kubiDocked ? "pointer-events-none" : "pointer-events-auto"}`}
+            >
+              <span className="kubi-bob relative block">
+                <span className="kubi-bubble glass-strong pointer-events-none absolute -top-9 right-[68%] z-10 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-extrabold text-[var(--text)] opacity-0 shadow-[0_8px_20px_rgba(16,24,32,0.18)]" aria-hidden="true">
+                  {t("fab.kubiHelp")}
+                </span>
+                <span className="fab-pulse relative block h-14 w-14 overflow-hidden rounded-full border-2 border-white/80 shadow-[0_14px_30px_rgba(16,24,32,0.28)]">
+                  <img src={kubi} alt="" className="kubi-sway h-full w-full object-cover object-[50%_12%]" draggable={false} />
+                </span>
+                <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--accent)] px-2 py-0.5 text-[9px] font-extrabold tracking-[0.08em] text-white shadow-[0_6px_14px_rgba(36,107,253,0.45)]" aria-hidden="true">
+                  AI MATCH
+                </span>
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

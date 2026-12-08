@@ -1045,6 +1045,41 @@ body {
 .fab-pulse {
   animation: kyva-fab-pulse 2.8s ease-out infinite;
 }
+/* ---- KUBI AI MATCH dock (phones) ----
+   KUBI perches above the mobile bottom nav: he bobs gently on the
+   perch, his portrait sways side to side like he is waving hello,
+   and every few seconds a speech bubble pops in over his shoulder —
+   "¿Te ayudo?" — holds for a beat, then tucks away again. The loop
+   is long and mostly quiet, so he reads as present and eager to
+   help without nagging or moving any layout. */
+@keyframes kyva-kubi-bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-4px); }
+}
+.kubi-bob {
+  animation: kyva-kubi-bob 3.4s ease-in-out infinite;
+  will-change: transform;
+}
+@keyframes kyva-kubi-sway {
+  0%, 100% { transform: rotate(-3deg) scale(1.12); }
+  50% { transform: rotate(3.5deg) scale(1.12); }
+}
+.kubi-sway {
+  transform-origin: 50% 88%;
+  animation: kyva-kubi-sway 3.4s ease-in-out infinite;
+  will-change: transform;
+}
+@keyframes kyva-kubi-bubble {
+  0%, 6% { opacity: 0; transform: translateY(5px) scale(0.7) rotate(-4deg); }
+  11%, 40% { opacity: 1; transform: translateY(0) scale(1) rotate(-2deg); }
+  46%, 100% { opacity: 0; transform: translateY(4px) scale(0.75) rotate(-4deg); }
+}
+.kubi-bubble {
+  transform-origin: bottom right;
+  animation: kyva-kubi-bubble 8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
 /* Heart burst on a feed double-tap like */
 @keyframes kyva-heart-burst {
   0% { opacity: 0; transform: scale(0.3) rotate(-10deg); }
@@ -1060,6 +1095,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .kyva-rise, .kenburns, .kyva-float { animation: none; }
   .fab-pulse, .heart-burst { animation: none; }
+  .kubi-bob, .kubi-sway, .kubi-bubble { animation: none; }
   .orbit-glow, .orbit-ring, .ticker-in { animation: none; }
   .menu-in, .backdrop-in, .msg-in, .thread-in, .scan-ring, .scan-ring-2, .scan-ring-3, .scan-step, .scan-glow, .beam-pulse, .beam-pulse-v, .plans-sheen { animation: none; }
   .tour-card, .tour-step { animation: none; }
