@@ -1230,6 +1230,55 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     if (el) el.scrollTop = el.scrollHeight;
   }, [displayMessages.length, threadOpen]);
 
+  // ---- Mobile thread height follows the VISUAL viewport ----
+  // On phones the on-screen keyboard shrinks the visual viewport but
+  // not the layout viewport, so a dvh-sized thread would leave the
+  // composer buried under the keyboard. While a thread is open on a
+  // phone-width screen we size the thread from visualViewport.height:
+  // header + bottom navigation are reserved while the keyboard is
+  // closed, and only the header once it opens — the composer then
+  // always sits right above the keyboard or above the bottom menu,
+  // never under either. Desktop / tablet keep their fixed heights.
+  const [threadH, setThreadH] = useState<number | null>(null);
+  useEffect(() => {
+    if (!threadOpen) {
+      setThreadH(null);
+      return;
+    }
+    const vv = window.visualViewport;
+    let baseline = vv ? vv.height : window.innerHeight;
+    const update = () => {
+      if (window.innerWidth >= 640) {
+        setThreadH(null);
+        return;
+      }
+      const visible = vv ? vv.height : window.innerHeight;
+      if (visible > baseline) baseline = visible;
+      const headerH =
+        Number.parseFloat(
+          getComputedStyle(document.documentElement).getPropertyValue("--kyva-header-h"),
+        ) || 57;
+      const keyboardOpen = baseline - visible > 120;
+      // Bottom nav reserve: 56px bar + 12px inset + a small margin.
+      const navReserve = keyboardOpen ? 10 : 84;
+      setThreadH(Math.max(300, Math.round(visible - headerH - navReserve)));
+    };
+    update();
+    vv?.addEventListener("resize", update);
+    window.addEventListener("resize", update);
+    return () => {
+      vv?.removeEventListener("resize", update);
+      window.removeEventListener("resize", update);
+    };
+  }, [threadOpen, active]);
+
+  // Keep the latest message (and the composer right under it) in view
+  // when the keyboard opens or closes and the thread resizes.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [threadH]);
+
   // ---- AFK privacy lock ----
   // One full minute without pointer or keyboard activity seals the
   // thread: the messages blur shut behind a lock notice until the
@@ -1402,6 +1451,18 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   // server enforces the same rule in sendChatCharge.
   const canCharge = thread.data?.myRole === "professional";
 
+  // ---- Composer availability ----
+  // The composer is ALWAYS rendered at the foot of the thread. When
+  // sending is not possible yet it stays on screen in a disabled
+  // state with the reason explained inside the composer itself —
+  // it never disappears and leaves the user without a text field.
+  // `plan`: writing requires an active KYVA membership.
+  // `e2ee`: the other person has not opened KYVA CONNECT yet, so
+  // their encryption key does not exist and nothing may be sent.
+  const planBlocked = !!thread.data && !thread.data.canSend;
+  const e2eeBlocked = !planBlocked && !!thread.data && keyReady && !convKey;
+  const composerBlocked = planBlocked || e2eeBlocked;
+
   const timeOf = (iso: string) => new Date(iso).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" });
 
   return (
@@ -1453,7 +1514,10 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
 
           {/* THREAD — immersive full-screen view on mobile. Solid
               colors only: no gradients anywhere in the chat. */}
-          <div className={`thread-in relative flex-col lg:flex ${threadOpen ? "flex" : "hidden"} h-[calc(100dvh-8.25rem)] sm:h-[560px] lg:h-[600px]`}>
+          <div
+            className={`thread-in relative flex-col lg:flex ${threadOpen ? "flex" : "hidden"} h-[calc(100dvh-8.75rem)] sm:h-[560px] lg:h-[600px]`}
+            style={threadH !== null ? { height: `${threadH}px` } : undefined}
+          >
             <div className="flex items-center gap-2.5 bg-[var(--navy)] px-3 py-3 text-white sm:px-5">
               <button
                 type="button"
@@ -1650,23 +1714,14 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
               )}
             </div>
 
-            <div className="border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 pb-safe sm:px-5">
-              {thread.data && !thread.data.canSend ? (
-                <div className="rounded-2xl bg-[var(--amber-soft)] px-4 py-3.5">
-                  <p className="text-sm font-bold text-[var(--text)]">La mensajería privada requiere {thread.data.needsPlan} activo</p>
-                  <p className="mt-0.5 text-sm text-[var(--dim)]">$50 MXN al mes. Leer la conversación siempre es gratis; la membresía desbloquea escribir y responder.</p>
-                  <button type="button" onClick={() => shell.go({ name: "plans" })} className="mt-2.5 rounded-lg bg-[var(--navy)] px-4 py-2 text-sm font-bold text-white">Activar mi membresía</button>
-                </div>
-              ) : thread.data && keyReady && !convKey ? (
-                <div className="rounded-2xl bg-[var(--accent-soft)] px-4 py-3.5" role="status">
-                  <p className="flex items-center gap-1.5 text-sm font-bold text-[var(--text)]">
-                    <Lock size={14} className="shrink-0 text-[var(--accent)]" aria-hidden="true" /> {t("chat.e2ee")}
-                  </p>
-                  <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{t("chat.e2eePending")}</p>
-                </div>
-              ) : (
+            {/* COMPOSER DOCK — always mounted at the foot of the
+                thread: above the mobile bottom navigation, clear of
+                the safe area, and still on screen (disabled, with the
+                reason explained inside it) when sending is blocked.
+                It is never swapped out for a bare notice. */}
+            <div className="relative z-10 shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 pb-safe sm:px-5">
                 <div>
-                  {panel === "offer" && (
+                  {!composerBlocked && panel === "offer" && (
                     <div className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5">
                       <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
                         <Briefcase size={13} aria-hidden="true" /> {t("chat.yourServices")}
@@ -1695,7 +1750,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       </ul>
                     </div>
                   )}
-                  {panel === "charge" && (
+                  {!composerBlocked && panel === "charge" && (
                     <form
                       className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5"
                       onSubmit={(e) => {
@@ -1744,11 +1799,34 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
 
                   {/* COMPOSER — roomy, solid, with the chat's tools
                       built in: photo (with crop), service offers and
-                      charges live one tap away from the text field. */}
-                  <form onSubmit={submit} className="rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition focus-within:border-[var(--accent)]">
+                      charges live one tap away from the text field.
+                      When sending is blocked the whole card stays
+                      visible in a disabled state and the reason is
+                      explained in a strip INSIDE the composer. */}
+                  <form onSubmit={submit} aria-disabled={composerBlocked || undefined} className={`rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition ${composerBlocked ? "" : "focus-within:border-[var(--accent)]"}`}>
+                    {composerBlocked && (
+                      <div className={`mb-1.5 flex items-start gap-2.5 rounded-[20px] px-3.5 py-3 ${planBlocked ? "bg-[var(--amber-soft)]" : "bg-[var(--accent-soft)]"}`} role="status">
+                        <Lock size={16} className={`mt-0.5 shrink-0 ${planBlocked ? "text-[var(--amber)]" : "text-[var(--accent)]"}`} aria-hidden="true" />
+                        <div className="min-w-0 flex-1">
+                          {planBlocked ? (
+                            <>
+                              <p className="text-[13px] font-extrabold leading-snug text-[var(--text)]">La mensajería privada requiere {thread.data?.needsPlan} activo</p>
+                              <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">$50 MXN al mes. Leer la conversación siempre es gratis; la membresía desbloquea escribir y responder.</p>
+                              <button type="button" onClick={() => shell.go({ name: "plans" })} className="mt-2 rounded-lg bg-[var(--navy)] px-3.5 py-2 text-[13px] font-bold text-white transition hover:opacity-90 active:scale-[0.98]">Activar mi membresía</button>
+                            </>
+                          ) : (
+                            <>
+                              <p className="text-[13px] font-extrabold leading-snug text-[var(--text)]">{t("chat.e2ee")}</p>
+                              <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">{t("chat.e2eePending")}</p>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
                     <label htmlFor="chat-input" className="sr-only">Escribe un mensaje</label>
                     <textarea
                       id="chat-input"
+                      disabled={composerBlocked}
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
                       onKeyDown={(e) => {
@@ -1763,13 +1841,14 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       placeholder="Escribe un mensaje…"
                       rows={2}
                       {...FIELDS.sendMessage.body}
-                      className="max-h-32 min-h-[44px] w-full resize-none bg-transparent px-3 pt-1.5 text-sm leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--faint)]"
+                      className="max-h-32 min-h-[44px] w-full resize-none bg-transparent px-3 pt-1.5 text-sm leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--faint)] disabled:cursor-not-allowed disabled:opacity-60"
                     />
                     <div className="flex items-center gap-1.5 px-1 pb-0.5">
                       <input
                         ref={fileRef}
                         type="file"
                         accept="image/jpeg,image/png,image/webp"
+                        disabled={composerBlocked}
                         className="sr-only"
                         aria-label={t("chat.attachPhoto")}
                         onChange={(e) => {
@@ -1781,17 +1860,19 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       <button
                         type="button"
                         onClick={() => fileRef.current?.click()}
+                        disabled={composerBlocked}
                         aria-label={t("chat.attachPhoto")}
-                        className="grid h-10 w-10 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--accent)] active:scale-90"
+                        className="grid h-10 w-10 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--accent)] active:scale-90 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-[var(--dim)]"
                       >
                         <ImagePlus size={19} aria-hidden="true" />
                       </button>
                       <button
                         type="button"
                         onClick={() => setPanel(panel === "offer" ? "none" : "offer")}
+                        disabled={composerBlocked}
                         aria-label={t("chat.offerService")}
                         aria-pressed={panel === "offer"}
-                        className={`grid h-10 w-10 place-items-center rounded-full transition active:scale-90 ${panel === "offer" ? "bg-[var(--accent)] text-white" : "text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"}`}
+                        className={`grid h-10 w-10 place-items-center rounded-full transition active:scale-90 disabled:cursor-not-allowed disabled:opacity-40 ${panel === "offer" ? "bg-[var(--accent)] text-white" : "text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"}`}
                       >
                         <Briefcase size={19} aria-hidden="true" />
                       </button>
@@ -1799,9 +1880,10 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         <button
                           type="button"
                           onClick={() => setPanel(panel === "charge" ? "none" : "charge")}
+                          disabled={composerBlocked}
                           aria-label={t("chat.charge")}
                           aria-pressed={panel === "charge"}
-                          className={`grid h-10 w-10 place-items-center rounded-full transition active:scale-90 ${panel === "charge" ? "bg-[var(--navy)] text-white" : "text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"}`}
+                          className={`grid h-10 w-10 place-items-center rounded-full transition active:scale-90 disabled:cursor-not-allowed disabled:opacity-40 ${panel === "charge" ? "bg-[var(--navy)] text-white" : "text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"}`}
                         >
                           <CircleDollarSign size={19} aria-hidden="true" />
                         </button>
@@ -1809,7 +1891,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       <span className="flex-1" />
                       <button
                         type="submit"
-                        disabled={send.isPending || !draft.trim() || !convKey}
+                        disabled={send.isPending || !draft.trim() || !convKey || composerBlocked}
                         className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-white shadow-[0_10px_22px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-90 disabled:opacity-40"
                         aria-label="Enviar mensaje"
                       >
@@ -1818,7 +1900,6 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                     </div>
                   </form>
                 </div>
-              )}
               {notice && <p className="mt-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{notice}</p>}
             </div>
 
