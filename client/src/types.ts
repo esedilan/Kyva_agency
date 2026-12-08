@@ -6,6 +6,7 @@ export type { Lang, ThemePref };
 export type Route =
   | { name: "home" }
   | { name: "aimatch" }
+  | { name: "stories" }
   | { name: "explore"; query?: string; category?: string; focus?: "professionals" }
   | { name: "professional"; profileId: number }
   | { name: "requests"; category?: string }
@@ -13,11 +14,14 @@ export type Route =
   | { name: "publish" }
   | { name: "plans" }
   | { name: "support" }
+  | { name: "contact" }
   | { name: "guarantee" }
   | { name: "help" }
   | { name: "login" }
   | { name: "forgot" }
   | { name: "admin-login" }
+  | { name: "superadmin-login" }
+  | { name: "superadmin" }
   | { name: "register" }
   | { name: "dashboard" }
   | { name: "chat"; conversationId?: number }

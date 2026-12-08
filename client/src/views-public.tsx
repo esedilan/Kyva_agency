@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEven
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, BellRing, Bookmark, Building2, CalendarClock, Check, Clock, CreditCard, Crown, FileCheck2, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
-MapPin, Megaphone, MessageCircle, PlusCircle, Repeat, Scale, Search, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Wallet, X, Zap,
+Mail, MapPin, Megaphone, MessageCircle, PlusCircle, RefreshCw, Repeat, Scale, Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Wallet, X, Zap,
 } from "lucide-react";
 import { api } from "./api";
 import type { Shell } from "./types";
@@ -3098,6 +3098,7 @@ export function Help({ shell }: { shell: Shell }) {
     { t: "KYVA VERIFIED", d: "Correo, teléfono, identidad y credenciales son verificaciones distintas. Envía tu documentación desde el centro de verificación y un administrador la revisa.", action: () => shell.go({ name: "verification" }), cta: "Centro de verificación" },
     { t: "Disputas y reembolsos", d: "Desde el detalle de una contratación puedes solicitar reembolso o abrir una disputa. El equipo KYVA revisa el caso con el historial de la conversación y los comprobantes. Si el reembolso se aprueba, recibes el 100% del importe: KYVA solo conserva su comisión del 5% en contrataciones completadas.", action: () => shell.go({ name: "contracts" }), cta: "Abrir mis contrataciones" },
     { t: "Membresías", d: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $50 MXN/mes cada una, se renuevan de forma transparente y se cancelan en un paso desde tu panel, sin cargos ocultos.", action: () => shell.go({ name: "plans" }), cta: "Ver planes" },
+    { t: "Contacto directo", d: "Si tu tema no está en estas guías, escríbenos desde el formulario de contacto: es la única puerta del correo de contacto de KYVA y todo lo que escribas ahí llega directo a esa bandeja.", action: () => shell.go({ name: "contact" }), cta: "Ir a Contacto" },
   ];
   return (
     <div className="mx-auto max-w-5xl px-4 py-10">
@@ -3526,6 +3527,86 @@ export function AdminLogin({ shell }: { shell: Shell }) {
           {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
           <button type="submit" disabled={signIn.isPending} className="rounded-xl bg-[var(--navy)] py-3 text-sm font-bold text-white transition hover:opacity-90">
             {signIn.isPending ? t("auth.loggingIn") : t("adminlogin.enter")}
+          </button>
+        </form>
+      )}
+    </AuthShell>
+  );
+}
+
+export function SuperAdminLogin({ shell }: { shell: Shell }) {
+  const status = useQuery({ queryKey: ["superAdminAuthStatus"], queryFn: () => api.superAdminAuthStatus({}) });
+  const [username, setUsername] = useState("dilan.ceo");
+  const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [newPw2, setNewPw2] = useState("");
+  const [error, setError] = useState("");
+  const signIn = useMutation({
+    mutationFn: async () => await api.superAdminLogin({ username, password }),
+    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "superadmin" }); },
+    onError: (e) => setError(e instanceof Error ? e.message : t("superlogin.error")),
+  });
+  const activate = useMutation({
+    mutationFn: async () => await api.superAdminActivate({ code, newPassword: newPw }),
+    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "superadmin" }); },
+    onError: (e) => setError(e instanceof Error ? e.message : t("superlogin.error")),
+  });
+  const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
+  const labelCls = "text-sm font-bold text-[var(--text)]";
+  return (
+    <AuthShell title={t("superlogin.title")} subtitle={t("superlogin.sub")}>
+      {status.isPending ? (
+        <p className="mt-6 text-sm text-[var(--dim)]">{t("superlogin.loading")}</p>
+      ) : status.data?.activationRequired ? (
+        <form
+          className="mt-6 grid gap-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (newPw.length < 12) { setError(t("superlogin.pwShort")); return; }
+            if (!passwordMeetsPolicy(newPw, 12)) { setError(t("pw.notMet")); return; }
+            if (newPw !== newPw2) { setError(t("superlogin.pwMismatch")); return; }
+            setError("");
+            activate.mutate();
+          }}
+        >
+          <p className="rounded-lg bg-[var(--amber-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--amber)]" role="status">
+            {t("superlogin.activationNote")}
+          </p>
+          <div>
+            <label htmlFor="super-code" className={labelCls}>{t("superlogin.code")}</label>
+            <input id="super-code" {...FIELDS.superAdminActivate.code} autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} className={inputCls} placeholder="KYVA-CEO-______-______-______" />
+          </div>
+          <div>
+            <label htmlFor="super-newpw" className={labelCls}>{t("superlogin.newPw")}</label>
+            <PasswordField id="super-newpw" fieldProps={FIELDS.superAdminActivate.newPassword} autoComplete="new-password" value={newPw} onChange={setNewPw} className={inputCls} />
+          </div>
+          <PasswordChecklist password={newPw} minLength={12} />
+          <div>
+            <label htmlFor="super-newpw2" className={labelCls}>{t("superlogin.newPw2")}</label>
+            <PasswordField id="super-newpw2" autoComplete="new-password" value={newPw2} onChange={setNewPw2} className={inputCls} />
+          </div>
+          {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+          <button type="submit" disabled={activate.isPending} className="rounded-xl bg-[var(--navy)] py-3 text-sm font-bold text-white transition hover:opacity-90">
+            {activate.isPending ? t("superlogin.activating") : t("superlogin.activate")}
+          </button>
+        </form>
+      ) : (
+        <form
+          className="mt-6 grid gap-4"
+          onSubmit={(e) => { e.preventDefault(); setError(""); signIn.mutate(); }}
+        >
+          <div>
+            <label htmlFor="super-username" className={labelCls}>{t("superlogin.username")}</label>
+            <input id="super-username" {...FIELDS.superAdminLogin.username} autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="super-password" className={labelCls}>{t("auth.password")}</label>
+            <PasswordField id="super-password" fieldProps={FIELDS.superAdminLogin.password} autoComplete="current-password" value={password} onChange={setPassword} className={inputCls} />
+          </div>
+          {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+          <button type="submit" disabled={signIn.isPending} className="rounded-xl bg-[var(--navy)] py-3 text-sm font-bold text-white transition hover:opacity-90">
+            {signIn.isPending ? t("auth.loggingIn") : t("superlogin.enter")}
           </button>
         </form>
       )}
@@ -4049,6 +4130,259 @@ export function SupportPage({ shell: _shell }: { shell: Shell }) {
           </div>
         </Reveal>
       </section>
+    </div>
+  );
+}
+
+// ---------------- CONTACT US ----------------
+// The public "Contáctanos" page: the ONLY door of KYVA's dedicated
+// contact mailbox. The form is account-less, so it carries the full
+// anti-spam wall the server enforces — honeypot field, timing trap,
+// per-email/global rate limits, and a one-time arithmetic CAPTCHA the
+// server issues (getContactChallenge) and consumes on the first
+// submission attempt. The server stores every message first and then
+// emails it to the contact mailbox; the success copy only claims the
+// email went out when the server says it did (delivered).
+
+type ContactSubject = "general" | "soporte" | "ventas" | "prensa" | "otro";
+
+export function ContactPage({ shell }: { shell: Shell }) {
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [subject, setSubject] = useState<ContactSubject>("general");
+  const [message, setMessage] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [website, setWebsite] = useState("");
+  const [error, setError] = useState("");
+  const [done, setDone] = useState<{ delivered: boolean } | null>(null);
+  const [round, setRound] = useState(0);
+  const mountedAt = useRef(Date.now());
+  const prefilled = useRef(false);
+
+  const challenge = useQuery({
+    queryKey: ["contactChallenge", round],
+    queryFn: () => api.getContactChallenge({}),
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+  });
+
+  // Signed-in visitors get their name/email prefilled once the session
+  // resolves; whatever they already typed is never overwritten.
+  useEffect(() => {
+    if (shell.user && !prefilled.current) {
+      prefilled.current = true;
+      setName((v) => v || shell.user!.name);
+      setEmail((v) => v || shell.user!.email);
+    }
+  }, [shell.user]);
+
+  const newChallenge = () => {
+    setAnswer("");
+    setRound((r) => r + 1);
+  };
+
+  const submit = useMutation({
+    mutationFn: async () =>
+      await api.submitContactMessage({
+        name: name.trim(),
+        email: email.trim(),
+        subject,
+        message: message.trim(),
+        challengeToken: challenge.data?.token ?? "",
+        challengeAnswer: answer.trim(),
+        website,
+        formElapsedMs: Date.now() - mountedAt.current,
+      }),
+    onSuccess: (r) => {
+      setDone({ delivered: r.delivered });
+      setError("");
+    },
+    onError: (e) => {
+      setDone(null);
+      setError(e instanceof Error ? e.message : t("contact.error"));
+      // Any failed attempt consumes the challenge server-side: always
+      // offer a fresh one instead of letting the visitor retry a dead token.
+      newChallenge();
+    },
+  });
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (
+      name.trim().length < 2 ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ||
+      message.trim().length < 10 ||
+      answer.trim() === "" ||
+      !challenge.data
+    ) {
+      setError(t("contact.error"));
+      return;
+    }
+    submit.mutate();
+  };
+
+  const writeAnother = () => {
+    setDone(null);
+    setMessage("");
+    setError("");
+    mountedAt.current = Date.now();
+    newChallenge();
+  };
+
+  const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
+  const labelCls = "block text-[13px] font-bold text-[var(--text)]";
+  const ch = challenge.data;
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-10">
+      <div className="mx-auto max-w-3xl text-center">
+        <p className="inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-[11px] font-extrabold uppercase tracking-[0.24em] text-[var(--accent)]">
+          <Mail size={14} aria-hidden="true" /> {t("contact.kicker")}
+        </p>
+        <h1 className="mt-5 text-3xl font-extrabold tracking-tight text-[var(--text)] sm:text-[40px] sm:leading-[1.1]">
+          {t("contact.title")}
+        </h1>
+        <p className="mx-auto mt-3 max-w-2xl text-[15px] leading-relaxed text-[var(--dim)]">{t("contact.subtitle")}</p>
+      </div>
+
+      <div className="mx-auto mt-10 grid max-w-5xl gap-5 lg:grid-cols-[1fr_320px]">
+        {/* THE FORM */}
+        <div className="rounded-[26px] border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8">
+          {done ? (
+            <div role="status">
+              <div className="rounded-2xl bg-[var(--green-soft)] p-5">
+                <p className="flex items-center gap-2 text-base font-extrabold text-[var(--text)]">
+                  <Check size={19} className="text-[var(--green)]" aria-hidden="true" /> {t("contact.okTitle")}
+                </p>
+                <p className="mt-1.5 text-sm font-semibold leading-relaxed text-[var(--text)]">
+                  {done.delivered ? t("contact.okSent") : t("contact.okQueued")}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={writeAnother}
+                className="mt-5 rounded-full border border-[var(--border)] px-5 py-3 text-sm font-extrabold text-[var(--text)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95"
+              >
+                {t("contact.again")}
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={onSubmit} noValidate>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="ct-name" className={labelCls}>{t("contact.fName")}</label>
+                  <input id="ct-name" {...FIELDS.submitContactMessage.name} value={name} onChange={(e) => setName(e.target.value)} className={inputCls} autoComplete="name" />
+                </div>
+                <div>
+                  <label htmlFor="ct-email" className={labelCls}>{t("contact.fEmail")}</label>
+                  <input id="ct-email" {...FIELDS.submitContactMessage.email} type="email" value={email} onChange={(e) => setEmail(e.target.value)} className={inputCls} autoComplete="email" />
+                </div>
+              </div>
+              <div className="mt-4">
+                <label htmlFor="ct-subject" className={labelCls}>{t("contact.fSubject")}</label>
+                <select
+                  id="ct-subject"
+                  value={subject}
+                  onChange={(e) => setSubject(e.target.value as ContactSubject)}
+                  className={inputCls}
+                >
+                  {(["general", "soporte", "ventas", "prensa", "otro"] as ContactSubject[]).map((s) => (
+                    <option key={s} value={s}>{t(`contact.subject.${s}`)}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="mt-4">
+                <label htmlFor="ct-message" className={labelCls}>{t("contact.fMessage")}</label>
+                <textarea
+                  id="ct-message"
+                  {...FIELDS.submitContactMessage.message}
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  placeholder={t("contact.fMessagePh")}
+                  rows={6}
+                  className={`${inputCls} resize-y`}
+                />
+              </div>
+
+              {/* CAPTCHA — server-issued, one-time arithmetic challenge */}
+              <fieldset className="mt-5 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] p-4">
+                <legend className="flex items-center gap-1.5 px-1 text-[13px] font-bold text-[var(--text)]">
+                  <ShieldCheck size={15} className="text-[var(--accent)]" aria-hidden="true" /> {t("contact.captchaTitle")}
+                </legend>
+                <div className="flex flex-wrap items-center gap-3">
+                  <p className="min-w-[7.5rem] text-center text-[26px] font-extrabold tabular-nums tracking-wide text-[var(--text)]" aria-live="polite">
+                    {ch ? `${ch.a} ${ch.op} ${ch.b} = ?` : t("contact.captchaLoading")}
+                  </p>
+                  <div className="min-w-[8rem] flex-1">
+                    <label htmlFor="ct-captcha" className="sr-only">{t("contact.captchaLabel")}</label>
+                    <input
+                      id="ct-captcha"
+                      {...FIELDS.submitContactMessage.challengeAnswer}
+                      inputMode="numeric"
+                      autoComplete="off"
+                      value={answer}
+                      onChange={(e) => setAnswer(e.target.value)}
+                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-center text-lg font-extrabold tabular-nums text-[var(--text)]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={newChallenge}
+                    aria-label={t("contact.captchaNew")}
+                    title={t("contact.captchaNew")}
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-full border border-[var(--border)] text-[var(--dim)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95"
+                  >
+                    <RefreshCw size={17} aria-hidden="true" className={challenge.isFetching ? "animate-spin" : ""} />
+                  </button>
+                </div>
+                <p className="mt-2.5 text-xs font-medium leading-relaxed text-[var(--dim)]">{t("contact.captchaBody")}</p>
+              </fieldset>
+
+              {/* Honeypot anti-bot: hidden from people and assistive tech. */}
+              <div className="hidden" aria-hidden="true">
+                <input {...FIELDS.submitContactMessage.website} tabIndex={-1} autoComplete="off" value={website} onChange={(e) => setWebsite(e.target.value)} />
+              </div>
+
+              {error && (
+                <p className="mt-4 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>
+              )}
+              <button
+                type="submit"
+                disabled={submit.isPending || !ch}
+                className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3.5 text-sm font-extrabold text-white shadow-[0_12px_26px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-[0.99] disabled:opacity-60 sm:w-auto sm:px-8"
+              >
+                <Send size={15} aria-hidden="true" /> {t("contact.submit")}
+              </button>
+            </form>
+          )}
+        </div>
+
+        {/* SIDE: what this inbox is (and is not) for */}
+        <div className="space-y-4">
+          <div className="rounded-[26px] border border-[var(--border)] bg-[var(--surface)] p-6">
+            <h2 className="text-[15px] font-extrabold text-[var(--text)]">{t("contact.sideTitle")}</h2>
+            <div className="mt-4 space-y-5">
+              {[
+                { tt: t("contact.side1T"), bb: t("contact.side1B"), cc: t("contact.side1C"), go: () => shell.go({ name: "forgot" }) },
+                { tt: t("contact.side2T"), bb: t("contact.side2B"), cc: t("contact.side2C"), go: () => shell.go({ name: "explore" }) },
+                { tt: t("contact.side3T"), bb: t("contact.side3B"), cc: t("contact.side3C"), go: () => shell.go({ name: "support" }) },
+              ].map((x) => (
+                <div key={x.tt}>
+                  <p className="text-sm font-extrabold text-[var(--text)]">{x.tt}</p>
+                  <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">{x.bb}</p>
+                  <button type="button" onClick={x.go} className="mt-1.5 inline-flex items-center gap-1 text-[13px] font-bold text-[var(--accent)]">
+                    {x.cc} <ArrowRight size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+          <p className="flex gap-2.5 rounded-[26px] bg-[var(--accent-soft)] p-5 text-[13px] font-semibold leading-relaxed text-[var(--text)]">
+            <Lock size={16} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" /> {t("contact.onlyNote")}
+          </p>
+        </div>
+      </div>
     </div>
   );
 }

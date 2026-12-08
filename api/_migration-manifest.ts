@@ -74,7 +74,19 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0016_escrow_skills_referrals_searches_recurring.sql",
     "sha256": "8d6053eae155f393ce0111e75ffefadf2792ad9dd1baedffed7ee3b351a1f3fd"
+  },
+  {
+    "name": "0017_success_stories_casos_de_exito.sql",
+    "sha256": "ce8cb842d53b30710cc93773543c719b2a76e9be7ff5b0a934a40fcc5f487411"
+  },
+  {
+    "name": "0018_super_admin_ddadmin.sql",
+    "sha256": "4597a3f70fc42f15aa2f6b8584dd7332f1e44a25a452c7775c2452710e5fc7ff"
+  },
+  {
+    "name": "0019_contact_us_inbox_and_captcha_challenges.sql",
+    "sha256": "f980a3e8407f23e1caf1482c2d4e5381e7ea79943a31643868f1c2cc6ba13a85"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 16;
+export const EXPECTED_MIGRATION_COUNT: number = 19;

@@ -5,7 +5,7 @@
 // the owner expressly activates real charges.
 
 import { defineAction, definePrivilegedContracts, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
 import * as schema from "./schema.js";
 
 // The one host contract KYVA declares (reading the deployment's
@@ -213,6 +213,17 @@ function assertPasswordStrength(pw: string, email: string) {
 // login refuses administrator accounts outright.
 const LOCKED_PASSWORD_HASH = "locked$admin-setup-required";
 const ADMIN_USERNAME = "dilan.admin";
+// Super admin (CEO, the platform owner): a SEPARATE admin account
+// ("dilan.ceo", is_super_admin=1) with its own door (/ddadmin), its
+// own one-time activation code and its own password. It is an admin
+// with elevated powers — everything a normal admin can do in /admin,
+// PLUS the exclusive power to activate, deactivate and delete ADMIN
+// accounts. No normal-admin action may touch any admin account, and
+// the super admin can never be suspended or deleted by anyone through
+// the panels.
+const SUPER_ADMIN_USERNAME = "dilan.ceo";
+const SUPER_ADMIN_SETUP_MSG =
+  "La cuenta de súper admin aún no está activada. Actívala desde la ruta del súper admin (/ddadmin) con tu código de activación de un solo uso y establece ahí tu contraseña.";
 const ADMIN_SETUP_REQUIRED_MSG =
   "La cuenta de administrador aún no está activada. Actívala desde la ruta de administración (/admin) con tu código de activación de un solo uso y establece ahí tu contraseña.";
 
@@ -815,6 +826,112 @@ async function sendRecoveryCodeEmail(ctx: Ctx, db: Db, to: string, name: string,
   }
 }
 
+// ---------- CONTACT US: the platform's single contact inbox ----------
+// The owner created ONE mailbox for the public "Contáctanos" form —
+// kyvaagency@gmail.com — and it serves ONLY that form: recovery codes
+// keep their own flow and KYVA CONNECT stays in-app, so nothing else
+// in the platform sends to or reads from this address. The destination
+// is read from app_settings ("contact_email") so KYVA ADMIN can change
+// it; the constant below is the owner's dedicated address, used until
+// he saves another. Every submission is stored FIRST (contact_messages)
+// and only then emailed, so a message is never lost when email is not
+// configured or a send fails — KYVA ADMIN reads the same rows with
+// their delivery status and can re-send the pending ones.
+
+const CONTACT_EMAIL_DEFAULT = "kyvaagency@gmail.com";
+
+const CONTACT_SUBJECT_LABELS: Record<string, string> = {
+  general: "Consulta general",
+  soporte: "Soporte con mi cuenta",
+  ventas: "Ventas y patrocinios",
+  prensa: "Prensa y alianzas",
+  otro: "Otro tema",
+};
+
+async function contactDestination(db: Db): Promise<string> {
+  const saved = (await getSetting(db, "contact_email")).trim();
+  return saved !== "" ? saved : CONTACT_EMAIL_DEFAULT;
+}
+
+function escapeHtmlText(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/**
+ * Emails one stored contact message to the contact mailbox through
+ * Resend, with reply-to set to the visitor's own address so answering
+ * from the mailbox reaches the person who wrote. Returns the delivery
+ * status to record on the row: "sent" (Resend accepted), "queued"
+ * (email not configured — the row waits safely for a re-send) or
+ * "failed" (Resend rejected the send, e.g. the free-plan onboarding
+ * sender may only write to the Resend account's own address until a
+ * domain is verified).
+ */
+async function sendContactEmail(
+  ctx: Ctx,
+  db: Db,
+  msg: { name: string; email: string; subject: string; message: string },
+): Promise<"sent" | "queued" | "failed"> {
+  const cfg = await resendConfig(ctx, db);
+  if (!cfg.configured) return "queued";
+  const to = await contactDestination(db);
+  const label = CONTACT_SUBJECT_LABELS[msg.subject] ?? "Consulta general";
+  const subject = `[KYVA Contacto] ${label} — ${msg.name}`;
+  const text = [
+    "Nuevo mensaje desde el formulario de contacto de KYVA AGENCY.",
+    "",
+    `Nombre: ${msg.name}`,
+    `Correo: ${msg.email}`,
+    `Tema: ${label}`,
+    "",
+    "Mensaje:",
+    msg.message,
+    "",
+    "—",
+    "Para responder, usa «Responder» en este correo: la respuesta va",
+    "directa al correo de la persona que escribió.",
+  ].join("\n");
+  const html = [
+    `<div style="margin:0;padding:32px 16px;background:#f4f6fb;font-family:Arial,Helvetica,sans-serif;">`,
+    `<div style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:16px;padding:32px 28px;border:1px solid #e3e8f2;">`,
+    `<p style="margin:0;font-size:20px;font-weight:800;color:#0b1b33;">KYVA <span style="color:#246bfd;">AGENCY</span></p>`,
+    `<p style="margin:16px 0 0;font-size:15px;font-weight:700;color:#0b1b33;">Nuevo mensaje de contacto · ${escapeHtmlText(label)}</p>`,
+    `<p style="margin:12px 0 0;font-size:14px;line-height:1.6;color:#44506a;"><strong style="color:#0b1b33;">${escapeHtmlText(msg.name)}</strong> · ${escapeHtmlText(msg.email)}</p>`,
+    `<div style="margin:18px 0 0;padding:16px 18px;background:#f4f6fb;border-radius:12px;font-size:14px;line-height:1.65;color:#0b1b33;white-space:pre-wrap;">${escapeHtmlText(msg.message)}</div>`,
+    `<p style="margin:18px 0 0;font-size:13px;line-height:1.6;color:#68738c;">Para responder, usa «Responder» en este correo: la respuesta va directa al correo de la persona que escribió.</p>`,
+    `</div></div>`,
+  ].join("");
+  try {
+    const res = await fetch(RESEND_API_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ from: cfg.from, to: [to], reply_to: [msg.email], subject, text, html }),
+    });
+    return res.ok ? "sent" : "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+/** Uniform random integer in [min, max] from the CSPRNG (CAPTCHA operands). */
+function randomIntInclusive(min: number, max: number): number {
+  const span = max - min + 1;
+  const bytes = new Uint8Array(1);
+  try {
+    crypto.getRandomValues(bytes);
+  } catch {
+    return min + Math.floor(Math.random() * span);
+  }
+  return min + ((bytes[0] ?? 0) % span);
+}
+
 type UserRow = typeof schema.users.$inferSelect;
 type PasswordResetRow = typeof schema.passwordResets.$inferSelect;
 
@@ -889,6 +1006,324 @@ function decodeImageUpload(dataBase64: string, mimeType: string): Uint8Array {
     throw new Error("El archivo no es una imagen válida del formato indicado. Sube una imagen JPG, PNG o WebP real.");
   }
   return bytes;
+}
+
+// ---------- KYVA STORIES uploads + automatic moderation ----------
+// Success-case media goes beyond photos: short vertical videos and
+// PDF case documents are accepted too. Both decoders verify the file
+// signature against the declared MIME type (same anti-disguise rule
+// as images) and enforce their own size ceilings.
+
+const VIDEO_MIMES = ["video/mp4", "video/webm", "video/quicktime"] as const;
+const MAX_VIDEO_BYTES = 30_000_000; // ~30 MB short vertical clips
+const MAX_PDF_BYTES = 12_000_000;
+
+function decodeVideoUpload(dataBase64: string, mimeType: string): Uint8Array {
+  if (!(VIDEO_MIMES as readonly string[]).includes(mimeType)) {
+    throw new Error("Formato de video no compatible. Sube un video MP4, WebM o MOV.");
+  }
+  const bytes = new Uint8Array(Buffer.from(dataBase64, "base64"));
+  if (bytes.length < 1024) throw new Error("El video está vacío o dañado.");
+  if (bytes.length > MAX_VIDEO_BYTES) throw new Error("El video es demasiado grande (máximo 30 MB). Sube un clip corto y vertical.");
+  const isMp4Family =
+    bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70; // "ftyp"
+  const isWebm = bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3; // EBML
+  const matches =
+    ((mimeType === "video/mp4" || mimeType === "video/quicktime") && isMp4Family) ||
+    (mimeType === "video/webm" && isWebm);
+  if (!matches) throw new Error("El archivo no es un video válido del formato indicado.");
+  return bytes;
+}
+
+function decodePdfUpload(dataBase64: string, mimeType: string): Uint8Array {
+  if (mimeType !== "application/pdf") {
+    throw new Error("Formato no compatible. Sube un documento PDF.");
+  }
+  const bytes = new Uint8Array(Buffer.from(dataBase64, "base64"));
+  if (bytes.length < 200) throw new Error("El PDF está vacío o dañado.");
+  if (bytes.length > MAX_PDF_BYTES) throw new Error("El PDF es demasiado grande (máximo 12 MB).");
+  const isPdf = bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46; // "%PDF"
+  if (!isPdf) throw new Error("El archivo no es un PDF válido.");
+  return bytes;
+}
+
+// ----- Automatic moderation gate (KYVA STORIES) -----
+// Three layers run on EVERY success case before it can be published:
+//  1. File layer: signature + size checks above (a disguised payload
+//     never reaches storage as media).
+//  2. Deterministic blocklist over title/description/result/client
+//     label: unambiguous illegal offers (drug or weapon sales, fake
+//     documents, card cloning, child sexual content, sexual services)
+//     are blocked outright, no model involved.
+//  3. AI classification (ctx.inference) of the same text — and, for
+//     images and video poster frames in JPEG/PNG, a vision pass —
+//     returning allowed / flagged / blocked. "flagged" is stored but
+//     hidden from the feed until KYVA ADMIN decides; "blocked" is
+//     never published. If inference is unavailable, layer 2 still
+//     applies and the case is published only when the blocklist is
+//     clean, so the gate never silently disappears.
+
+type StoryModVerdict = { status: "passed" | "flagged" | "blocked"; reason: string };
+
+const ILLEGAL_PATTERNS: Array<{ label: string; terms: string[] }> = [
+  {
+    label: "venta de drogas o sustancias ilegales",
+    terms: ["venta de cocaina", "vendo cocaina", "venta de marihuana a domicilio", "vendo marihuana", "metanfetamina", "fentanilo", "venta de drogas", "vendo drogas", "cristal a domicilio", "sell cocaine", "sell drugs", "buy fentanyl"],
+  },
+  {
+    label: "venta ilegal de armas",
+    terms: ["venta de armas", "vendo armas", "armas sin registro", "pistolas sin papeles", "sell guns", "unregistered firearms"],
+  },
+  {
+    label: "documentos falsos o fraude documental",
+    terms: ["documentos falsos", "cedulas falsas", "pasaportes falsos", "licencias falsas", "titulos falsos", "facturas falsas", "fake passport", "fake documents", "documentos apocrifos"],
+  },
+  {
+    label: "fraude financiero (clonación, lavado, esquemas)",
+    terms: ["clonacion de tarjetas", "clonar tarjetas", "tarjetas clonadas", "lavado de dinero", "prestanombres", "esquema piramidal garantizado", "card cloning", "money laundering"],
+  },
+  {
+    label: "contenido sexual o servicios sexuales",
+    terms: ["servicios sexuales", "escorts", "prostitucion", "contenido sexual de menores", "pornografia infantil", "child sexual", "sex services"],
+  },
+  {
+    label: "mercancía robada o ilegal",
+    terms: ["celulares robados", "mercancia robada", "equipos robados", "stolen phones", "stolen goods"],
+  },
+];
+
+function blocklistScan(text: string): string | null {
+  const norm = normalizeText(text);
+  for (const p of ILLEGAL_PATTERNS) {
+    for (const term of p.terms) {
+      if (norm.includes(normalizeText(term))) return p.label;
+    }
+  }
+  return null;
+}
+
+const storyModSchema = z.object({
+  verdict: z.enum(["allowed", "flagged", "blocked"]),
+  reason: z.string(),
+});
+
+async function moderateStoryText(
+  ctx: Ctx,
+  fields: { title: string; description: string; resultText: string; clientLabel: string; fileName: string },
+): Promise<StoryModVerdict> {
+  const joined = `${fields.title}\n${fields.description}\n${fields.resultText}\n${fields.clientLabel}\n${fields.fileName}`;
+  const hit = blocklistScan(joined);
+  if (hit) {
+    return { status: "blocked", reason: `Contenido bloqueado automáticamente: posible ${hit}. KYVA STORIES es solo para casos de éxito de servicios profesionales legales.` };
+  }
+  try {
+    const out = await ctx.inference.complete(
+      `Eres el moderador automático de KYVA STORIES, el feed de casos de éxito de una plataforma mexicana de servicios profesionales legales. ` +
+        `Clasifica este caso de éxito. Responde "blocked" SOLO si el contenido ofrece, promueve o documenta algo ilegal: venta de drogas o armas, documentos falsos, clonación de tarjetas u otro fraude, servicios sexuales, mercancía robada, contenido sexual con menores, o instrucciones para cometer delitos. ` +
+        `Responde "flagged" si es dudoso o riesgoso sin ser claramente ilegal: violencia gráfica, datos personales sensibles de terceros (números de documentos, cuentas bancarias completas), promesas médicas o financieras milagrosas e imposibles de comprobar, o contenido que parece spam. ` +
+        `Responde "allowed" para cualquier caso de éxito profesional normal (resultados de trabajo, antes/después, testimonios de clientes, entregables). ` +
+        `reason: una frase breve en español explicando la decisión. ` +
+        `Título: "${fields.title}". Descripción: "${fields.description}". Resultado declarado: "${fields.resultText || "(ninguno)"}". Cliente mostrado: "${fields.clientLabel || "(ninguno)"}". Archivo: "${fields.fileName || "(sin archivo)"}".`,
+      { schema: storyModSchema },
+    );
+    if (out.verdict === "blocked") return { status: "blocked", reason: `Moderación automática: ${out.reason}` };
+    if (out.verdict === "flagged") return { status: "flagged", reason: `En revisión por KYVA ADMIN: ${out.reason}` };
+    return { status: "passed", reason: "" };
+  } catch {
+    // Inference unavailable: the deterministic blocklist already ran
+    // clean, so the case may publish; the gate's file + blocklist
+    // layers never depend on the model.
+    return { status: "passed", reason: "" };
+  }
+}
+
+async function moderateStoryImage(
+  ctx: Ctx,
+  img: { dataBase64: string; mimeType: string },
+  contextTitle: string,
+): Promise<StoryModVerdict> {
+  // Vision moderation only accepts JPEG/PNG; other image formats were
+  // already signature-checked and their text was fully moderated.
+  if (img.mimeType !== "image/jpeg" && img.mimeType !== "image/png") {
+    return { status: "passed", reason: "" };
+  }
+  try {
+    const out = await ctx.inference.complete(
+      `Eres el moderador automático de KYVA STORIES (casos de éxito de servicios profesionales). Mira esta imagen, portada del caso titulado "${contextTitle}". ` +
+        `Responde "blocked" SOLO si muestra algo ilegal o prohibido: drogas, armas en venta, documentos falsos, contenido sexual (y con mayor razón si involucra menores), mercancía robada o violencia extrema. ` +
+        `Responde "flagged" si muestra datos personales sensibles legibles (números completos de documentos oficiales, tarjetas bancarias), violencia moderada o algo dudoso que un humano deba revisar. ` +
+        `Responde "allowed" para imágenes normales de trabajo profesional: espacios, resultados, antes/después, equipos, personas trabajando. ` +
+        `reason: una frase breve en español.`,
+      { schema: storyModSchema, images: [{ dataBase64: img.dataBase64, mimeType: img.mimeType as "image/jpeg" | "image/png", caption: contextTitle }] },
+    );
+    if (out.verdict === "blocked") return { status: "blocked", reason: `Moderación automática de imagen: ${out.reason}` };
+    if (out.verdict === "flagged") return { status: "flagged", reason: `Imagen en revisión por KYVA ADMIN: ${out.reason}` };
+    return { status: "passed", reason: "" };
+  } catch {
+    return { status: "passed", reason: "" };
+  }
+}
+
+/** Combines two verdicts keeping the strictest outcome. */
+function stricterVerdict(a: StoryModVerdict, b: StoryModVerdict): StoryModVerdict {
+  const rank = { passed: 0, flagged: 1, blocked: 2 } as const;
+  return rank[b.status] > rank[a.status] ? b : a;
+}
+
+const storyShape = z.object({
+  id: z.number(),
+  userId: z.number(),
+  profileId: z.number(),
+  contractId: z.number(),
+  title: z.string(),
+  description: z.string(),
+  category: z.string(),
+  clientLabel: z.string(),
+  resultText: z.string(),
+  mediaType: z.string(),
+  mediaUrl: z.string(),
+  mediaMime: z.string(),
+  thumbUrl: z.string(),
+  status: z.string(),
+  moderationStatus: z.string(),
+  moderationReason: z.string(),
+  isExample: z.boolean(),
+  viewsCount: z.number(),
+  likesCount: z.number(),
+  likedByMe: z.boolean(),
+  providerName: z.string(),
+  businessName: z.string(),
+  avatarUrl: z.string(),
+  credentialsReviewed: z.boolean(),
+  isVip: z.boolean(),
+  isPro: z.boolean(),
+  createdAt: z.string(),
+});
+
+type StoryRow = typeof schema.successStories.$inferSelect;
+
+async function toStory(db: Db, ctx: Ctx, s: StoryRow, viewerId = 0): Promise<z.infer<typeof storyShape>> {
+  const owner = (await db.select().from(schema.users).where(eq(schema.users.id, s.userId)).limit(1))[0];
+  const prof = s.profileId
+    ? (await db.select().from(schema.profiles).where(eq(schema.profiles.id, s.profileId)).limit(1))[0]
+    : (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, s.userId)).limit(1))[0];
+  const likes = await db.select({ id: schema.successStoryLikes.id }).from(schema.successStoryLikes).where(eq(schema.successStoryLikes.storyId, s.id));
+  const mine = viewerId > 0
+    ? await db.select({ id: schema.successStoryLikes.id }).from(schema.successStoryLikes).where(and(eq(schema.successStoryLikes.storyId, s.id), eq(schema.successStoryLikes.userId, viewerId)))
+    : [];
+  return {
+    id: s.id,
+    userId: s.userId,
+    profileId: s.profileId ?? prof?.id ?? 0,
+    contractId: s.contractId ?? 0,
+    title: s.title,
+    description: s.description,
+    category: s.category,
+    clientLabel: s.clientLabel,
+    resultText: s.resultText,
+    mediaType: s.mediaType,
+    mediaUrl: await blobUrl(ctx, s.mediaBlobKey),
+    mediaMime: s.mediaMime,
+    thumbUrl: await blobUrl(ctx, s.thumbBlobKey),
+    status: s.status,
+    moderationStatus: s.moderationStatus,
+    moderationReason: s.moderationReason,
+    isExample: s.isExample,
+    viewsCount: s.viewsCount,
+    likesCount: likes.length,
+    likedByMe: mine.length > 0,
+    providerName: owner?.name ?? "",
+    businessName: prof?.businessName ?? "",
+    avatarUrl: owner ? await blobUrl(ctx, owner.avatarBlobKey) : "",
+    credentialsReviewed: prof?.credentialsReviewed ?? false,
+    isVip: prof?.isVip ?? false,
+    isPro: prof?.isPro ?? false,
+    createdAt: s.createdAt.toISOString(),
+  };
+}
+
+// Demonstration cases (owner-requested "sube ejemplos"): one per
+// featured catalog professional, in mixed formats (vertical video,
+// image, PDF document, text). They are seeded ONCE, always carry
+// isExample=1 and render with an "Ejemplo" label — they teach the
+// format; they are not real client results and never claim to be.
+const EXAMPLE_STORIES: Array<{
+  email: string; title: string; description: string; clientLabel: string;
+  resultText: string; mediaType: "video" | "image" | "pdf" | "text";
+}> = [
+  {
+    email: "denisse.figueroa@catalogo.kyva.agency",
+    title: "Acompañamiento contra la ansiedad, sesión a sesión",
+    description: "Así se documenta un caso de terapia: el punto de partida (ansiedad que interfería con el trabajo), el plan de sesiones semanales por videollamada y el cierre con herramientas prácticas que la clienta sigue usando. Sin datos personales: solo el proceso y el resultado, con su autorización.",
+    clientLabel: "Clienta en línea · CDMX",
+    resultText: "8 sesiones · la clienta reporta dormir mejor y manejar su ansiedad en el trabajo",
+    mediaType: "video",
+  },
+  {
+    email: "araceli.martinez@catalogo.kyva.agency",
+    title: "Pensión alimenticia resuelta sin juicio largo",
+    description: "Caso familiar documentado paso a paso: demanda inicial, audiencia de conciliación y convenio firmado. El documento adjunto en un caso real sería el convenio (con datos personales tachados); aquí se muestra el formato que un proveedor puede subir.",
+    clientLabel: "Madre de familia · Benito Juárez, CDMX",
+    resultText: "Convenio firmado en 6 semanas, sin llegar a juicio",
+    mediaType: "pdf",
+  },
+  {
+    email: "nestor.duran@catalogo.kyva.agency",
+    title: "De logo improvisado a marca completa en 7 días",
+    description: "Antes y después de una identidad visual: el negocio vendía con un logo hecho en una app gratuita; se entregó logotipo, paleta, tipografía y guía de uso, y el cliente lo aplicó en su local y redes la misma semana.",
+    clientLabel: "Cafetería local · CDMX",
+    resultText: "Identidad completa entregada en 7 días",
+    mediaType: "image",
+  },
+  {
+    email: "jorge.cardenas@catalogo.kyva.agency",
+    title: "Tienda en línea que empezó a vender la primera semana",
+    description: "Video vertical del recorrido: catálogo cargado, pagos configurados y primera venta real. Un caso en video funciona mejor cuando muestra la pantalla y el resultado, no solo al proveedor hablando.",
+    clientLabel: "Repostería artesanal · Guadalajara",
+    resultText: "Primera venta en línea a los 4 días de publicar la tienda",
+    mediaType: "video",
+  },
+  {
+    email: "valeria.sosa@catalogo.kyva.agency",
+    title: "PyME al corriente con el SAT sin multas",
+    description: "Caso en texto: la empresa llegó con 5 meses de atraso contable. Se reconstruyó la contabilidad, se presentaron las declaraciones pendientes y quedó un calendario mensual para que no vuelva a pasar.",
+    clientLabel: "PyME comercial · Puebla",
+    resultText: "5 meses de atraso regularizados · $0 en multas adicionales",
+    mediaType: "text",
+  },
+  {
+    email: "fernanda.ibarra@catalogo.kyva.agency",
+    title: "Redes de un negocio local, de 0 a agenda llena",
+    description: "Foto del set de contenido y el calendario del primer mes: estrategia, diseño y pauta básica para un negocio local que antes solo publicaba de vez en cuando.",
+    clientLabel: "Clínica dental · Mérida",
+    resultText: "Agenda de citas completa 3 semanas seguidas",
+    mediaType: "image",
+  },
+];
+
+async function seedSuccessStories(db: Db): Promise<void> {
+  const existing = await db.select({ id: schema.successStories.id }).from(schema.successStories).where(eq(schema.successStories.isExample, true)).limit(1);
+  if (existing.length > 0) return;
+  for (const ex of EXAMPLE_STORIES) {
+    const owner = (await db.select().from(schema.users).where(eq(schema.users.email, ex.email)).limit(1))[0];
+    if (!owner) continue;
+    const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, owner.id)).limit(1))[0];
+    if (!prof) continue;
+    await db.insert(schema.successStories).values({
+      userId: owner.id,
+      profileId: prof.id,
+      title: ex.title,
+      description: ex.description,
+      category: prof.category,
+      clientLabel: ex.clientLabel,
+      resultText: ex.resultText,
+      mediaType: ex.mediaType,
+      status: "published",
+      moderationStatus: "passed",
+      moderationReason: "",
+      isExample: true,
+    });
+  }
 }
 
 // ---------- Public deployment (Vercel) ----------
@@ -1164,6 +1599,7 @@ const userShape = z.object({
   avatarUrl: z.string(),
   walletBalanceMxn: z.number(),
   mustChangePassword: z.boolean(),
+  isSuperAdmin: z.boolean(),
   // False only for genuinely new accounts that have not yet taken the
   // guided AI tour; the client offers the tour exactly while this is
   // false and calls markTourDone when it ends.
@@ -1197,6 +1633,7 @@ function toUser(u: typeof schema.users.$inferSelect, avatarUrl = "") {
     avatarUrl,
     walletBalanceMxn: u.walletBalanceMxn,
     mustChangePassword: u.mustChangePassword,
+    isSuperAdmin: u.isSuperAdmin,
     tourDone: u.tourCompletedAt !== null,
     createdAt: u.createdAt.toISOString(),
   };
@@ -1491,6 +1928,13 @@ async function seedCatalog(db: Db) {
   // "dilan.admin", no password at all until he activates it from the
   // /admin route with his private one-time activation code.
   await mkUser("Dilan", "admin@kyva.agency", "admin", "Ciudad de México", true, LOCKED_PASSWORD_HASH, true, ADMIN_USERNAME);
+
+  // The SUPER ADMIN (CEO) account: an admin account like the one
+  // above — same locked sentinel, same forced one-time activation —
+  // plus the is_super_admin flag that unlocks /ddadmin. Created (or
+  // repaired: flag re-applied) idempotently on every seed run.
+  const ceoId = await mkUser("Dilan", "ceo@kyva.agency", "admin", "Ciudad de México", true, LOCKED_PASSWORD_HASH, true, SUPER_ADMIN_USERNAME);
+  await db.update(schema.users).set({ isSuperAdmin: true }).where(eq(schema.users.id, ceoId));
 
   const periodEnd = new Date(Date.now() + 30 * 864e5);
   const ensureSub = async (userId: number, plan: "client" | "professional") => {
@@ -2073,6 +2517,11 @@ const supportSubmitResponse = z.object({
   status: z.string(),
 });
 
+const contactSubmitResponse = z.object({
+  ok: z.literal(true),
+  delivered: z.boolean(),
+});
+
 // ---------- admin diagnostics expectations ----------
 // What a healthy KYVA database must contain, stated independently of
 // any migration record: the 12 catalog professionals the seed owns
@@ -2108,7 +2557,7 @@ const SCHEMA_TABLES: string[] = [
   "profile_views", "project_tasks", "project_deliverables", "disputes",
   "reports", "support_entries", "abuse_events", "app_settings",
   "password_resets", "skill_tests", "referrals", "saved_searches",
-  "recurring_plans",
+  "recurring_plans", "contact_messages", "contact_challenges",
 ];
 
 const SCHEMA_COLUMNS: Array<[string, string]> = [
@@ -2392,7 +2841,10 @@ export const Actions = {
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
-      const rows = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin")).limit(1);
+      // Selected by the owner's username, never "the first admin":
+      // the super admin (CEO) is also an admin account and has its
+      // own separate door — it must never leak into this one.
+      const rows = await db.select().from(schema.users).where(eq(schema.users.username, ADMIN_USERNAME)).limit(1);
       return { username: ADMIN_USERNAME, activationRequired: !!rows[0]?.mustChangePassword };
     },
   }),
@@ -2410,7 +2862,7 @@ export const Actions = {
       // Tight attempt budget, recorded in the anti-abuse feed: five
       // tries per hour across the whole platform, then it locks.
       await enforceRateLimit(db, "platform:admin_activation", "admin_activation", 5, 60);
-      const rows = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin")).limit(1);
+      const rows = await db.select().from(schema.users).where(eq(schema.users.username, ADMIN_USERNAME)).limit(1);
       const u = rows[0];
       if (!u || !u.mustChangePassword) {
         throw new Error("La cuenta de administrador ya está activada. Entra con tu usuario y tu contraseña.");
@@ -5753,14 +6205,25 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
       if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
-      // Platform lockout guard: administrator accounts can never be
-      // suspended from the panel (not even by another admin).
+      // Admin accounts are UNTOUCHABLE from the normal admin panel —
+      // in any way: no suspending, no reactivating, nothing. Only the
+      // super admin (CEO) manages admin accounts, exclusively from
+      // /ddadmin. This also makes it impossible for a normal admin to
+      // suspend or otherwise lock out the super admin.
       const target = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
       if (!target[0]) throw new Error("Usuario no encontrado.");
-      if (target[0].accountType === "admin" && args.status === "suspended") {
-        throw new Error("Las cuentas administradoras no se pueden suspender desde el panel.");
+      if (target[0].accountType === "admin") {
+        throw new Error("Las cuentas de administración solo las gestiona el súper admin (CEO) desde /ddadmin.");
       }
       await db.update(schema.users).set({ status: args.status }).where(eq(schema.users.id, args.userId));
+      // Reactivation restores access IMMEDIATELY: getSession and the
+      // write guard read `status` on every call, so flipping the row
+      // back to "active" is all it takes — the account can sign in and
+      // use the platform again on its very next request. The user is
+      // notified either way so the change is never silent.
+      await notify(db, args.userId, "account", args.status === "active"
+        ? "Tu cuenta fue reactivada por KYVA ADMIN: ya puedes iniciar sesión y usar la plataforma de nuevo con normalidad."
+        : "Tu cuenta fue suspendida por KYVA ADMIN. Si crees que es un error, contacta a soporte KYVA.");
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -6646,6 +7109,295 @@ export const Actions = {
     },
   }),
 
+  // ---------- CONTACT US: public form + anti-spam challenge + admin inbox ----------
+
+  getContactChallenge: defineAction({
+    description: "Issues a one-time anti-spam challenge (CAPTCHA) for the public contact form: a small arithmetic question whose token and answer are stored only as SHA-256 hashes server-side. The challenge expires in 10 minutes and is consumed by the first submission attempt.",
+    request: z.object({}),
+    response: z.object({
+      token: z.string(),
+      a: z.number(),
+      op: z.string(),
+      b: z.number(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await enforceRateLimit(db, "global:contact", "contact_challenge", 300, 60);
+      // Opportunistic cleanup: expired challenges never accumulate.
+      await db
+        .delete(schema.contactChallenges)
+        .where(lt(schema.contactChallenges.expiresAt, new Date()));
+      const ops = ["+", "-", "×"] as const;
+      const op = ops[randomIntInclusive(0, 2)] ?? "+";
+      let a = randomIntInclusive(2, 9);
+      let b = randomIntInclusive(2, 9);
+      if (op === "-" && b > a) {
+        const tmp = a;
+        a = b;
+        b = tmp;
+      }
+      if (op === "×") {
+        a = randomIntInclusive(2, 6);
+        b = randomIntInclusive(2, 5);
+      }
+      const answer = op === "+" ? a + b : op === "-" ? a - b : a * b;
+      const token = randomToken(24);
+      await db.insert(schema.contactChallenges).values({
+        tokenHash: await sha256Hex(token),
+        answerHash: await sha256Hex(String(answer)),
+        expiresAt: new Date(Date.now() + 10 * 60_000),
+      });
+      return { token, a, op, b };
+    },
+  }),
+
+  submitContactMessage: defineAction({
+    description: "Receives a message from the public «Contáctanos» form. Anti-spam wall: honeypot field, form timing trap, a one-time server-issued arithmetic CAPTCHA (consumed by the first attempt), and per-email + global rate limits. The message is stored first, then emailed via Resend to KYVA's dedicated contact mailbox (reply-to = the sender), and every KYVA ADMIN account is notified in-app; the response reports whether the email actually went out.",
+    request: z.object({
+      name: z.string().trim().min(2).max(120),
+      email: z
+        .string()
+        .trim()
+        .max(160)
+        .regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "Correo electrónico no válido."),
+      subject: z.enum(["general", "soporte", "ventas", "prensa", "otro"]).default("general"),
+      message: z.string().trim().min(10).max(3000),
+      challengeToken: z.string().trim().min(10).max(200),
+      challengeAnswer: z.string().trim().min(1).max(8),
+      website: z.string().max(200).default(""), // honeypot: people never fill this
+      formElapsedMs: z.number().int().min(0).max(3_600_000).optional().default(0),
+    }),
+    response: contactSubmitResponse,
+    privileged: [HostContracts.readResendEnv],
+    async handler(ctx, args): Promise<z.infer<typeof contactSubmitResponse>> {
+      const db = ctx.db<typeof schema>();
+      const genericFail = "No pudimos enviar tu mensaje. Recarga la página e inténtalo de nuevo.";
+      if (args.website.trim() !== "") {
+        await logSecurityEvent(db, args.email.toLowerCase(), "honeypot");
+        throw new Error(genericFail);
+      }
+      // Timing trap (same rule as registration): a form "filled" in
+      // under 1.5 s was not filled by a person. 0 = not reported by
+      // the client, allowed so direct API calls still work.
+      if (args.formElapsedMs > 0 && args.formElapsedMs < 1500) {
+        await logSecurityEvent(db, args.email.toLowerCase(), "honeypot");
+        throw new Error(genericFail);
+      }
+      // CAPTCHA: the challenge is consumed by THIS attempt either way,
+      // so a wrong answer can never be retried against the same token.
+      const tokenHash = await sha256Hex(args.challengeToken);
+      const found = await db
+        .select()
+        .from(schema.contactChallenges)
+        .where(eq(schema.contactChallenges.tokenHash, tokenHash))
+        .limit(1);
+      const challenge = found[0];
+      if (!challenge || challenge.usedAt || challenge.expiresAt.getTime() < Date.now()) {
+        throw new Error("La verificación anti-spam venció. Pide un reto nuevo e inténtalo de nuevo.");
+      }
+      await db
+        .update(schema.contactChallenges)
+        .set({ usedAt: new Date() })
+        .where(eq(schema.contactChallenges.id, challenge.id));
+      const presented = await sha256Hex(args.challengeAnswer.replace(/\s+/g, ""));
+      if (!safeEqual(presented, challenge.answerHash)) {
+        throw new Error("La respuesta de la verificación anti-spam no es correcta. Pide un reto nuevo e inténtalo de nuevo.");
+      }
+      await enforceRateLimit(db, `email:${args.email.toLowerCase()}`, "contact_submit", 5, 60);
+      await enforceRateLimit(db, "global:contact", "contact_submit", 60, 60);
+
+      const inserted = await db
+        .insert(schema.contactMessages)
+        .values({
+          name: args.name,
+          email: args.email,
+          subject: args.subject,
+          message: args.message,
+          deliveryStatus: "queued",
+        })
+        .returning({ id: schema.contactMessages.id });
+      const rowId = inserted[0]?.id ?? 0;
+      const delivery = await sendContactEmail(ctx, db, {
+        name: args.name,
+        email: args.email,
+        subject: args.subject,
+        message: args.message,
+      });
+      if (rowId > 0 && delivery !== "queued") {
+        await db
+          .update(schema.contactMessages)
+          .set({ deliveryStatus: delivery })
+          .where(eq(schema.contactMessages.id, rowId));
+      }
+      const admins = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.accountType, "admin"));
+      const label = CONTACT_SUBJECT_LABELS[args.subject] ?? "Consulta general";
+      for (const a of admins) {
+        await notify(
+          db,
+          a.id,
+          "contact",
+          delivery === "sent"
+            ? `Nuevo mensaje de contacto (${label}) de ${args.name}: ya se envió al buzón de contacto. Léelo completo en KYVA ADMIN → Mensajes de contacto.`
+            : `Nuevo mensaje de contacto (${label}) de ${args.name}: quedó guardado en KYVA ADMIN → Mensajes de contacto (el aviso por correo está ${delivery === "failed" ? "en reintento pendiente" : "en cola"}).`,
+        );
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, delivered: delivery === "sent" };
+    },
+  }),
+
+  adminContact: defineAction({
+    description: "KYVA ADMIN: the contact inbox — the dedicated contact mailbox destination (changeable), whether automatic email (Resend) is configured, delivery totals, and the latest contact-form messages with their delivery status. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      destinationEmail: z.string(),
+      destinationIsDefault: z.boolean(),
+      emailConfigured: z.boolean(),
+      totals: z.object({
+        total: z.number(),
+        sent: z.number(),
+        queued: z.number(),
+        failed: z.number(),
+      }),
+      messages: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          email: z.string(),
+          subject: z.string(),
+          message: z.string(),
+          deliveryStatus: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    privileged: [HostContracts.readResendEnv],
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, args.adminId))
+        .limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin")
+        throw new Error("Acceso restringido a KYVA ADMIN.");
+      const cfg = await resendConfig(ctx, db);
+      const savedDestination = (await getSetting(db, "contact_email")).trim();
+      const rows = await db
+        .select()
+        .from(schema.contactMessages)
+        .orderBy(desc(schema.contactMessages.id))
+        .limit(100);
+      return {
+        destinationEmail: savedDestination !== "" ? savedDestination : CONTACT_EMAIL_DEFAULT,
+        destinationIsDefault: savedDestination === "",
+        emailConfigured: cfg.configured,
+        totals: {
+          total: rows.length,
+          sent: rows.filter((r) => r.deliveryStatus === "sent").length,
+          queued: rows.filter((r) => r.deliveryStatus === "queued").length,
+          failed: rows.filter((r) => r.deliveryStatus === "failed").length,
+        },
+        messages: rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          email: r.email,
+          subject: r.subject,
+          message: r.message,
+          deliveryStatus: r.deliveryStatus,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  adminSetContactEmail: defineAction({
+    description: "KYVA ADMIN: changes the mailbox that receives the public contact form's messages (stored in app_settings). An empty value restores the owner's dedicated default address. Admin accounts only.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      email: z.string().trim().max(160).default(""),
+    }),
+    response: z.object({ ok: z.literal(true), destinationEmail: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; destinationEmail: string }> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, args.adminId))
+        .limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin")
+        throw new Error("Acceso restringido a KYVA ADMIN.");
+      const email = args.email.trim();
+      if (email !== "" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new Error("Ese correo no es válido. Escribe la dirección completa del buzón de contacto.");
+      }
+      await setSetting(db, "contact_email", email);
+      await notify(
+        db,
+        args.adminId,
+        "security",
+        email === ""
+          ? `El buzón del formulario de contacto volvió a la dirección dedicada de KYVA (${CONTACT_EMAIL_DEFAULT}).`
+          : `El buzón del formulario de contacto ahora es ${email}: solo recibe mensajes de ese formulario.`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const, destinationEmail: email !== "" ? email : CONTACT_EMAIL_DEFAULT };
+    },
+  }),
+
+  adminRetryContactDelivery: defineAction({
+    description: "KYVA ADMIN: re-sends every contact message still queued or failed (up to 50, oldest first) to the contact mailbox through Resend and records each new delivery status. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      ok: z.literal(true),
+      attempted: z.number(),
+      sent: z.number(),
+    }),
+    privileged: [HostContracts.readResendEnv],
+    async handler(ctx, args): Promise<{ ok: true; attempted: number; sent: number }> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, args.adminId))
+        .limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin")
+        throw new Error("Acceso restringido a KYVA ADMIN.");
+      const pending = await db
+        .select()
+        .from(schema.contactMessages)
+        .where(
+          or(
+            eq(schema.contactMessages.deliveryStatus, "queued"),
+            eq(schema.contactMessages.deliveryStatus, "failed"),
+          ),
+        )
+        .orderBy(schema.contactMessages.id)
+        .limit(50);
+      let sent = 0;
+      for (const row of pending) {
+        const delivery = await sendContactEmail(ctx, db, {
+          name: row.name,
+          email: row.email,
+          subject: row.subject,
+          message: row.message,
+        });
+        if (delivery !== row.deliveryStatus) {
+          await db
+            .update(schema.contactMessages)
+            .set({ deliveryStatus: delivery })
+            .where(eq(schema.contactMessages.id, row.id));
+        }
+        if (delivery === "sent") sent++;
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, attempted: pending.length, sent };
+    },
+  }),
+
   adminSupport: defineAction({
     description: "KYVA ADMIN: every sponsorship, collaboration and donation entry with its status, plus support totals, to supervise the program. Admin accounts only.",
     request: z.object({ adminId: z.number().int().positive() }),
@@ -7354,6 +8106,501 @@ export const Actions = {
       await notify(db, prof.userId, "verification", args.isPro
         ? "KYVA ADMIN te incluyó en la curaduría KYVA PRO. Tu insignia PRO se muestra mientras mantengas tu cédula comprobada y tu prueba de habilidad aprobada."
         : "KYVA ADMIN retiró tu curaduría KYVA PRO. Tu nivel de verificación sigue siendo el que marcan tu cédula, tu prueba de habilidad y tu desempeño.");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+  // ---------- SÚPER ADMIN (/ddadmin) — el CEO ----------
+  // The super admin IS an admin (account_type "admin" + is_super_admin)
+  // with elevated powers: it uses /admin exactly like any admin, and
+  // ONLY it can activate, deactivate or delete ADMIN accounts, from
+  // its own door (/ddadmin) with its own username, activation code
+  // and password. Admin accounts can never enter /ddadmin (their
+  // sign-in is refused here), and the super admin itself can never be
+  // suspended or deleted — the actions below refuse any target that
+  // is a super admin, including the caller.
+
+  superAdminAuthStatus: defineAction({
+    description: "Reports the super admin door state for the /ddadmin route: the CEO's unique username and whether the account still awaits its one-time activation.",
+    request: z.object({}),
+    response: z.object({ username: z.string(), activationRequired: z.boolean() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      const rows = await db.select().from(schema.users).where(eq(schema.users.username, SUPER_ADMIN_USERNAME)).limit(1);
+      return { username: SUPER_ADMIN_USERNAME, activationRequired: !!rows[0]?.mustChangePassword };
+    },
+  }),
+
+  superAdminActivate: defineAction({
+    description: "One-time activation of the super admin (CEO) account from the /ddadmin route: the owner presents his private one-time activation code (only its SHA-256 hash is stored; the code is consumed on use) and sets his own strong password. Works only while the account has no password yet.",
+    request: z.object({
+      code: z.string().trim().min(8).max(80),
+      newPassword: z.string().min(12).max(72),
+    }),
+    response: z.object({ user: userShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      await enforceRateLimit(db, "platform:superadmin_activation", "superadmin_activation", 5, 60);
+      const rows = await db.select().from(schema.users).where(eq(schema.users.username, SUPER_ADMIN_USERNAME)).limit(1);
+      const u = rows[0];
+      if (!u || !u.isSuperAdmin || !u.mustChangePassword) {
+        throw new Error("La cuenta de súper admin ya está activada. Entra con tu usuario y tu contraseña.");
+      }
+      const storedHash = await getSetting(db, "superadmin_activation_code_hash");
+      if (!storedHash) {
+        throw new Error("No hay un código de activación vigente para esta cuenta. Pide uno nuevo al equipo de KYVA.");
+      }
+      const presented = await sha256Hex(args.code.replace(/\s+/g, "").toUpperCase());
+      if (presented !== storedHash) {
+        await logSecurityEvent(db, u.email, "login_fail");
+        throw new Error("Código de activación incorrecto. Revisa el código que se te entregó en privado.");
+      }
+      assertPasswordStrength(args.newPassword, u.email);
+      const [updated] = await db
+        .update(schema.users)
+        .set({ passwordHash: await hashPassword(args.newPassword), mustChangePassword: false })
+        .where(eq(schema.users.id, u.id))
+        .returning();
+      await setSetting(db, "superadmin_activation_code_hash", "");
+      await logSecurityEvent(db, u.email, "login_ok");
+      ctx.invalidateQueries();
+      return { user: toUser(updated!) };
+    },
+  }),
+
+  superAdminLogin: defineAction({
+    description: "Super admin sign-in for the /ddadmin route: only the CEO's unique username (dilan.ceo) on the super admin account, with the same brute-force lockout as the admin login. Normal admin accounts are refused here — /ddadmin is the CEO's door only.",
+    request: z.object({
+      username: z.string().trim().max(60),
+      password: z.string().min(1).max(72),
+    }),
+    response: z.object({ user: userShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      const username = args.username.toLowerCase();
+      const rows = await db.select().from(schema.users).where(eq(schema.users.username, username)).limit(1);
+      const u = rows[0];
+      if (!u || u.accountType !== "admin" || !u.isSuperAdmin || username !== SUPER_ADMIN_USERNAME) {
+        await burnPasswordCycle(args.password);
+        throw new Error("Usuario o contraseña incorrectos.");
+      }
+      const fails = await recentSecurityEvents(db, u.email, "login_fail", 15);
+      if (fails >= 5) {
+        throw new Error("Demasiados intentos fallidos. Por seguridad, espera 15 minutos antes de intentarlo de nuevo.");
+      }
+      if (u.mustChangePassword) {
+        await burnPasswordCycle(args.password);
+        await logSecurityEvent(db, u.email, "login_fail");
+        throw new Error(SUPER_ADMIN_SETUP_MSG);
+      }
+      if (u.status === "suspended") throw new Error("Esta cuenta está suspendida. Contacta a soporte KYVA.");
+      const matched = await verifyPassword(args.password, u.passwordHash);
+      if (!matched) {
+        await logSecurityEvent(db, u.email, "login_fail");
+        throw new Error("Usuario o contraseña incorrectos.");
+      }
+      await logSecurityEvent(db, u.email, "login_ok");
+      if (matched === "legacy" || matched === "v2") {
+        await db.update(schema.users).set({ passwordHash: await hashPassword(args.password) }).where(eq(schema.users.id, u.id));
+      }
+      return { user: toUser(u) };
+    },
+  }),
+
+  superAdminAccounts: defineAction({
+    description: "Súper admin (/ddadmin): every admin account (with its activation and status state) plus the full history of admin-account activations, deactivations and deletions. Super admin only.",
+    request: z.object({ superAdminId: z.number().int().positive() }),
+    response: z.object({
+      accounts: z.array(z.object({
+        id: z.number(), name: z.string(), email: z.string(), username: z.string(),
+        status: z.string(), activationPending: z.boolean(), isSuperAdmin: z.boolean(),
+        createdAt: z.string(),
+      })),
+      events: z.array(z.object({
+        id: z.number(), actorName: z.string(), targetName: z.string(), targetEmail: z.string(),
+        targetUsername: z.string(), action: z.string(), createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.superAdminId)).limit(1))[0];
+      if (!me || me.accountType !== "admin" || !me.isSuperAdmin) {
+        throw new Error("Acceso restringido al súper admin (CEO) de KYVA.");
+      }
+      const rows = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin")).orderBy(desc(schema.users.id));
+      const evs = await db.select().from(schema.adminAccountEvents).orderBy(desc(schema.adminAccountEvents.id)).limit(100);
+      return {
+        accounts: rows.map((u) => ({
+          id: u.id, name: u.name, email: u.email, username: u.username,
+          status: u.status, activationPending: u.mustChangePassword, isSuperAdmin: u.isSuperAdmin,
+          createdAt: u.createdAt.toISOString(),
+        })),
+        events: evs.map((e) => ({
+          id: e.id, actorName: e.actorName, targetName: e.targetName, targetEmail: e.targetEmail,
+          targetUsername: e.targetUsername, action: e.action, createdAt: e.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  superAdminSetAdminStatus: defineAction({
+    description: "Súper admin only: activates or deactivates (suspends) an ADMIN account and records the change in the /ddadmin history. Refuses super admin targets — the CEO's account can never be suspended.",
+    request: z.object({
+      superAdminId: z.number().int().positive(),
+      targetUserId: z.number().int().positive(),
+      status: z.enum(["active", "suspended"]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.superAdminId)).limit(1))[0];
+      if (!me || me.accountType !== "admin" || !me.isSuperAdmin) {
+        throw new Error("Acceso restringido al súper admin (CEO) de KYVA.");
+      }
+      const target = (await db.select().from(schema.users).where(eq(schema.users.id, args.targetUserId)).limit(1))[0];
+      if (!target || target.accountType !== "admin") throw new Error("Cuenta de administración no encontrada.");
+      if (target.isSuperAdmin || target.id === me.id) {
+        throw new Error("La cuenta del súper admin no se puede desactivar ni suspender.");
+      }
+      await db.update(schema.users).set({ status: args.status }).where(eq(schema.users.id, target.id));
+      await db.insert(schema.adminAccountEvents).values({
+        actorId: me.id, actorName: me.name,
+        targetId: target.id, targetName: target.name, targetEmail: target.email, targetUsername: target.username,
+        action: args.status === "active" ? "activated" : "deactivated",
+      });
+      await notify(db, target.id, "account", args.status === "active"
+        ? "El súper admin (CEO) reactivó tu cuenta de administración: ya puedes entrar a KYVA ADMIN de nuevo."
+        : "El súper admin (CEO) desactivó tu cuenta de administración: ya no puedes entrar a KYVA ADMIN. Si crees que es un error, contacta al CEO.");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  superAdminDeleteAdmin: defineAction({
+    description: "Súper admin only: permanently deletes an ADMIN account and records the deletion in the /ddadmin history (the history row keeps the account's name, email and username after the account is gone). Refuses super admin targets.",
+    request: z.object({
+      superAdminId: z.number().int().positive(),
+      targetUserId: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.superAdminId)).limit(1))[0];
+      if (!me || me.accountType !== "admin" || !me.isSuperAdmin) {
+        throw new Error("Acceso restringido al súper admin (CEO) de KYVA.");
+      }
+      const target = (await db.select().from(schema.users).where(eq(schema.users.id, args.targetUserId)).limit(1))[0];
+      if (!target || target.accountType !== "admin") throw new Error("Cuenta de administración no encontrada.");
+      if (target.isSuperAdmin || target.id === me.id) {
+        throw new Error("La cuenta del súper admin no se puede eliminar.");
+      }
+      // Clear the rows that reference the account so the delete is
+      // clean. Admin accounts own no marketplace content by design,
+      // but the cleanup covers every personal table anyway (messages,
+      // conversations, proposals, requests, bookings, disputes,
+      // reports, verifications, wallet, reviews, workspace, stories,
+      // referrals and the profile with its services). Shared FINANCIAL
+      // records (contracts, payments, settlements) are never deleted:
+      // if one of those still references the account, the delete is
+      // refused with a clear message and deactivation is the path.
+      const tid = target.id;
+      const myConvs = await db.select({ id: schema.conversations.id }).from(schema.conversations)
+        .where(or(eq(schema.conversations.clientId, tid), eq(schema.conversations.professionalId, tid)));
+      if (myConvs.length > 0) {
+        await db.delete(schema.messages).where(inArray(schema.messages.conversationId, myConvs.map((c) => c.id)));
+        await db.delete(schema.conversations).where(inArray(schema.conversations.id, myConvs.map((c) => c.id)));
+      }
+      await db.delete(schema.messages).where(eq(schema.messages.senderId, tid));
+      const myStories = await db.select({ id: schema.successStories.id }).from(schema.successStories).where(eq(schema.successStories.userId, tid));
+      if (myStories.length > 0) {
+        await db.delete(schema.successStoryLikes).where(inArray(schema.successStoryLikes.storyId, myStories.map((s) => s.id)));
+        await db.delete(schema.successStories).where(eq(schema.successStories.userId, tid));
+      }
+      await db.delete(schema.successStoryLikes).where(eq(schema.successStoryLikes.userId, tid));
+      const myProfiles = await db.select({ id: schema.profiles.id }).from(schema.profiles).where(eq(schema.profiles.userId, tid));
+      if (myProfiles.length > 0) {
+        await db.delete(schema.services).where(inArray(schema.services.profileId, myProfiles.map((p) => p.id)));
+        await db.delete(schema.profileViews).where(inArray(schema.profileViews.profileId, myProfiles.map((p) => p.id)));
+        await db.delete(schema.favorites).where(inArray(schema.favorites.profileId, myProfiles.map((p) => p.id)));
+        await db.delete(schema.bookings).where(inArray(schema.bookings.profileId, myProfiles.map((p) => p.id)));
+        await db.delete(schema.profiles).where(eq(schema.profiles.userId, tid));
+      }
+      await db.delete(schema.notifications).where(eq(schema.notifications.userId, tid));
+      await db.delete(schema.subscriptions).where(eq(schema.subscriptions.userId, tid));
+      await db.delete(schema.passwordResets).where(eq(schema.passwordResets.userId, tid));
+      await db.delete(schema.favorites).where(eq(schema.favorites.userId, tid));
+      await db.delete(schema.savedSearches).where(eq(schema.savedSearches.userId, tid));
+      await db.delete(schema.verifications).where(eq(schema.verifications.userId, tid));
+      await db.delete(schema.walletDeposits).where(eq(schema.walletDeposits.userId, tid));
+      await db.delete(schema.bookings).where(or(eq(schema.bookings.clientId, tid), eq(schema.bookings.professionalId, tid)));
+      await db.delete(schema.disputes).where(eq(schema.disputes.reporterId, tid));
+      await db.delete(schema.reports).where(eq(schema.reports.reporterId, tid));
+      await db.delete(schema.reviews).where(or(eq(schema.reviews.clientId, tid), eq(schema.reviews.professionalId, tid)));
+      await db.delete(schema.projectTasks).where(eq(schema.projectTasks.authorId, tid));
+      await db.delete(schema.projectDeliverables).where(eq(schema.projectDeliverables.authorId, tid));
+      await db.delete(schema.proposals).where(eq(schema.proposals.professionalId, tid));
+      await db.delete(schema.requests).where(eq(schema.requests.clientId, tid));
+      await db.delete(schema.referrals).where(or(eq(schema.referrals.referrerId, tid), eq(schema.referrals.referredId, tid)));
+      try {
+        await db.delete(schema.users).where(eq(schema.users.id, tid));
+      } catch {
+        throw new Error("Esta cuenta de administración tiene registros financieros compartidos (contratos o pagos) que no se pueden borrar sin dañar el historial de otras personas. Desactívala en su lugar: pierde el acceso al instante y el historial queda intacto.");
+      }
+      // History last, only once the account is really gone — with
+      // snapshots, because after the delete this row is the only
+      // record that the admin account ever existed.
+      await db.insert(schema.adminAccountEvents).values({
+        actorId: me.id, actorName: me.name,
+        targetId: target.id, targetName: target.name, targetEmail: target.email, targetUsername: target.username,
+        action: "deleted",
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // ---------- KYVA STORIES: casos de éxito ----------
+
+  listSuccessStories: defineAction({
+    description: "KYVA STORIES feed: published success cases (vertical videos, images, PDF documents and text cases) from real professionals, newest first, optionally filtered by category or media type. Flagged/blocked content never appears here.",
+    request: z.object({
+      viewerId: z.number().int().min(0).default(0),
+      category: z.string().trim().max(60).default(""),
+      mediaType: z.enum(["", "video", "image", "pdf", "text"]).default(""),
+    }),
+    response: z.object({ stories: z.array(storyShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      await seedSuccessStories(db);
+      let rows = await db
+        .select()
+        .from(schema.successStories)
+        .where(eq(schema.successStories.status, "published"))
+        .orderBy(desc(schema.successStories.id));
+      if (args.category) rows = rows.filter((s) => s.category === args.category);
+      if (args.mediaType) rows = rows.filter((s) => s.mediaType === args.mediaType);
+      const stories = await Promise.all(rows.slice(0, 60).map((s) => toStory(db, ctx, s, args.viewerId)));
+      return { stories };
+    },
+  }),
+
+  createSuccessStory: defineAction({
+    description: "Publishes a professional's success case (video, image, PDF or text) after the automatic moderation gate: file signature/size checks, an illegal-content blocklist and AI classification of the text (plus vision checks on images and video poster frames). Blocked content is rejected outright; doubtful content is stored hidden as 'flagged' for KYVA ADMIN review; clean content is published immediately.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      title: z.string().trim().min(5, "El título necesita al menos 5 caracteres.").max(120),
+      description: z.string().trim().max(2000).default(""),
+      category: z.string().trim().max(60).default(""),
+      clientLabel: z.string().trim().max(80).default(""),
+      resultText: z.string().trim().max(160).default(""),
+      contractId: z.number().int().min(0).default(0),
+      mediaType: z.enum(["video", "image", "pdf", "text"]),
+      media: z.object({
+        dataBase64: z.string().min(100).max(42_000_000),
+        mimeType: z.string().min(3).max(80),
+        fileName: z.string().max(160).default(""),
+      }).optional(),
+      thumb: z.object({
+        dataBase64: z.string().min(100).max(9_000_000),
+        mimeType: z.string().min(3).max(80),
+      }).optional(),
+    }),
+    response: z.object({
+      id: z.number(),
+      status: z.string(),
+      moderationStatus: z.string(),
+      moderationReason: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "success_story", 10, 60);
+      const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1))[0];
+      if (!prof) throw new Error("Para publicar casos de éxito primero crea tu perfil profesional: los casos se muestran con tu perfil.");
+      if (args.contractId > 0) {
+        const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
+        if (!c || c.professionalId !== args.userId) throw new Error("Esa contratación no es tuya: solo puedes vincular casos de tus propias contrataciones.");
+      }
+      if (args.mediaType !== "text" && !args.media) {
+        throw new Error(args.mediaType === "video" ? "Falta el video del caso." : args.mediaType === "pdf" ? "Falta el documento PDF del caso." : "Falta la imagen del caso.");
+      }
+      // --- Moderation layer 2+3 (text, then media vision) ---
+      let verdict = await moderateStoryText(ctx, {
+        title: args.title, description: args.description, resultText: args.resultText,
+        clientLabel: args.clientLabel, fileName: args.media?.fileName ?? "",
+      });
+      let mediaBytes: Uint8Array | null = null;
+      let thumbBytes: Uint8Array | null = null;
+      if (args.mediaType === "image" && args.media) {
+        mediaBytes = decodeImageUpload(args.media.dataBase64, args.media.mimeType);
+        verdict = stricterVerdict(verdict, await moderateStoryImage(ctx, args.media, args.title));
+      } else if (args.mediaType === "video" && args.media) {
+        mediaBytes = decodeVideoUpload(args.media.dataBase64, args.media.mimeType);
+        if (args.thumb) {
+          thumbBytes = decodeImageUpload(args.thumb.dataBase64, args.thumb.mimeType);
+          verdict = stricterVerdict(verdict, await moderateStoryImage(ctx, args.thumb, args.title));
+        }
+      } else if (args.mediaType === "pdf" && args.media) {
+        mediaBytes = decodePdfUpload(args.media.dataBase64, args.media.mimeType);
+        if (args.thumb) {
+          thumbBytes = decodeImageUpload(args.thumb.dataBase64, args.thumb.mimeType);
+          verdict = stricterVerdict(verdict, await moderateStoryImage(ctx, args.thumb, args.title));
+        }
+      }
+      if (verdict.status === "blocked") {
+        await db.insert(schema.abuseEvents).values({ actorKey: `user:${args.userId}`, kind: "story_blocked", blocked: true });
+        throw new Error(verdict.reason);
+      }
+      // --- Storage (only after the gate, never before) ---
+      const stamp = `${Date.now()}-${randomSalt().slice(0, 8)}`;
+      let mediaBlobKey = "";
+      let thumbBlobKey = "";
+      if (mediaBytes && args.media) {
+        mediaBlobKey = `stories/${args.userId}/${stamp}-media`;
+        await ctx.blobs.put(mediaBlobKey, mediaBytes, { contentType: args.media.mimeType });
+      }
+      if (thumbBytes && args.thumb) {
+        thumbBlobKey = `stories/${args.userId}/${stamp}-thumb`;
+        await ctx.blobs.put(thumbBlobKey, thumbBytes, { contentType: args.thumb.mimeType });
+      }
+      const [row] = await db
+        .insert(schema.successStories)
+        .values({
+          userId: args.userId,
+          profileId: prof.id,
+          contractId: args.contractId > 0 ? args.contractId : null,
+          title: args.title,
+          description: args.description,
+          category: args.category || prof.category,
+          clientLabel: args.clientLabel,
+          resultText: args.resultText,
+          mediaType: args.mediaType,
+          mediaBlobKey,
+          mediaMime: args.media?.mimeType ?? "",
+          thumbBlobKey,
+          status: verdict.status === "flagged" ? "flagged" : "published",
+          moderationStatus: verdict.status,
+          moderationReason: verdict.reason,
+        })
+        .returning({ id: schema.successStories.id });
+      if (verdict.status === "flagged") {
+        const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+        for (const a of admins) {
+          await notify(db, a.id, "moderation", `Un caso de éxito quedó en revisión por la moderación automática: “${args.title}”. Revísalo en KYVA STORIES → Moderación.`);
+        }
+      }
+      ctx.invalidateQueries();
+      return { id: row!.id, status: verdict.status === "flagged" ? "flagged" : "published", moderationStatus: verdict.status, moderationReason: verdict.reason };
+    },
+  }),
+
+  toggleStoryLike: defineAction({
+    description: "Likes or unlikes a published success case. One like per account.",
+    request: z.object({ userId: z.number().int().positive(), storyId: z.number().int().positive() }),
+    response: z.object({ liked: z.boolean(), likesCount: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      const story = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.storyId)).limit(1))[0];
+      if (!story || story.status !== "published") throw new Error("Caso no encontrado.");
+      const mine = await db.select().from(schema.successStoryLikes).where(and(eq(schema.successStoryLikes.storyId, args.storyId), eq(schema.successStoryLikes.userId, args.userId)));
+      let liked: boolean;
+      if (mine.length > 0) {
+        await db.delete(schema.successStoryLikes).where(eq(schema.successStoryLikes.id, mine[0]!.id));
+        liked = false;
+      } else {
+        await db.insert(schema.successStoryLikes).values({ storyId: args.storyId, userId: args.userId });
+        liked = true;
+      }
+      const all = await db.select({ id: schema.successStoryLikes.id }).from(schema.successStoryLikes).where(eq(schema.successStoryLikes.storyId, args.storyId));
+      ctx.invalidateQueries();
+      return { liked, likesCount: all.length };
+    },
+  }),
+
+  recordStoryView: defineAction({
+    description: "Counts one view of a published success case (called by the feed when a case becomes visible).",
+    request: z.object({ storyId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const story = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.storyId)).limit(1))[0];
+      if (story && story.status === "published") {
+        await db.update(schema.successStories).set({ viewsCount: story.viewsCount + 1 }).where(eq(schema.successStories.id, story.id));
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  mySuccessStories: defineAction({
+    description: "The professional's own success cases in every state (published, flagged for review, rejected) with their moderation reasons.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({ stories: z.array(storyShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.successStories).where(eq(schema.successStories.userId, args.userId)).orderBy(desc(schema.successStories.id));
+      const stories = await Promise.all(rows.map((s) => toStory(db, ctx, s, args.userId)));
+      return { stories };
+    },
+  }),
+
+  deleteSuccessStory: defineAction({
+    description: "Deletes a success case: its owner, or KYVA ADMIN as moderation.",
+    request: z.object({ userId: z.number().int().positive(), storyId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const story = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.storyId)).limit(1))[0];
+      if (!story) throw new Error("Caso no encontrado.");
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      const isAdmin = me?.accountType === "admin";
+      if (story.userId !== args.userId && !isAdmin) throw new Error("Solo puedes eliminar tus propios casos de éxito.");
+      await db.delete(schema.successStoryLikes).where(eq(schema.successStoryLikes.storyId, story.id));
+      await db.delete(schema.successStories).where(eq(schema.successStories.id, story.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  adminStoryQueue: defineAction({
+    description: "KYVA ADMIN moderation queue for KYVA STORIES: success cases the automatic gate flagged for human review, with the gate's reason. Admin accounts only (the super admin included).",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({ stories: z.array(storyShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = (await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1))[0];
+      if (!admin || admin.accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.successStories).where(eq(schema.successStories.status, "flagged")).orderBy(desc(schema.successStories.id));
+      const stories = await Promise.all(rows.map((s) => toStory(db, ctx, s, args.adminId)));
+      return { stories };
+    },
+  }),
+
+  adminModerateStory: defineAction({
+    description: "KYVA ADMIN decides a flagged success case: approve publishes it in the feed; reject hides it permanently. The provider is notified either way. Admin accounts only.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      storyId: z.number().int().positive(),
+      decision: z.enum(["approved", "rejected"]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = (await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1))[0];
+      if (!admin || admin.accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const story = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.storyId)).limit(1))[0];
+      if (!story || story.status !== "flagged") throw new Error("Este caso ya no está en revisión.");
+      if (args.decision === "approved") {
+        await db.update(schema.successStories).set({ status: "published", moderationStatus: "passed", moderationReason: "" }).where(eq(schema.successStories.id, story.id));
+        await notify(db, story.userId, "moderation", `KYVA ADMIN aprobó tu caso de éxito “${story.title}”: ya está publicado en KYVA STORIES.`);
+      } else {
+        await db.update(schema.successStories).set({ status: "rejected", moderationStatus: "blocked", moderationReason: story.moderationReason || "Rechazado por KYVA ADMIN en revisión manual." }).where(eq(schema.successStories.id, story.id));
+        await notify(db, story.userId, "moderation", `KYVA ADMIN no aprobó tu caso de éxito “${story.title}”. Motivo de la moderación automática: ${story.moderationReason || "contenido no apto para el feed"}.`);
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
     },

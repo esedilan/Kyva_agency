@@ -17,6 +17,13 @@ export const users = sqliteTable("users", {
   // the administrator enters exclusively through the /admin route with
   // this username, never through the public email login.
   username: text("username").notNull().default(""),
+  // Super admin (CEO): the account is a normal "admin" account PLUS
+  // this flag. It keeps every /admin power and exclusively gains the
+  // /ddadmin powers over admin accounts (activate / deactivate /
+  // delete). No normal admin action may touch an admin account.
+  isSuperAdmin: integer("is_super_admin", { mode: "boolean" })
+    .notNull()
+    .default(false),
   passwordHash: text("password_hash").notNull(),
   phone: text("phone").notNull().default(""),
   accountType: text("account_type", {
@@ -783,6 +790,91 @@ export const savedSearches = sqliteTable("saved_searches", {
   createdAt: ts("created_at"),
 });
 
+// ---------- Super admin (/ddadmin): admin-account change history ----------
+// Every activation, deactivation and deletion of an ADMIN account by
+// the super admin is recorded here with text snapshots of both sides,
+// so the history survives even the deletion it may describe. Only the
+// super admin (CEO) can write or read this log.
+
+export const adminAccountEvents = sqliteTable("admin_account_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  actorId: integer("actor_id").notNull(),
+  actorName: text("actor_name").notNull().default(""),
+  // No FK on the target: a deleted admin's history must remain readable.
+  targetId: integer("target_id").notNull(),
+  targetName: text("target_name").notNull().default(""),
+  targetEmail: text("target_email").notNull().default(""),
+  targetUsername: text("target_username").notNull().default(""),
+  action: text("action", { enum: ["activated", "deactivated", "deleted"] }).notNull(),
+  createdAt: ts("created_at"),
+});
+
+// ---------- KYVA STORIES: success cases (casos de éxito) ----------
+// A professional publishes a real result from a contract they delivered:
+// a vertical video (TikTok-style feed), an image, a PDF document or a
+// text-only case. Every upload passes an AUTOMATIC moderation gate
+// before it can appear: file signature/size checks, a deterministic
+// illegal-content blocklist over the text, and AI classification of the
+// text (plus vision classification of images and of a video's poster
+// frame). `blocked` content is never stored as public; `flagged`
+// content is stored but hidden from the feed until KYVA ADMIN reviews
+// it; only `passed` content is published. Seeded demonstration cases
+// carry isExample=1 and are labeled "Ejemplo" everywhere they render —
+// they illustrate the format and are never presented as real client
+// results.
+
+export const successStories = sqliteTable("success_stories", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  profileId: integer("profile_id").references(() => profiles.id),
+  // The contract this case comes from, when the provider links one of
+  // their own contracts (ownership is enforced server-side).
+  contractId: integer("contract_id"),
+  title: text("title").notNull(),
+  description: text("description").notNull().default(""),
+  category: text("category").notNull().default(""),
+  // How the client is credited in public: a display label the provider
+  // chooses (e.g. "Restaurante en CDMX") — never a private identifier.
+  clientLabel: text("client_label").notNull().default(""),
+  // The concrete outcome, in the provider's own words ("+40% de
+  // reservaciones en 2 meses"). Empty when they state none.
+  resultText: text("result_text").notNull().default(""),
+  mediaType: text("media_type", { enum: ["video", "image", "pdf", "text"] })
+    .notNull()
+    .default("text"),
+  mediaBlobKey: text("media_blob_key").notNull().default(""),
+  mediaMime: text("media_mime").notNull().default(""),
+  // Poster/cover image for videos and PDFs (owned blob).
+  thumbBlobKey: text("thumb_blob_key").notNull().default(""),
+  status: text("status", { enum: ["published", "flagged", "rejected"] })
+    .notNull()
+    .default("published"),
+  moderationStatus: text("moderation_status", {
+    enum: ["passed", "flagged", "blocked"],
+  })
+    .notNull()
+    .default("passed"),
+  moderationReason: text("moderation_reason").notNull().default(""),
+  isExample: integer("is_example", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  viewsCount: integer("views_count").notNull().default(0),
+  createdAt: ts("created_at"),
+});
+
+export const successStoryLikes = sqliteTable("success_story_likes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  storyId: integer("story_id")
+    .notNull()
+    .references(() => successStories.id),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  createdAt: ts("created_at"),
+});
+
 // ---------- Recurring plans (contratos recurrentes) ----------
 // A monthly plan with one professional (e.g. 4 sessions a month,
 // monthly maintenance). Creation charges the first month immediately
@@ -790,6 +882,61 @@ export const savedSearches = sqliteTable("saved_searches", {
 // charge creates its own contract + payment + settlement, and
 // cancelling is one step that stops every future charge (the current
 // paid month is never clawed back).
+
+// ---------- CONTACT US: the platform's single contact inbox ----------
+// The owner dedicated ONE mailbox to the public "Contáctanos" form
+// (kyvaagency@gmail.com, created by him for exactly this purpose and
+// used for nothing else — password recovery keeps its own flow and
+// KYVA CONNECT stays in-app). Every submission is stored FIRST in
+// contact_messages and only then emailed to that mailbox through
+// Resend, so a message is never lost when email is unconfigured or a
+// send fails: KYVA ADMIN reads the same rows, sees each delivery
+// status, and can re-send the pending ones. The destination lives in
+// app_settings ("contact_email") so KYVA ADMIN can change it; the
+// code default is the owner's dedicated address.
+
+export const contactMessages = sqliteTable("contact_messages", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  email: text("email").notNull(),
+  subject: text("subject", {
+    enum: ["general", "soporte", "ventas", "prensa", "otro"],
+  })
+    .notNull()
+    .default("general"),
+  message: text("message").notNull(),
+  // Delivery to the contact mailbox: `sent` = Resend accepted it,
+  // `queued` = stored safely, email not configured yet (KYVA ADMIN
+  // can re-send), `failed` = Resend was configured but rejected the
+  // send (e.g. the free-plan sender may only write to the Resend
+  // account's own address until a domain is verified).
+  deliveryStatus: text("delivery_status", {
+    enum: ["sent", "queued", "failed"],
+  })
+    .notNull()
+    .default("queued"),
+  createdAt: ts("created_at"),
+});
+
+// ---------- CONTACT US: server-issued anti-spam challenges (CAPTCHA) ----------
+// The contact form is public and account-less, so before a message is
+// accepted the server issues a one-time arithmetic challenge: only
+// SHA-256 hashes of the token and of the answer are stored, the token
+// expires in 10 minutes, and a challenge is consumed by its FIRST
+// submission attempt (right or wrong), so answers cannot be brute-
+// forced by replay. Combined with the form's honeypot field, its
+// timing trap and per-email/global rate limits (abuse_events), this
+// is the form's anti-spam wall — no third-party CAPTCHA keys exist in
+// the deployment, so the challenge is KYVA's own.
+
+export const contactChallenges = sqliteTable("contact_challenges", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  tokenHash: text("token_hash").notNull(),
+  answerHash: text("answer_hash").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  usedAt: integer("used_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+});
 
 export const recurringPlans = sqliteTable("recurring_plans", {
   id: integer("id").primaryKey({ autoIncrement: true }),

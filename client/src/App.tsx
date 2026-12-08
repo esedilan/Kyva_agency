@@ -9,8 +9,8 @@ import { flushSync } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeftRight, ArrowRight, Bell, Briefcase, CalendarClock, ChevronDown, CreditCard, Heart, HelpCircle, Home,
-LayoutDashboard, LogOut, MessageCircle, PlusCircle, Search, Settings,
-ShieldCheck, Sparkles, Trash2, TriangleAlert, User, Wallet, FileText, X,
+LayoutDashboard, LogOut, MessageCircle, Play, PlusCircle, Search, Settings,
+ShieldCheck, Trash2, TriangleAlert, User, Wallet, FileText, X,
 } from "lucide-react";
 import { api } from "./api";
 import type { Route, Shell } from "./types";
@@ -18,15 +18,16 @@ import { Avatar, Logo, fmtDate, type SessionUser } from "./ui";
 import { getLang, setLang as setLangModule, t, type Lang, type ThemePref } from "./i18n";
 import { LanguageToggle, ThemeToggle, applyTheme, loadThemePref } from "./appearance";
 import {
-AdminLogin, Explore, ForgotPassword, GuaranteePage, Help, Landing, Login, Plans, ProfessionalPage, Register,
-RequestDetail, RequestsBoard, SupportPage,
+AdminLogin, ContactPage, Explore, ForgotPassword, GuaranteePage, Help, Landing, Login, Plans, ProfessionalPage, Register,
+RequestDetail, RequestsBoard, SuperAdminLogin, SupportPage,
 } from "./views-public";
 import {
 Account, Accounting, Admin, Bookings, Chat, Checkout, Contracts, Dashboard, Favorites,
-Membership, MyPayments, Notifications, ProfileEdit, PublishRequest,
+Membership, MyPayments, Notifications, ProfileEdit, PublishRequest, SuperAdmin,
 Verification, WalletView,
 } from "./views-app";
 import { AiMatch } from "./views-new";
+import { SuccessStories } from "./views-stories";
 import { GuidedTour } from "./tour";
 import { ensureChatKeys } from "./e2ee";
 
@@ -286,6 +287,7 @@ export function App() {
   const [route, setRoute] = useState<Route>(() => {
     try {
       const path = window.location.pathname.replace(/\/+$/, "");
+      if (path === "/ddadmin" || path.endsWith("/ddadmin")) return { name: "superadmin-login" };
       if (path === "/admin" || path.endsWith("/admin")) return { name: "admin-login" };
     } catch { /* noop */ }
     return { name: "home" };
@@ -655,8 +657,11 @@ export function App() {
       explore: t("nav.explore"),
       requests: t("nav.requests"),
       aimatch: t("nav.aimatch"),
+      stories: t("nav.stories"),
+      superadmin: t("superlogin.title"),
       plans: t("nav.plans"),
       support: t("nav.support"),
+      contact: t("nav.contact"),
       help: t("nav.help"),
       dashboard: t("menu.dashboard"),
       chat: t("menu.messages"),
@@ -680,7 +685,7 @@ export function App() {
   const isAdmin = user?.accountType === "admin";
   // Immersive detail routes carry their own bottom action bar, so the app
   // navigation slides away instead of covering it (Fever-style detail).
-  const isDetailRoute = route.name === "professional" || route.name === "request";
+  const isDetailRoute = route.name === "professional" || route.name === "request" || route.name === "stories";
   // The account hub sheet lives inside the header's stacking context, so
   // the root-level bottom navigation would paint over its lower rows
   // (language, logout). While the hub is open the nav slides away too —
@@ -781,8 +786,10 @@ export function App() {
             {navLink(t("nav.professionals"), { name: "explore", focus: "professionals" }, (route.name === "explore" && route.focus === "professionals") || route.name === "professional")}
             {navLink(t("nav.requests"), { name: "requests" }, route.name === "requests" || route.name === "request")}
             {navLink(t("nav.aimatch"), { name: "aimatch" }, route.name === "aimatch")}
+            {navLink(t("nav.stories"), { name: "stories" }, route.name === "stories")}
             {navLink(t("nav.plans"), { name: "plans" }, route.name === "plans")}
             {navLink(t("nav.help"), { name: "help" }, route.name === "help", "hidden xl:inline-flex")}
+            {navLink(t("nav.contact"), { name: "contact" }, route.name === "contact", "hidden xl:inline-flex")}
           </nav>
           <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
             <span className="hidden xl:inline-flex">
@@ -905,7 +912,9 @@ export function App() {
                               { label: t("menu.membership"), Icon: ShieldCheck, r: { name: "membership" } as Route },
                               { label: t("menu.verified"), Icon: ShieldCheck, r: { name: "verification" } as Route },
                               { label: t("menu.account"), Icon: Settings, r: { name: "account" } as Route },
+                              { label: t("nav.stories"), Icon: Play, r: { name: "stories" } as Route },
                               ...(isAdmin ? [{ label: t("menu.admin"), Icon: ShieldCheck, r: { name: "admin" } as Route }] : []),
+                              ...(user.isSuperAdmin ? [{ label: "Súper Admin · CEO (/ddadmin)", Icon: ShieldCheck, r: { name: "superadmin" } as Route }] : []),
                             ].map(({ label, Icon, r }) => (
                               <button key={label} type="button" role="menuitem" onClick={() => go(r)} className="flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left text-sm font-semibold text-[var(--text)] transition hover:bg-[var(--surface-2)] active:scale-[0.99]">
                                 <Icon size={17} className="shrink-0 text-[var(--dim)]" aria-hidden="true" /> {label}
@@ -964,12 +973,14 @@ export function App() {
       <main className="clip-x flex-1 pb-32 lg:pb-0">
         {route.name === "home" && <Landing shell={shell} />}
         {route.name === "aimatch" && <AiMatch shell={shell} />}
+        {route.name === "stories" && <SuccessStories shell={shell} />}
         {route.name === "explore" && <Explore shell={shell} initialQuery={route.query ?? ""} initialCategory={route.category ?? ""} focus={route.focus} key={`${route.query ?? ""}|${route.category ?? ""}|${route.focus ?? ""}`} />}
         {route.name === "professional" && <ProfessionalPage shell={shell} profileId={route.profileId} />}
         {route.name === "requests" && <RequestsBoard shell={shell} initialCategory={route.category ?? ""} />}
         {route.name === "request" && <RequestDetail shell={shell} requestId={route.requestId} />}
         {route.name === "plans" && <Plans shell={shell} />}
         {route.name === "support" && <SupportPage shell={shell} />}
+        {route.name === "contact" && <ContactPage shell={shell} />}
         {route.name === "guarantee" && <GuaranteePage shell={shell} />}
         {route.name === "help" && <Help shell={shell} />}
         {route.name === "login" && <Login shell={shell} />}
@@ -992,6 +1003,8 @@ export function App() {
         {route.name === "account" && (user ? <Account shell={shell} /> : <Login shell={shell} />)}
         {route.name === "admin-login" && <AdminLogin shell={shell} />}
         {route.name === "admin" && (user ? <Admin shell={shell} /> : <AdminLogin shell={shell} />)}
+        {route.name === "superadmin-login" && <SuperAdminLogin shell={shell} />}
+        {route.name === "superadmin" && (user?.isSuperAdmin ? <SuperAdmin shell={shell} /> : <SuperAdminLogin shell={shell} />)}
       </main>
 
       <footer className="border-t border-[var(--border)] bg-[var(--navy)] text-white">
@@ -1008,6 +1021,7 @@ export function App() {
               <li><button type="button" onClick={() => go({ name: "publish" })} className="py-1 text-white/80 hover:text-white">{t("footer.publish")}</button></li>
               <li><button type="button" onClick={() => go({ name: "plans" })} className="py-1 text-white/80 hover:text-white">{t("footer.plans")}</button></li>
               <li><button type="button" onClick={() => go({ name: "aimatch" })} className="py-1 text-white/80 hover:text-white">KYVA AI MATCH</button></li>
+              <li><button type="button" onClick={() => go({ name: "stories" })} className="py-1 text-white/80 hover:text-white">{t("nav.stories")}</button></li>
             </ul>
           </nav>
           <nav aria-label={t("footer.trust")}>
@@ -1015,6 +1029,7 @@ export function App() {
             <ul className="mt-3 space-y-2 text-sm font-semibold">
               <li><button type="button" onClick={() => go({ name: "guarantee" })} className="py-1 text-white/80 hover:text-white">{t("nav.guarantee")}</button></li>
               <li><button type="button" onClick={() => go({ name: "support" })} className="py-1 text-white/80 hover:text-white">{t("footer.support")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "contact" })} className="py-1 text-white/80 hover:text-white">{t("nav.contact")}</button></li>
               <li><button type="button" onClick={() => go({ name: "verification" })} className="py-1 text-white/80 hover:text-white">{t("footer.verified")}</button></li>
               <li><button type="button" onClick={() => go({ name: "help" })} className="py-1 text-white/80 hover:text-white">{t("footer.payHelp")}</button></li>
               <li><button type="button" onClick={() => go({ name: "help" })} className="py-1 text-white/80 hover:text-white">{t("footer.helpCenter")}</button></li>
@@ -1046,7 +1061,7 @@ export function App() {
           {[
             { label: t("navm.home"), Icon: Home, r: { name: "home" } as Route, active: route.name === "home" },
             { label: t("navm.explore"), Icon: Search, r: { name: "explore" } as Route, active: route.name === "explore" },
-            { label: "AI MATCH", Icon: Sparkles, r: { name: "aimatch" } as Route, active: route.name === "aimatch" },
+            { label: t("navm.stories"), Icon: Play, r: { name: "stories" } as Route, active: route.name === "stories" },
             { label: t("navm.messages"), Icon: MessageCircle, r: { name: "chat" } as Route, active: route.name === "chat", badge: unreadM },
             { label: user ? t("navm.panel") : t("navm.help"), Icon: user ? LayoutDashboard : HelpCircle, r: (user ? { name: "dashboard" } : { name: "help" }) as Route, active: route.name === "dashboard" || (!user && route.name === "help") },
           ].map(({ label, Icon, r, active, badge }) => (

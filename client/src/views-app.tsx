@@ -3843,6 +3843,157 @@ function AdminEmailPanel({ adminId }: { adminId: number }) {
   );
 }
 
+// ---------------- KYVA ADMIN · contact inbox ----------------
+// Supervision for the public «Contáctanos» form: the dedicated contact
+// mailbox (changeable here), the delivery state of every message the
+// form has produced, and a re-send for the ones still queued or failed
+// (email unconfigured, or Resend rejecting the free-plan sender). The
+// messages themselves are the same rows the form stored — nothing is
+// only-in-email, so nothing can be lost.
+
+function AdminContactPanel({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const inbox = useQuery({ queryKey: ["adminContact", adminId], queryFn: () => api.adminContact({ adminId }) });
+  const [dest, setDest] = useState("");
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    if (inbox.data) setDest(inbox.data.destinationEmail);
+  }, [inbox.data?.destinationEmail]);
+  const saveDest = useMutation({
+    mutationFn: async (email: string) => await api.adminSetContactEmail({ adminId, email }),
+    onSuccess: () => {
+      setMsg(t("admincontact.saved"));
+      setErr("");
+      qc.invalidateQueries({ queryKey: ["adminContact", adminId] });
+    },
+    onError: (e) => {
+      setErr(e instanceof Error ? e.message : "No se pudo guardar el buzón.");
+      setMsg("");
+    },
+  });
+  const retry = useMutation({
+    mutationFn: async () => await api.adminRetryContactDelivery({ adminId }),
+    onSuccess: (r) => {
+      setMsg(`Reenvío terminado: ${r.sent} de ${r.attempted} mensajes pendientes llegaron al buzón de contacto.`);
+      setErr("");
+      qc.invalidateQueries({ queryKey: ["adminContact", adminId] });
+    },
+    onError: (e) => {
+      setErr(e instanceof Error ? e.message : "No se pudo reenviar.");
+      setMsg("");
+    },
+  });
+  const d = inbox.data;
+  const pendingCount = d ? d.totals.queued + d.totals.failed : 0;
+  const statusChip = (s: string) =>
+    s === "sent"
+      ? { label: t("admincontact.statusSent"), cls: "bg-[var(--green-soft)] text-[var(--green)]" }
+      : s === "failed"
+        ? { label: t("admincontact.statusFailed"), cls: "bg-[var(--red-soft)] text-[var(--red)]" }
+        : { label: t("admincontact.statusQueued"), cls: "bg-[var(--amber-soft)] text-[var(--amber)]" };
+  return (
+    <section aria-labelledby="adm-contact-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 id="adm-contact-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+        <Mail size={20} className="text-[var(--accent)]" aria-hidden="true" /> {t("admincontact.title")}
+      </h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("admincontact.body")}</p>
+      <p className={`mt-3 rounded-lg px-3 py-2.5 text-xs font-bold ${d?.emailConfigured ? "bg-[var(--green-soft)] text-[var(--green)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`} role="status">
+        {inbox.isPending ? t("resend.loading") : d?.emailConfigured ? t("admincontact.emailOn") : t("admincontact.emailOff")}
+      </p>
+
+      <form
+        className="mt-4 flex flex-wrap items-end gap-2.5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setMsg("");
+          setErr("");
+          saveDest.mutate(dest.trim());
+        }}
+      >
+        <div className="min-w-[16rem] flex-1">
+          <label className={labelCls} htmlFor="contact-dest-email">{t("admincontact.destination")}</label>
+          <input
+            id="contact-dest-email"
+            className={inputCls}
+            {...FIELDS.adminSetContactEmail.email}
+            type="email"
+            value={dest}
+            onChange={(e) => setDest(e.target.value)}
+            autoComplete="off"
+          />
+          {d?.destinationIsDefault && <p className="mt-1.5 text-xs font-medium text-[var(--dim)]">{t("admincontact.destinationDefault")}</p>}
+        </div>
+        <button
+          type="submit"
+          disabled={saveDest.isPending || !dest.trim()}
+          className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+        >
+          {t("admincontact.save")}
+        </button>
+        {d && !d.destinationIsDefault && (
+          <button
+            type="button"
+            disabled={saveDest.isPending}
+            onClick={() => { setMsg(""); setErr(""); saveDest.mutate(""); }}
+            className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)] disabled:opacity-50"
+          >
+            {t("admincontact.reset")}
+          </button>
+        )}
+      </form>
+      {msg && <p className="mt-2.5 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-xs font-bold text-[var(--green)]" role="status">{msg}</p>}
+      {err && <p className="mt-2.5 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-xs font-bold text-[var(--red)]" role="alert">{err}</p>}
+
+      {d && (
+        <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {([
+            [String(d.totals.total), t("admincontact.total")],
+            [String(d.totals.sent), t("admincontact.sent")],
+            [String(d.totals.queued), t("admincontact.queued")],
+            [String(d.totals.failed), t("admincontact.failed")],
+          ] as Array<[string, string]>).map(([value, label]) => (
+            <div key={label} className="rounded-xl bg-[var(--surface-2)] p-3.5">
+              <p className="text-lg font-extrabold text-[var(--text)]">{value}</p>
+              <p className="mt-0.5 text-[11px] font-semibold leading-snug text-[var(--faint)]">{label}</p>
+            </div>
+          ))}
+        </div>
+      )}
+      {pendingCount > 0 && (
+        <button
+          type="button"
+          disabled={retry.isPending}
+          onClick={() => { setMsg(""); setErr(""); retry.mutate(); }}
+          className="mt-4 inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-4 py-2.5 text-xs font-extrabold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-60"
+        >
+          <Send size={13} aria-hidden="true" /> {t("admincontact.retry")} ({pendingCount})
+        </button>
+      )}
+
+      <div className="mt-4 space-y-2.5">
+        {d && d.messages.length === 0 && (
+          <p className="text-sm font-medium text-[var(--dim)]">{t("admincontact.empty")}</p>
+        )}
+        {d?.messages.map((m) => {
+          const chip = statusChip(m.deliveryStatus);
+          return (
+            <article key={m.id} className="rounded-xl border border-[var(--border)] p-4">
+              <p className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+                {m.name}
+                <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-extrabold text-[var(--accent)]">{t(`contact.subject.${m.subject as "general" | "soporte" | "ventas" | "prensa" | "otro"}`)}</span>
+                <span className={`rounded-full px-2 py-0.5 text-[11px] font-extrabold ${chip.cls}`}>{chip.label}</span>
+              </p>
+              <p className="mt-1 text-xs font-medium text-[var(--dim)]">{m.email} · {fmtDateTime(m.createdAt)}</p>
+              <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--dim)]">{m.message}</p>
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 // ---------------- KYVA ADMIN · password recovery queue ----------------
 // Backup queue for "¿Se te olvidó la contraseña?". With automatic
 // email (Resend panel above) the code is emailed by the server and the
@@ -3928,7 +4079,12 @@ export function Admin({ shell }: { shell: Shell }) {
   });
   const setStatus = useMutation({
     mutationFn: async (args: { userId: number; status: "active" | "suspended" }) => await api.adminSetUserStatus({ adminId, userId: args.userId, status: args.status }),
-    onSuccess: () => { setNotice("Estado de la cuenta actualizado."); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
+    onSuccess: (_d, vars) => {
+      setNotice(vars.status === "active"
+        ? "Cuenta reactivada: el acceso se restauró de inmediato — ya puede iniciar sesión y usar la plataforma de nuevo."
+        : "Cuenta suspendida: perdió el acceso de inmediato, incluso con una sesión abierta.");
+      qc.invalidateQueries({ queryKey: ["admin", adminId] });
+    },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar."),
   });
   const resolve = useMutation({
@@ -4042,6 +4198,8 @@ export function Admin({ shell }: { shell: Shell }) {
       <AdminEmailPanel adminId={adminId} />
 
       <AdminPasswordResetsPanel adminId={adminId} />
+
+      <AdminContactPanel adminId={adminId} />
 
       {/* KYVA SUPPORT — sponsorships, collaborations and donations
           supervision: only entries the admin activates appear on the
@@ -4400,9 +4558,12 @@ export function Admin({ shell }: { shell: Shell }) {
 
       <section aria-labelledby="adm-users-h" className="mt-9">
         <h2 id="adm-users-h" className="text-xl font-extrabold text-[var(--text)]">Usuarios</h2>
+        <p className="mt-1.5 text-xs font-medium leading-relaxed text-[var(--dim)]">
+          Suspender quita el acceso al instante; reactivar lo restaura al instante. Las cuentas de administración no se tocan desde aquí: solo el súper admin (CEO) las gestiona, desde /ddadmin.
+        </p>
         <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
           {data.data.users.map((u) => (
-            <li key={u.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
+            <li key={u.id} className={`flex flex-wrap items-center gap-3 px-4 py-3 ${u.status === "suspended" ? "bg-[var(--red-soft)]/50" : ""}`}>
               <Avatar name={u.name} size={36} src={u.avatarUrl} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm font-bold text-[var(--text)]">{u.name}</span>
@@ -4410,15 +4571,27 @@ export function Admin({ shell }: { shell: Shell }) {
               </span>
               <Chip tone={u.status === "active" ? "green" : "red"}>{u.status === "active" ? "Activa" : "Suspendida"}</Chip>
               {u.accountType !== "admin" && (
-                <button
-                  type="button"
-                  disabled={setStatus.isPending}
-                  onClick={() => setStatus.mutate({ userId: u.id, status: u.status === "active" ? "suspended" : "active" })}
-                  className="rounded-lg bg-[var(--surface-2)] px-3 py-2 text-xs font-bold text-[var(--text)]"
-                >
-                  {u.status === "active" ? "Suspender" : "Reactivar"}
-                </button>
+                u.status === "active" ? (
+                  <button
+                    type="button"
+                    disabled={setStatus.isPending}
+                    onClick={() => setStatus.mutate({ userId: u.id, status: "suspended" })}
+                    className="rounded-lg bg-[var(--surface-2)] px-3 py-2 text-xs font-bold text-[var(--text)] transition active:scale-95 disabled:opacity-60"
+                  >
+                    Suspender
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={setStatus.isPending}
+                    onClick={() => setStatus.mutate({ userId: u.id, status: "active" })}
+                    className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-xs font-bold text-white shadow-[0_8px_18px_rgba(20,164,110,0.35)] transition active:scale-95 disabled:opacity-60"
+                  >
+                    Reactivar cuenta
+                  </button>
+                )
               )}
+              {u.accountType === "admin" && <span className="text-[11px] font-bold text-[var(--faint)]">Se gestiona en /ddadmin</span>}
             </li>
           ))}
         </ul>
@@ -4460,6 +4633,163 @@ export function Admin({ shell }: { shell: Shell }) {
             </li>
           ))}
         </ul>
+      </section>
+    </div>
+  );
+}
+
+// ---------- /ddadmin — SÚPER ADMIN (CEO) ----------
+// The super admin is an admin with elevated powers: this panel is the
+// EXCLUSIVE place where admin accounts are activated, deactivated or
+// deleted, with the full history of those changes. Normal admins
+// never see it and the server refuses their calls.
+
+export function SuperAdmin({ shell }: { shell: Shell }) {
+  const superAdminId = shell.user!.id;
+  const qc = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState(0);
+  const data = useQuery({ queryKey: ["superAdminAccounts", superAdminId], queryFn: () => api.superAdminAccounts({ superAdminId }) });
+  const setStatus = useMutation({
+    mutationFn: async (args: { targetUserId: number; status: "active" | "suspended" }) => await api.superAdminSetAdminStatus({ superAdminId, targetUserId: args.targetUserId, status: args.status }),
+    onSuccess: (_d, vars) => {
+      setNotice(vars.status === "active"
+        ? "Cuenta de administración activada: su acceso a KYVA ADMIN quedó restaurado de inmediato y el cambio quedó en el historial."
+        : "Cuenta de administración desactivada: perdió el acceso a KYVA ADMIN de inmediato y el cambio quedó en el historial.");
+      qc.invalidateQueries({ queryKey: ["superAdminAccounts", superAdminId] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar la cuenta."),
+  });
+  const del = useMutation({
+    mutationFn: async (targetUserId: number) => await api.superAdminDeleteAdmin({ superAdminId, targetUserId }),
+    onSuccess: () => {
+      setConfirmDeleteId(0);
+      setNotice("Cuenta de administración eliminada de forma permanente. La eliminación quedó registrada en el historial.");
+      qc.invalidateQueries({ queryKey: ["superAdminAccounts", superAdminId] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo eliminar la cuenta."),
+  });
+
+  if (data.isPending) return <div className="mx-auto max-w-6xl px-4 py-10 text-sm text-[var(--dim)]">Cargando /ddadmin…</div>;
+  if (data.error || !data.data) {
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-10">
+        <EmptyState title="Acceso restringido al súper admin" body="/ddadmin es solo para el CEO de KYVA: las cuentas de administración normales no pueden entrar aquí. Todo lo demás de KYVA ADMIN sigue disponible en /admin." />
+      </div>
+    );
+  }
+  const actionLabel = (a: string) => (a === "activated" ? "Activación" : a === "deactivated" ? "Desactivación" : "Eliminación");
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="grid h-12 w-12 place-items-center rounded-2xl bg-[var(--navy)] text-white">
+          <Crown size={22} aria-hidden="true" />
+        </span>
+        <div>
+          <h1 className="text-3xl font-extrabold text-[var(--text)]">Súper Admin · CEO</h1>
+          <p className="text-sm text-[var(--dim)]">Tienes todo KYVA ADMIN y, solo tú, el control de las cuentas de administración.</p>
+        </div>
+        <button type="button" onClick={() => shell.go({ name: "admin" })} className="ml-auto rounded-xl bg-[var(--surface-2)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition active:scale-95">
+          Ir a KYVA ADMIN
+        </button>
+      </div>
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--text)]" role="status">{notice}</p>}
+      <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-xs font-medium leading-relaxed text-[var(--dim)]">
+        <ShieldCheck size={15} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" />
+        <span>Solo el súper admin puede activar, desactivar o eliminar cuentas de admin: ningún admin normal puede tocar una cuenta de administración desde /admin. Tu propia cuenta de súper admin no se puede desactivar ni eliminar desde ningún panel.</span>
+      </p>
+
+      <section aria-labelledby="dd-accounts-h" className="mt-8">
+        <h2 id="dd-accounts-h" className="text-xl font-extrabold text-[var(--text)]">Cuentas de administración</h2>
+        <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+          {data.data.accounts.map((a) => (
+            <li key={a.id} className="flex flex-wrap items-center gap-3 px-4 py-3.5">
+              <Avatar name={a.name} size={38} />
+              <span className="min-w-0 flex-1">
+                <span className="flex flex-wrap items-center gap-2 text-sm font-bold text-[var(--text)]">
+                  {a.name}
+                  {a.isSuperAdmin && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--navy)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">
+                      <Crown size={10} aria-hidden="true" /> Súper admin · CEO
+                    </span>
+                  )}
+                </span>
+                <span className="block truncate text-xs text-[var(--faint)]">
+                  {a.username ? `Usuario ${a.username} · ` : ""}{a.email} · desde {fmtDate(a.createdAt)}
+                  {a.activationPending ? " · Sin activar (esperando su código de un solo uso)" : ""}
+                </span>
+              </span>
+              <Chip tone={a.status === "active" ? "green" : "red"}>{a.status === "active" ? "Activa" : "Desactivada"}</Chip>
+              {!a.isSuperAdmin && (
+                <>
+                  {a.status === "active" ? (
+                    <button
+                      type="button"
+                      disabled={setStatus.isPending}
+                      onClick={() => setStatus.mutate({ targetUserId: a.id, status: "suspended" })}
+                      className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-xs font-bold text-[var(--text)] transition active:scale-95 disabled:opacity-60"
+                    >
+                      Desactivar
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={setStatus.isPending}
+                      onClick={() => setStatus.mutate({ targetUserId: a.id, status: "active" })}
+                      className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-xs font-bold text-white shadow-[0_8px_18px_rgba(20,164,110,0.35)] transition active:scale-95 disabled:opacity-60"
+                    >
+                      Activar cuenta
+                    </button>
+                  )}
+                  {confirmDeleteId === a.id ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={del.isPending}
+                        onClick={() => del.mutate(a.id)}
+                        className="rounded-lg bg-[var(--red)] px-3.5 py-2 text-xs font-bold text-white disabled:opacity-60"
+                      >
+                        Sí, eliminar para siempre
+                      </button>
+                      <button type="button" onClick={() => setConfirmDeleteId(0)} className="rounded-lg bg-[var(--surface-2)] px-3 py-2 text-xs font-bold text-[var(--text)]">
+                        Cancelar
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(a.id)}
+                      className="rounded-lg bg-[var(--red-soft)] px-3.5 py-2 text-xs font-bold text-[var(--red)] transition active:scale-95"
+                    >
+                      Eliminar
+                    </button>
+                  )}
+                </>
+              )}
+              {a.isSuperAdmin && <span className="text-xs font-bold text-[var(--faint)]">Protegida: no se puede desactivar ni eliminar</span>}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="dd-history-h" className="mt-9">
+        <h2 id="dd-history-h" className="text-xl font-extrabold text-[var(--text)]">Historial de cambios en cuentas admin</h2>
+        {data.data.events.length === 0 ? (
+          <p className="mt-2 text-sm text-[var(--dim)]">Todavía no hay activaciones, desactivaciones ni eliminaciones registradas.</p>
+        ) : (
+          <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+            {data.data.events.map((e) => (
+              <li key={e.id} className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
+                <Chip tone={e.action === "activated" ? "green" : e.action === "deleted" ? "red" : "amber"}>{actionLabel(e.action)}</Chip>
+                <span className="min-w-0 flex-1 text-[var(--dim)]">
+                  <span className="font-bold text-[var(--text)]">{e.targetName}</span>
+                  {e.targetUsername ? ` (${e.targetUsername})` : ""} · {e.targetEmail} — por {e.actorName}
+                </span>
+                <span className="text-xs font-semibold text-[var(--faint)]">{fmtDateTime(e.createdAt)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
     </div>
   );
