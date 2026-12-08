@@ -1282,6 +1282,52 @@ export const timeEntries = sqliteTable("time_entries", {
 // liquidación garantizada — la aprobación del registro ES la
 // aprobación de la entrega de esa semana.
 
+// ---------- Editor en vivo del sitio (solo súper admin / CEO) ----------
+// Overrides de contenido público que el súper admin aplica EN TIEMPO
+// REAL desde /ddadmin sin tocar código: cambiar un texto (en español
+// y en inglés), reemplazar una imagen (la foto del titular, los
+// renders de confianza, KUBI o la portada de una categoría) u ocultar
+// una sección completa del inicio. Una fila por elemento editado; sin
+// fila, el sitio muestra su contenido original. Para imágenes,
+// `value` guarda la clave del blob propio subido por el CEO; para
+// secciones, `value` = "hidden" la oculta. Las claves válidas viven en
+// SITE_TEXT_KEYS / SITE_IMAGE_KEYS / SITE_BLOCK_KEYS (actions.ts) y el
+// registro con etiquetas y valores originales vive en el cliente
+// (client/src/cms.ts): ambos lados validan contra la misma lista.
+
+export const siteContent = sqliteTable("site_content", {
+  key: text("key").primaryKey(),
+  kind: text("kind", { enum: ["text", "image", "block"] })
+    .notNull()
+    .default("text"),
+  // Texto: el reemplazo en español (y `valueEn` en inglés).
+  // Imagen: la clave del blob propio. Sección: "hidden" = oculta.
+  value: text("value").notNull().default(""),
+  valueEn: text("value_en").notNull().default(""),
+  updatedById: integer("updated_by_id").notNull().default(0),
+  updatedByName: text("updated_by_name").notNull().default(""),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// Historial del editor en vivo: cada cambio de texto, imagen,
+// visibilidad o restauración queda registrado con su autor, para que
+// el CEO pueda auditar qué se cambió, cuándo y volver atrás con
+// "Restaurar original" cuando quiera.
+
+export const siteContentEvents = sqliteTable("site_content_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  actorId: integer("actor_id").notNull(),
+  actorName: text("actor_name").notNull().default(""),
+  slotKey: text("slot_key").notNull(),
+  slotLabel: text("slot_label").notNull().default(""),
+  action: text("action", {
+    enum: ["text", "image", "hidden", "shown", "restored"],
+  }).notNull(),
+  detail: text("detail").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
 export const weeklyLogs = sqliteTable("weekly_logs", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   contractId: integer("contract_id")

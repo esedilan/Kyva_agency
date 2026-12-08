@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Barcode, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, FileCheck2,
+ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Barcode, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Eye, EyeOff, FileCheck2,
 GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MessageCircle, Mic, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
@@ -22,6 +22,7 @@ import { CallOverlay, fmtCallDuration, type CallKind, type CallSession } from ".
 import { locale, t } from "./i18n";
 import { LanguageToggle, ThemeToggle } from "./appearance";
 import { AppInstallCard } from "./pwa-card";
+import { BLOCK_SLOTS, IMAGE_SLOTS, TEXT_SLOTS, type ImageSlot, type TextSlot } from "./cms";
 
 const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
 const labelCls = "text-sm font-bold text-[var(--text)]";
@@ -6900,6 +6901,274 @@ export function Admin({ shell }: { shell: Shell }) {
   );
 }
 
+// ---------- Editor en vivo del sitio (solo súper admin) ----------
+// The CEO's real-time site editor, inside /ddadmin: change public
+// texts (ES + EN), replace public images (hero photo, trust renders,
+// KUBI, category covers) and hide or show whole home sections. Every
+// save goes to the server (site_content) and the public site reads
+// the same overrides on load and on a 30 s refresh, so a change is
+// live for every visitor immediately — no deploy, no code. Anything
+// changed can be restored to its original with one tap, and every
+// change lands in the history below the editor.
+
+type SiteItem = ApiResponse<typeof api, "superAdminSiteEditor">["items"][number];
+
+function SiteTextRow({ superAdminId, slot, current, onSaved }: {
+  superAdminId: number;
+  slot: TextSlot;
+  current?: SiteItem;
+  onSaved: (msg: string) => void;
+}) {
+  const [es, setEs] = useState(current?.value ?? slot.defEs);
+  const [en, setEn] = useState(current?.valueEn ?? slot.defEn);
+  const save = useMutation({
+    mutationFn: async () => await api.superAdminSetSiteText({ superAdminId, key: slot.key, label: slot.label, valueEs: es.trim(), valueEn: en.trim() }),
+    onSuccess: () => onSaved(`Texto actualizado en vivo: «${slot.label}» ya se ve con el nuevo texto en todo el sitio.`),
+    onError: (e) => onSaved(e instanceof Error ? e.message : "No se pudo guardar el texto."),
+  });
+  const restore = useMutation({
+    mutationFn: async () => await api.superAdminRestoreSiteContent({ superAdminId, key: slot.key, label: slot.label }),
+    onSuccess: () => onSaved(`«${slot.label}» volvió a su texto original.`),
+    onError: (e) => onSaved(e instanceof Error ? e.message : "No se pudo restaurar."),
+  });
+  const dirty = es.trim() !== (current?.value ?? slot.defEs) || en.trim() !== (current?.valueEn ?? slot.defEn);
+  const fieldCls = "w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]";
+  return (
+    <li className="px-4 py-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-sm font-extrabold text-[var(--text)]">{slot.label}</p>
+        {current ? <Chip tone="blue">Editado en vivo</Chip> : <Chip tone="green">Original</Chip>}
+        <span className="text-xs font-semibold text-[var(--faint)]">{slot.where}</span>
+        {current && (
+          <span className="ml-auto text-[11px] font-semibold text-[var(--faint)]">
+            Por {current.updatedByName} · {fmtDateTime(current.updatedAt)}
+          </span>
+        )}
+      </div>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        <div>
+          <label htmlFor={`cms-es-${slot.key}`} className="text-xs font-bold text-[var(--dim)]">Español</label>
+          {slot.long ? (
+            <textarea id={`cms-es-${slot.key}`} {...FIELDS.superAdminSetSiteText.valueEs} rows={3} value={es} onChange={(e) => setEs(e.target.value)} className={fieldCls} />
+          ) : (
+            <input id={`cms-es-${slot.key}`} {...FIELDS.superAdminSetSiteText.valueEs} value={es} onChange={(e) => setEs(e.target.value)} className={fieldCls} />
+          )}
+        </div>
+        <div>
+          <label htmlFor={`cms-en-${slot.key}`} className="text-xs font-bold text-[var(--dim)]">English</label>
+          {slot.long ? (
+            <textarea id={`cms-en-${slot.key}`} {...FIELDS.superAdminSetSiteText.valueEn} rows={3} value={en} onChange={(e) => setEn(e.target.value)} className={fieldCls} />
+          ) : (
+            <input id={`cms-en-${slot.key}`} {...FIELDS.superAdminSetSiteText.valueEn} value={en} onChange={(e) => setEn(e.target.value)} className={fieldCls} />
+          )}
+        </div>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          disabled={!dirty || save.isPending}
+          onClick={() => save.mutate()}
+          className="rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-extrabold text-white shadow-[0_8px_18px_rgba(36,107,253,0.35)] transition active:scale-95 disabled:opacity-50"
+        >
+          {save.isPending ? "Publicando…" : "Publicar cambio en vivo"}
+        </button>
+        {current && (
+          <button
+            type="button"
+            disabled={restore.isPending}
+            onClick={() => restore.mutate()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-xs font-bold text-[var(--text)] transition active:scale-95 disabled:opacity-60"
+          >
+            <RotateCcw size={13} aria-hidden="true" /> Restaurar original
+          </button>
+        )}
+        <span className="text-[11px] font-semibold text-[var(--faint)]">Original ES: «{slot.defEs}»</span>
+      </div>
+    </li>
+  );
+}
+
+function SiteImageRow({ superAdminId, slot, current, onSaved }: {
+  superAdminId: number;
+  slot: ImageSlot;
+  current?: SiteItem;
+  onSaved: (msg: string) => void;
+}) {
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const replace = useMutation({
+    mutationFn: async (file: File) => {
+      const f = await fileToBase64(file);
+      return await api.superAdminSetSiteImage({ superAdminId, key: slot.key, label: slot.label, dataBase64: f.dataBase64, mimeType: f.mimeType });
+    },
+    onSuccess: () => onSaved(`Imagen reemplazada en vivo: «${slot.label}» ya muestra la nueva imagen en todo el sitio.`),
+    onError: (e) => onSaved(e instanceof Error ? e.message : "No se pudo subir la imagen."),
+  });
+  const restore = useMutation({
+    mutationFn: async () => await api.superAdminRestoreSiteContent({ superAdminId, key: slot.key, label: slot.label }),
+    onSuccess: () => onSaved(`«${slot.label}» volvió a su imagen original.`),
+    onError: (e) => onSaved(e instanceof Error ? e.message : "No se pudo restaurar."),
+  });
+  return (
+    <li className="flex flex-wrap items-center gap-3 px-4 py-3.5">
+      <img src={current?.imageUrl || slot.defSrc} alt="" className="h-14 w-14 shrink-0 rounded-xl object-cover ring-1 ring-[var(--border)]" />
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+          {slot.label}
+          {current ? <Chip tone="blue">Reemplazada</Chip> : <Chip tone="green">Original</Chip>}
+        </span>
+        <span className="block truncate text-xs text-[var(--faint)]">
+          {slot.where}
+          {current ? ` · Por ${current.updatedByName} · ${fmtDateTime(current.updatedAt)}` : ""}
+        </span>
+      </span>
+      <input
+        ref={fileRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        className="sr-only"
+        aria-label={`Reemplazar imagen: ${slot.label}`}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) replace.mutate(f);
+          e.target.value = "";
+        }}
+      />
+      <button
+        type="button"
+        disabled={replace.isPending}
+        onClick={() => fileRef.current?.click()}
+        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-xs font-extrabold text-white shadow-[0_8px_18px_rgba(36,107,253,0.35)] transition active:scale-95 disabled:opacity-60"
+      >
+        <ImagePlus size={14} aria-hidden="true" /> {replace.isPending ? "Subiendo…" : "Reemplazar imagen"}
+      </button>
+      {current && (
+        <button
+          type="button"
+          disabled={restore.isPending}
+          onClick={() => restore.mutate()}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-xs font-bold text-[var(--text)] transition active:scale-95 disabled:opacity-60"
+        >
+          <RotateCcw size={13} aria-hidden="true" /> Restaurar original
+        </button>
+      )}
+    </li>
+  );
+}
+
+function SiteEditor({ shell }: { shell: Shell }) {
+  const superAdminId = shell.user!.id;
+  const qc = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const data = useQuery({ queryKey: ["superAdminSiteEditor", superAdminId], queryFn: () => api.superAdminSiteEditor({ superAdminId }) });
+  const byKey = new Map((data.data?.items ?? []).map((i) => [i.key, i]));
+  const onSaved = (msg: string) => {
+    setNotice(msg);
+    qc.invalidateQueries({ queryKey: ["superAdminSiteEditor", superAdminId] });
+    qc.invalidateQueries({ queryKey: ["siteContent"] });
+  };
+  const visibility = useMutation({
+    mutationFn: async (args: { key: string; label: string; hidden: boolean }) =>
+      await api.superAdminSetSiteVisibility({ superAdminId, key: args.key, label: args.label, hidden: args.hidden }),
+    onSuccess: (_d, vars) => onSaved(vars.hidden
+      ? `Sección oculta en vivo: «${vars.label}» ya no se ve en el inicio. Puedes mostrarla de nuevo cuando quieras.`
+      : `Sección visible de nuevo: «${vars.label}» ya aparece en el inicio.`),
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo cambiar la visibilidad."),
+  });
+  const eventLabel = (a: string) => (a === "text" ? "Texto cambiado" : a === "image" ? "Imagen reemplazada" : a === "hidden" ? "Sección oculta" : a === "shown" ? "Sección mostrada" : "Restaurado al original");
+  return (
+    <section aria-labelledby="dd-editor-h" className="mt-10">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="grid h-11 w-11 place-items-center rounded-2xl bg-[var(--accent)] text-white shadow-[0_10px_22px_rgba(36,107,253,0.4)]">
+          <Pencil size={20} aria-hidden="true" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h2 id="dd-editor-h" className="text-xl font-extrabold text-[var(--text)]">Editor en vivo del sitio</h2>
+          <p className="text-sm text-[var(--dim)]">Cambia textos, reemplaza imágenes u oculta secciones del inicio: cada cambio se publica al instante para todos los visitantes, sin tocar código ni volver a desplegar. Todo se puede restaurar a su original.</p>
+        </div>
+        <button type="button" onClick={() => shell.go({ name: "home" })} className="rounded-xl bg-[var(--surface-2)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition active:scale-95">
+          Ver el inicio
+        </button>
+      </div>
+      {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--text)]" role="status">{notice}</p>}
+      {data.isPending ? (
+        <p className="mt-4 text-sm text-[var(--dim)]">Cargando el editor…</p>
+      ) : data.error || !data.data ? (
+        <p className="mt-4 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-semibold text-[var(--red)]">No se pudo cargar el editor en vivo. Recarga la página para intentarlo de nuevo.</p>
+      ) : (
+        <>
+          <h3 className="mt-7 text-base font-extrabold text-[var(--text)]">Textos del sitio</h3>
+          <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+            {TEXT_SLOTS.map((slot) => {
+              const current = byKey.get(slot.key);
+              return (
+                <SiteTextRow
+                  key={`${slot.key}:${current?.updatedAt ?? "orig"}`}
+                  superAdminId={superAdminId}
+                  slot={slot}
+                  current={current}
+                  onSaved={onSaved}
+                />
+              );
+            })}
+          </ul>
+
+          <h3 className="mt-8 text-base font-extrabold text-[var(--text)]">Imágenes del sitio</h3>
+          <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+            {IMAGE_SLOTS.map((slot) => (
+              <SiteImageRow key={slot.key} superAdminId={superAdminId} slot={slot} current={byKey.get(slot.key)} onSaved={onSaved} />
+            ))}
+          </ul>
+
+          <h3 className="mt-8 text-base font-extrabold text-[var(--text)]">Secciones del inicio · mostrar u ocultar</h3>
+          <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+            {BLOCK_SLOTS.map((slot) => {
+              const hidden = byKey.get(slot.key)?.value === "hidden";
+              return (
+                <li key={slot.key} className="flex flex-wrap items-center gap-3 px-4 py-3.5">
+                  <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl ${hidden ? "bg-[var(--red-soft)] text-[var(--red)]" : "bg-[var(--green-soft)] text-[var(--green)]"}`}>
+                    {hidden ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-extrabold text-[var(--text)]">{slot.label}</span>
+                    <span className="block truncate text-xs text-[var(--faint)]">{slot.where}</span>
+                  </span>
+                  <Chip tone={hidden ? "red" : "green"}>{hidden ? "Oculta" : "Visible"}</Chip>
+                  <button
+                    type="button"
+                    disabled={visibility.isPending}
+                    onClick={() => visibility.mutate({ key: slot.key, label: slot.label, hidden: !hidden })}
+                    className={`rounded-lg px-3.5 py-2 text-xs font-extrabold transition active:scale-95 disabled:opacity-60 ${hidden ? "bg-[var(--green)] text-white shadow-[0_8px_18px_rgba(20,164,110,0.35)]" : "bg-[var(--red-soft)] text-[var(--red)]"}`}
+                  >
+                    {hidden ? "Mostrar sección" : "Ocultar sección"}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+
+          <h3 className="mt-8 text-base font-extrabold text-[var(--text)]">Historial de cambios del editor</h3>
+          {data.data.events.length === 0 ? (
+            <p className="mt-2 text-sm text-[var(--dim)]">Todavía no hay cambios: el sitio muestra todo su contenido original.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+              {data.data.events.map((e) => (
+                <li key={e.id} className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
+                  <Chip tone={e.action === "hidden" ? "red" : e.action === "restored" ? "amber" : "blue"}>{eventLabel(e.action)}</Chip>
+                  <span className="min-w-0 flex-1 text-[var(--dim)]">
+                    <span className="font-bold text-[var(--text)]">{e.slotLabel || e.slotKey}</span>
+                    {e.detail ? ` — ${e.detail}` : ""} · por {e.actorName}
+                  </span>
+                  <span className="text-xs font-semibold text-[var(--faint)]">{fmtDateTime(e.createdAt)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 // ---------- /ddadmin — SÚPER ADMIN (CEO) ----------
 // The super admin is an admin with elevated powers: this panel is the
 // EXCLUSIVE place where admin accounts are activated, deactivated or
@@ -6961,7 +7230,9 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
         <span>Solo el súper admin puede activar, desactivar o eliminar cuentas de admin: ningún admin normal puede tocar una cuenta de administración desde /admin. Tu propia cuenta de súper admin no se puede desactivar ni eliminar desde ningún panel.</span>
       </p>
 
-      <section aria-labelledby="dd-accounts-h" className="mt-8">
+      <SiteEditor shell={shell} />
+
+      <section aria-labelledby="dd-accounts-h" className="mt-10">
         <h2 id="dd-accounts-h" className="text-xl font-extrabold text-[var(--text)]">Cuentas de administración</h2>
         <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
           {data.data.accounts.map((a) => (

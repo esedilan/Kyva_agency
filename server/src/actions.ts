@@ -227,6 +227,85 @@ const SUPER_ADMIN_SETUP_MSG =
 const ADMIN_SETUP_REQUIRED_MSG =
   "La cuenta de administrador aún no está activada. Actívala desde la ruta de administración (/admin) con tu código de activación de un solo uso y establece ahí tu contraseña.";
 
+// ---------- Editor en vivo del sitio: claves editables + helpers ----------
+// The closed lists of public elements the super admin may edit in
+// real time from /ddadmin. The client registry (client/src/cms.ts)
+// mirrors these keys with human labels and the original values; the
+// server refuses any key outside these lists, so the editor can never
+// reach content it was not designed to touch.
+
+const SITE_TEXT_KEYS: string[] = [
+  "home.hero.supply", "home.hero.meets", "home.hero.demand", "home.hero.subtitle", "home.hero.kubiCta",
+  "home.connect.title", "home.connect.sub",
+  "home.available.title", "home.bycategory.title", "home.popular.title",
+  "home.trust.title", "home.faq.title", "home.support.title",
+  "home.cta.title", "home.cta.body",
+  "footer.tagline",
+  "plans.hero.line1", "plans.hero.line2", "plans.hero.line3", "plans.hero.sub",
+  "support.title", "support.subtitle",
+];
+
+const SITE_CATEGORY_SLUGS: string[] = [
+  "legal", "salud-psicologia", "diseno", "tecnologia", "hogar-construccion",
+  "oficios", "finanzas", "marketing", "fotografia-video", "educacion",
+  "eventos", "limpieza", "transporte", "consultoria", "belleza",
+];
+
+const SITE_IMAGE_KEYS: string[] = [
+  "img.hero.photo", "img.trust.shield", "img.trust.phone", "img.kubi",
+  ...SITE_CATEGORY_SLUGS.map((s) => `img.cat.${s}`),
+];
+
+const SITE_BLOCK_KEYS: string[] = [
+  "block.home.photostrip", "block.home.connects", "block.home.catslider", "block.home.marquee",
+  "block.home.available", "block.home.mosaic", "block.home.services", "block.home.requests",
+  "block.home.how", "block.home.rules", "block.home.aimatch", "block.home.advantages",
+  "block.home.trust", "block.home.faq", "block.home.support", "block.home.cta",
+];
+
+/** Gate for every live-editor write: the caller must be THE super admin. */
+async function assertSuperAdmin(db: Db, userId: number) {
+  const me = (await db.select().from(schema.users).where(eq(schema.users.id, userId)).limit(1))[0];
+  if (!me || me.accountType !== "admin" || !me.isSuperAdmin) {
+    throw new Error("Acceso restringido al súper admin (CEO) de KYVA.");
+  }
+  return me;
+}
+
+async function upsertSiteContent(
+  db: Db,
+  key: string,
+  kind: "text" | "image" | "block",
+  value: string,
+  valueEn: string,
+  me: { id: number; name: string },
+) {
+  const now = new Date();
+  const existing = await db.select().from(schema.siteContent).where(eq(schema.siteContent.key, key)).limit(1);
+  if (existing.length > 0) {
+    await db.update(schema.siteContent)
+      .set({ kind, value, valueEn, updatedById: me.id, updatedByName: me.name, updatedAt: now })
+      .where(eq(schema.siteContent.key, key));
+  } else {
+    await db.insert(schema.siteContent).values({
+      key, kind, value, valueEn, updatedById: me.id, updatedByName: me.name, createdAt: now, updatedAt: now,
+    });
+  }
+}
+
+async function logSiteContentEvent(
+  db: Db,
+  me: { id: number; name: string },
+  slotKey: string,
+  slotLabel: string,
+  action: "text" | "image" | "hidden" | "shown" | "restored",
+  detail: string,
+) {
+  await db.insert(schema.siteContentEvents).values({
+    actorId: me.id, actorName: me.name, slotKey, slotLabel, action, detail,
+  });
+}
+
 /** SHA-256 hex digest (WebCrypto) — used to check the activation code. */
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -10360,6 +10439,177 @@ export const Actions = {
         targetId: target.id, targetName: target.name, targetEmail: target.email, targetUsername: target.username,
         action: "deleted",
       });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // ---------- Editor en vivo del sitio (solo súper admin / CEO) ----------
+  // The CEO edits the public site's content in real time from
+  // /ddadmin: change a text (Spanish + English), replace an image
+  // (hero photo, trust renders, KUBI, a category cover) or hide a
+  // whole home section. Overrides live in `site_content` (one row per
+  // edited element; no row = the site shows its original content),
+  // every change is logged in `site_content_events`, and any element
+  // can be restored to its original with one action. The valid keys
+  // are the closed lists below — the client registry (cms.ts) mirrors
+  // them with labels and original values. ONLY the super admin may
+  // write; reading the overrides is public because every visitor's
+  // browser needs them to render the site.
+
+  getSiteContent: defineAction({
+    description: "Public live-site content overrides set by the super admin (edited texts, replaced images, hidden home sections). Empty when the CEO has not changed anything: the site then renders its original content.",
+    request: z.object({}),
+    response: z.object({
+      items: z.array(z.object({
+        key: z.string(), kind: z.string(), value: z.string(), valueEn: z.string(), imageUrl: z.string(),
+      })),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.siteContent);
+      const items = [];
+      for (const r of rows) {
+        items.push({
+          key: r.key,
+          kind: r.kind,
+          value: r.kind === "image" ? "" : r.value,
+          valueEn: r.kind === "image" ? "" : r.valueEn,
+          imageUrl: r.kind === "image" ? await blobUrl(ctx, r.value) : "",
+        });
+      }
+      return { items };
+    },
+  }),
+
+  superAdminSiteEditor: defineAction({
+    description: "Súper admin (/ddadmin) live site editor state: every current content override (with its resolved image URL and who changed it last) plus the change history. Super admin only.",
+    request: z.object({ superAdminId: z.number().int().positive() }),
+    response: z.object({
+      items: z.array(z.object({
+        key: z.string(), kind: z.string(), value: z.string(), valueEn: z.string(), imageUrl: z.string(),
+        updatedByName: z.string(), updatedAt: z.string(),
+      })),
+      events: z.array(z.object({
+        id: z.number(), actorName: z.string(), slotKey: z.string(), slotLabel: z.string(),
+        action: z.string(), detail: z.string(), createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertSuperAdmin(db, args.superAdminId);
+      const rows = await db.select().from(schema.siteContent);
+      const items = [];
+      for (const r of rows) {
+        items.push({
+          key: r.key,
+          kind: r.kind,
+          value: r.kind === "image" ? "" : r.value,
+          valueEn: r.kind === "image" ? "" : r.valueEn,
+          imageUrl: r.kind === "image" ? await blobUrl(ctx, r.value) : "",
+          updatedByName: r.updatedByName,
+          updatedAt: r.updatedAt.toISOString(),
+        });
+      }
+      const evs = await db.select().from(schema.siteContentEvents).orderBy(desc(schema.siteContentEvents.id)).limit(60);
+      return {
+        items,
+        events: evs.map((e) => ({
+          id: e.id, actorName: e.actorName, slotKey: e.slotKey, slotLabel: e.slotLabel,
+          action: e.action, detail: e.detail, createdAt: e.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  superAdminSetSiteText: defineAction({
+    description: "Súper admin only: replaces a public site text (hero headline words, subtitles, section titles, footer slogan, plans/support headings) in Spanish and English. The change is live for every visitor immediately and is recorded in the editor history.",
+    request: z.object({
+      superAdminId: z.number().int().positive(),
+      key: z.string().trim().min(1).max(80),
+      label: z.string().trim().max(120).default(""),
+      valueEs: z.string().trim().max(600),
+      valueEn: z.string().trim().max(600),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const me = await assertSuperAdmin(db, args.superAdminId);
+      if (!SITE_TEXT_KEYS.includes(args.key)) throw new Error("Ese texto no es editable desde el editor en vivo.");
+      if (!args.valueEs && !args.valueEn) {
+        throw new Error("Escribe el texto nuevo en al menos un idioma, o usa «Restaurar original» para volver al texto de fábrica.");
+      }
+      await upsertSiteContent(db, args.key, "text", args.valueEs, args.valueEn, me);
+      await logSiteContentEvent(db, me, args.key, args.label, "text", args.valueEs.slice(0, 140));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  superAdminSetSiteImage: defineAction({
+    description: "Súper admin only: replaces a public site image (hero photo, KYVA VERIFIED shield render, app phone render, KUBI or a category cover) with an uploaded JPG/PNG/WebP stored as an owned blob. Live for every visitor immediately and recorded in the editor history.",
+    request: z.object({
+      superAdminId: z.number().int().positive(),
+      key: z.string().trim().min(1).max(80),
+      label: z.string().trim().max(120).default(""),
+      dataBase64: z.string().min(100).max(8_000_000),
+      mimeType: z.string().max(40),
+    }),
+    response: z.object({ imageUrl: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const me = await assertSuperAdmin(db, args.superAdminId);
+      if (!SITE_IMAGE_KEYS.includes(args.key)) throw new Error("Esa imagen no es editable desde el editor en vivo.");
+      const bytes = decodeImageUpload(args.dataBase64, args.mimeType);
+      const key = `site/${args.key.replace(/[^a-z0-9.-]+/gi, "-")}-${Date.now()}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      await upsertSiteContent(db, args.key, "image", key, "", me);
+      await logSiteContentEvent(db, me, args.key, args.label, "image", "Imagen reemplazada");
+      ctx.invalidateQueries();
+      return { imageUrl: await blobUrl(ctx, key) };
+    },
+  }),
+
+  superAdminSetSiteVisibility: defineAction({
+    description: "Súper admin only: hides or shows a whole home-page section (photo strip, KYVA CONNECTS, category rails, trust universe, FAQ, support, final CTA…) in real time. Hidden sections disappear for every visitor until the CEO shows them again.",
+    request: z.object({
+      superAdminId: z.number().int().positive(),
+      key: z.string().trim().min(1).max(80),
+      label: z.string().trim().max(120).default(""),
+      hidden: z.boolean(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const me = await assertSuperAdmin(db, args.superAdminId);
+      if (!SITE_BLOCK_KEYS.includes(args.key)) throw new Error("Esa sección no se puede ocultar desde el editor en vivo.");
+      if (args.hidden) {
+        await upsertSiteContent(db, args.key, "block", "hidden", "", me);
+      } else {
+        await db.delete(schema.siteContent).where(eq(schema.siteContent.key, args.key));
+      }
+      await logSiteContentEvent(db, me, args.key, args.label, args.hidden ? "hidden" : "shown", args.hidden ? "Sección oculta" : "Sección visible de nuevo");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  superAdminRestoreSiteContent: defineAction({
+    description: "Súper admin only: removes one live-editor override (text, image or hidden section) so the element returns to its original content. Recorded in the editor history.",
+    request: z.object({
+      superAdminId: z.number().int().positive(),
+      key: z.string().trim().min(1).max(80),
+      label: z.string().trim().max(120).default(""),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const me = await assertSuperAdmin(db, args.superAdminId);
+      if (!SITE_TEXT_KEYS.includes(args.key) && !SITE_IMAGE_KEYS.includes(args.key) && !SITE_BLOCK_KEYS.includes(args.key)) {
+        throw new Error("Ese elemento no pertenece al editor en vivo.");
+      }
+      await db.delete(schema.siteContent).where(eq(schema.siteContent.key, args.key));
+      await logSiteContentEvent(db, me, args.key, args.label, "restored", "Volvió al contenido original");
       ctx.invalidateQueries();
       return { ok: true as const };
     },

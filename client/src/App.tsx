@@ -14,6 +14,7 @@ ShieldCheck, Sparkles, Trash2, TriangleAlert, User, Wallet, FileText, X,
 } from "lucide-react";
 import { api } from "./api";
 import { kubi } from "./catimg";
+import { cmsImage, cmsText, setCmsOverrides } from "./cms";
 import type { Route, Shell } from "./types";
 import { Avatar, Logo, fmtDate, type SessionUser } from "./ui";
 import { getLang, setLang as setLangModule, t, type Lang, type ThemePref } from "./i18n";
@@ -291,6 +292,24 @@ function RoleSwitchModal({
 
 export function App() {
   const qc = useQueryClient();
+  // Live site editor overrides (super admin, /ddadmin): fetched for
+  // EVERY visitor so the CEO's real-time text / image / section
+  // changes render with no deploy and no reload. Each fetch replaces
+  // the module map in cms.ts and bumps cmsTick, which re-renders the
+  // whole tree with the new content; the 30 s refetch keeps tabs
+  // that are already open converging on the latest edit.
+  const siteContent = useQuery({
+    queryKey: ["siteContent"],
+    queryFn: () => api.getSiteContent({}),
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+  });
+  const [, setCmsTick] = useState(0);
+  useEffect(() => {
+    if (!siteContent.data) return;
+    setCmsOverrides(siteContent.data.items);
+    setCmsTick((v) => v + 1);
+  }, [siteContent.data]);
   // The administrator's door lives on the /admin path (the deployed
   // site serves this same app there): landing on it opens the special
   // admin sign-in, never the public one.
@@ -1144,7 +1163,7 @@ export function App() {
         <div className="mx-auto grid max-w-6xl gap-8 px-4 py-10 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <Logo light />
-            <p className="mt-3 text-sm leading-relaxed text-white/65">{t("footer.tagline")}</p>
+            <p className="mt-3 text-sm leading-relaxed text-white/65">{cmsText("footer.tagline", t("footer.tagline"))}</p>
           </div>
           <nav aria-label={t("footer.marketplace")}>
             <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-white/50">{t("footer.marketplace")}</p>
@@ -1309,7 +1328,7 @@ export function App() {
                   {t("fab.kubiHelp")}
                 </span>
                 <span className="fab-pulse relative block h-14 w-14 overflow-hidden rounded-full border-2 border-white/80 shadow-[0_14px_30px_rgba(16,24,32,0.28)]">
-                  <img src={kubi} alt="" className="kubi-sway h-full w-full object-cover object-[50%_12%]" draggable={false} />
+                  <img src={cmsImage("img.kubi", kubi)} alt="" className="kubi-sway h-full w-full object-cover object-[50%_12%]" draggable={false} />
                 </span>
                 <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--accent)] px-2 py-0.5 text-[9px] font-extrabold tracking-[0.08em] text-white shadow-[0_6px_14px_rgba(36,107,253,0.45)]" aria-hidden="true">
                   AI MATCH

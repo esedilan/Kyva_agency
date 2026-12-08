@@ -65,7 +65,39 @@ const BY_NAME: Record<string, string> = {
   "Belleza y bienestar": belleza,
 };
 
+// Live-editor image overrides: the super admin can replace any
+// category cover from /ddadmin. cms.ts registers its resolver here
+// (registration instead of an import, so this module never imports
+// cms.ts back — cms.ts imports the defaults from this file).
+let categoryOverride: ((slug: string) => string) | null = null;
+export function setCategoryImageResolver(fn: ((slug: string) => string) | null) {
+  categoryOverride = fn;
+}
+
+const NAME_TO_SLUG: Record<string, string> = {
+  Legal: "legal",
+  "Salud y psicología": "salud-psicologia",
+  Diseño: "diseno",
+  Tecnología: "tecnologia",
+  "Hogar y construcción": "hogar-construccion",
+  "Oficios técnicos": "oficios",
+  "Finanzas y contabilidad": "finanzas",
+  Marketing: "marketing",
+  "Fotografía y video": "fotografia-video",
+  Educación: "educacion",
+  Eventos: "eventos",
+  Limpieza: "limpieza",
+  Transporte: "transporte",
+  Consultoría: "consultoria",
+  "Belleza y bienestar": "belleza",
+};
+
 export function categoryImage(category: string, slug?: string): string {
+  const s = slug || NAME_TO_SLUG[category] || "";
+  if (s && categoryOverride) {
+    const url = categoryOverride(s);
+    if (url) return url;
+  }
   if (slug && BY_SLUG[slug]) return BY_SLUG[slug]!;
   return BY_NAME[category] ?? heroPros;
 }

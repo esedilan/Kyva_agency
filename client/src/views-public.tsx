@@ -15,6 +15,7 @@ ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel, passwordMeetsP
 VerifiedBadges, fmtDate, money, moneyShort, useParallax, type Profile
 } from "./ui";
 import { categoryImage, heroPros, phone3d, shield3d } from "./catimg";
+import { cmsHidden, cmsImage, cmsText } from "./cms";
 import { syncChatKeyBackup } from "./e2ee";
 import { t } from "./i18n";
 
@@ -151,26 +152,26 @@ export function Landing({ shell }: { shell: Shell }) {
             <span className="grid h-5 w-5 place-items-center rounded-full bg-[var(--accent)] text-white">
               <Sparkles size={11} aria-hidden="true" />
             </span>
-            {t("hero.kubiCta")}
+            {cmsText("home.hero.kubiCta", t("hero.kubiCta"))}
             <ArrowRight size={13} className="text-[var(--faint)]" aria-hidden="true" />
           </button>
 
           <h1 className="kyva-rise mt-6" style={{ animationDelay: "60ms" }}>
             <span className="font-display block text-[56px] uppercase leading-[0.98] text-[var(--text)] sm:text-[94px] lg:text-[104px]">
-              {t("hero.supplyWord")}
+              {cmsText("home.hero.supply", t("hero.supplyWord"))}
               <span className="mx-2 inline-block h-[0.52em] w-[1.35em] overflow-hidden rounded-full align-[-0.06em] shadow-[0_10px_24px_rgba(16,24,32,0.25)] ring-1 ring-black/10 sm:mx-3" aria-hidden="true">
-                <img src={heroPros} alt="" className="h-full w-full object-cover" />
+                <img src={cmsImage("img.hero.photo", heroPros)} alt="" className="h-full w-full object-cover" />
               </span>
             </span>
             <span className="serif-accent my-1 block text-[27px] leading-tight text-[var(--dim)] sm:my-1.5 sm:text-[38px]">
-              {t("hero.meetsLine")}
+              {cmsText("home.hero.meets", t("hero.meetsLine"))}
             </span>
             <span className="font-display block text-[56px] uppercase leading-[0.98] text-[var(--text)] sm:text-[94px] lg:text-[104px]">
-              {t("hero.demandWord")}<span className="text-[var(--accent)]">.</span>
+              {cmsText("home.hero.demand", t("hero.demandWord"))}<span className="text-[var(--accent)]">.</span>
             </span>
           </h1>
           <p className="kyva-rise mx-auto mt-5 max-w-xl text-[15px] font-medium leading-relaxed text-[var(--dim)] sm:text-base" style={{ animationDelay: "120ms" }}>
-            {t("hero.subtitle")}
+            {cmsText("home.hero.subtitle", t("hero.subtitle"))}
           </p>
         </div>
 
@@ -374,6 +375,7 @@ export function Landing({ shell }: { shell: Shell }) {
             verified supply cards moved OUT of the hero into their own
             "KYVA conecta" stage below, where the connection between
             them is the whole point. */}
+        {!cmsHidden("block.home.photostrip") && (
         <div className="relative mx-auto mt-11 max-w-5xl pb-2">
           <div className="relative" aria-label={t("hero.orbitLabel")}>
             <div className="flex items-end justify-center gap-2.5 sm:gap-4" aria-label={t("hero.stripLabel")}>
@@ -407,6 +409,7 @@ export function Landing({ shell }: { shell: Shell }) {
 
           </div>
         </div>
+        )}
       </section>
 
       {/* KYVA CONNECTS — the two real cards that used to float over the
@@ -416,11 +419,12 @@ export function Landing({ shell }: { shell: Shell }) {
           light keeps travelling the beam that joins them through the
           KYVA VERIFIED node — KYVA AGENCY visibly making the match.
           Both cards are the same live records, tappable as always. */}
+      {!cmsHidden("block.home.connects") && (
       <section aria-labelledby="connect-h" className="pt-12">
         <Reveal>
           <div className="text-center">
-            <h2 id="connect-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("connect.title")}</h2>
-            <p className="mx-auto mt-1 max-w-xl text-sm leading-relaxed text-[var(--dim)]">{t("connect.sub")}</p>
+            <h2 id="connect-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{cmsText("home.connect.title", t("connect.title"))}</h2>
+            <p className="mx-auto mt-1 max-w-xl text-sm leading-relaxed text-[var(--dim)]">{cmsText("home.connect.sub", t("connect.sub"))}</p>
           </div>
         </Reveal>
         <div className="relative mx-auto mt-8 grid max-w-5xl items-center gap-2 lg:grid-cols-[1fr_230px_1fr] lg:gap-0">
@@ -485,12 +489,14 @@ export function Landing({ shell }: { shell: Shell }) {
           </div>
         </div>
       </section>
+      )}
       {/* CATEGORY SLIDER — unmistakably a slider: a labeled header row
           with real prev / next buttons, snap points, and a progress
           track under the rail. Every item is the SAME fixed geometry
           (84px column, centered 68px circle, a label zone that always
           reserves exactly two lines), so a long category name can no
           longer break the symmetry of the row. */}
+      {!cmsHidden("block.home.catslider") && (
       <DragRail controls progress label={t("cats.label")} className="kyva-rise rail-pad-sm -mx-4 mt-6 snap-x gap-2 px-4">
         {boot.data?.categories.map((c) => (
           <button
@@ -518,11 +524,12 @@ export function Landing({ shell }: { shell: Shell }) {
             </span>
           ))}
       </DragRail>
+      )}
 
       {/* LIVE ACTIVITY MARQUEE — real open requests, straight from the board.
           One single control (the whole strip opens the board): the moving
           items themselves are decorative text, never clipped-off buttons. */}
-      {boot.data && boot.data.latestRequests.length > 0 && (
+      {!cmsHidden("block.home.marquee") && boot.data && boot.data.latestRequests.length > 0 && (
         <button
           type="button"
           onClick={() => shell.go({ name: "requests" })}
@@ -546,12 +553,13 @@ export function Landing({ shell }: { shell: Shell }) {
       )}
 
       {/* AVAILABLE TODAY RAIL */}
+      {!cmsHidden("block.home.available") && (
       <section aria-labelledby="avail-h" className="pt-12">
         <Reveal>
           <div className="flex items-end justify-between gap-4">
             <div>
               <h2 id="avail-h" className="flex items-center gap-2 text-[22px] font-extrabold tracking-tight text-[var(--text)]">
-                <Zap size={20} className="text-[var(--green)]" aria-hidden="true" /> {t("home.availableTitle")}
+                <Zap size={20} className="text-[var(--green)]" aria-hidden="true" /> {cmsText("home.available.title", t("home.availableTitle"))}
               </h2>
               <p className="mt-0.5 text-sm text-[var(--dim)]">{t("home.availableSub")}</p>
             </div>
@@ -569,11 +577,13 @@ export function Landing({ shell }: { shell: Shell }) {
           {boot.isPending && <p className="text-sm text-[var(--dim)]">{t("home.loadingPros")}</p>}
         </DragRail>
       </section>
+      )}
 
       {/* CATEGORY MOSAIC */}
+      {!cmsHidden("block.home.mosaic") && (
       <section aria-labelledby="cats-h" className="pt-10">
         <Reveal>
-          <h2 id="cats-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("home.byCategory")}</h2>
+          <h2 id="cats-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{cmsText("home.bycategory.title", t("home.byCategory"))}</h2>
           <p className="mt-0.5 text-sm text-[var(--dim)]">{t("home.byCategorySub")}</p>
         </Reveal>
         <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
@@ -598,13 +608,15 @@ export function Landing({ shell }: { shell: Shell }) {
           ))}
         </div>
       </section>
+      )}
 
       {/* POPULAR SERVICES RAIL */}
+      {!cmsHidden("block.home.services") && (
       <section aria-labelledby="svc-h" className="pt-12">
         <Reveal>
           <div className="flex items-end justify-between gap-4">
             <div>
-              <h2 id="svc-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("home.popularServices")}</h2>
+              <h2 id="svc-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{cmsText("home.popular.title", t("home.popularServices"))}</h2>
               <p className="mt-0.5 text-sm text-[var(--dim)]">{t("home.popularServicesSub")}</p>
             </div>
             <button type="button" onClick={() => shell.go({ name: "explore" })} className="inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-2 text-sm font-bold text-[var(--accent)] transition hover:bg-[var(--accent-soft)]">
@@ -639,8 +651,10 @@ export function Landing({ shell }: { shell: Shell }) {
           ))}
         </DragRail>
       </section>
+      )}
 
       {/* LIVE REQUESTS */}
+      {!cmsHidden("block.home.requests") && (
       <section aria-labelledby="req-h" className="pt-10">
         <Reveal>
           <div className="flex items-end justify-between gap-4">
@@ -677,8 +691,10 @@ export function Landing({ shell }: { shell: Shell }) {
           </div>
         </Reveal>
       </section>
+      )}
 
       {/* HOW IT WORKS */}
+      {!cmsHidden("block.home.how") && (
       <section aria-labelledby="how-h" className="pt-14">
         <Reveal>
           <h2 id="how-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("how.title")}</h2>
@@ -701,11 +717,13 @@ export function Landing({ shell }: { shell: Shell }) {
           ))}
         </ol>
       </section>
+      )}
 
       {/* CLEAR RULES — everything stated up front, step by step, so
           nobody is surprised later: per-role memberships, the
           role-switch rule with its two options, the 5% commission,
           the 2% wallet fee, the cédula rule and test-mode payments. */}
+      {!cmsHidden("block.home.rules") && (
       <section aria-labelledby="rules-h" className="pt-14">
         <Reveal>
           <h2 id="rules-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("rules.title")}</h2>
@@ -732,8 +750,10 @@ export function Landing({ shell }: { shell: Shell }) {
           ))}
         </div>
       </section>
+      )}
 
       {/* KYVA AI MATCH */}
+      {!cmsHidden("block.home.aimatch") && (
       <section aria-labelledby="aimatch-h" className="pt-12">
         <Reveal>
           <div className="glass overflow-hidden rounded-[32px]">
@@ -758,8 +778,10 @@ export function Landing({ shell }: { shell: Shell }) {
           </div>
         </Reveal>
       </section>
+      )}
 
       {/* ADVANTAGES */}
+      {!cmsHidden("block.home.advantages") && (
       <section aria-labelledby="adv-h" className="pt-12">
         <Reveal>
           <h2 id="adv-h" className="sr-only">{t("adv.clientsTitle")} · {t("adv.prosTitle")}</h2>
@@ -784,15 +806,17 @@ export function Landing({ shell }: { shell: Shell }) {
           ))}
         </div>
       </section>
+      )}
 
       {/* TRUST UNIVERSE — KYVA VERIFIED × KYVA PAY, built around the 3D renders */}
+      {!cmsHidden("block.home.trust") && (
       <section className="pb-16 pt-14" aria-labelledby="trust-h">
         <Reveal>
           <div className="overflow-hidden rounded-[36px] bg-[#101820] shadow-[0_30px_60px_rgba(16,24,32,0.35)]">
             <div className="grid lg:grid-cols-2">
               <div className="relative min-h-[280px] overflow-hidden lg:min-h-full">
                 <img
-                  src={shield3d}
+                  src={cmsImage("img.trust.shield", shield3d)}
                   alt={t("trust.shieldAlt")}
                   className="kenburns absolute inset-0 h-full w-full object-cover"
                   loading="lazy"
@@ -813,7 +837,7 @@ export function Landing({ shell }: { shell: Shell }) {
               </div>
               <div className="px-6 py-8 text-white sm:px-9 sm:py-10">
                 <h2 id="trust-h" className="text-2xl font-extrabold tracking-tight sm:text-[28px]">
-                  {t("trust.title")}
+                  {cmsText("home.trust.title", t("trust.title"))}
                 </h2>
                 <p className="mt-2 text-sm leading-relaxed text-white/70">
                   {t("trust.body")}
@@ -868,7 +892,7 @@ export function Landing({ shell }: { shell: Shell }) {
             {/* PRODUCT RENDER STRIP — the whole ecosystem, in your pocket */}
             <div className="relative overflow-hidden border-t border-white/10">
               <img
-                src={phone3d}
+                src={cmsImage("img.trust.phone", phone3d)}
                 alt={t("trust.phoneAlt")}
                 className="h-72 w-full object-cover object-center sm:h-80"
                 loading="lazy"
@@ -905,11 +929,13 @@ export function Landing({ shell }: { shell: Shell }) {
           </div>
         </Reveal>
       </section>
+      )}
 
       {/* FAQ */}
+      {!cmsHidden("block.home.faq") && (
       <section aria-labelledby="faq-h" className="pb-4">
         <Reveal>
-          <h2 id="faq-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{t("faq.title")}</h2>
+          <h2 id="faq-h" className="text-[22px] font-extrabold tracking-tight text-[var(--text)]">{cmsText("home.faq.title", t("faq.title"))}</h2>
         </Reveal>
         {/* Text only, by the owner's call: the questions every visitor
             actually arrives with — price, commission, what "verified"
@@ -936,11 +962,13 @@ export function Landing({ shell }: { shell: Shell }) {
           ))}
         </div>
       </section>
+      )}
 
       {/* SUPPORT — sponsorships, collaborations and voluntary donations,
           with the real public totals. The full program (tiers, what each
           level includes, what sponsorship never buys, the forms) lives
           on the Support page. */}
+      {!cmsHidden("block.home.support") && (
       <section className="pt-14" aria-labelledby="support-h">
         <Reveal>
           <div className="relative overflow-hidden rounded-[32px] border border-[var(--border)] bg-[var(--surface)] px-6 py-9 sm:px-10">
@@ -955,7 +983,7 @@ export function Landing({ shell }: { shell: Shell }) {
                   <HandHeart size={15} aria-hidden="true" /> {t("support.landingKicker")}
                 </p>
                 <h2 id="support-h" className="mt-3 text-[26px] font-extrabold tracking-tight text-[var(--text)] sm:text-[32px]">
-                  {t("support.landingTitle")}
+                  {cmsText("home.support.title", t("support.landingTitle"))}
                 </h2>
                 <p className="mt-2.5 max-w-lg text-sm leading-relaxed text-[var(--dim)]">{t("support.landingBody")}</p>
                 <button
@@ -998,8 +1026,10 @@ export function Landing({ shell }: { shell: Shell }) {
           </div>
         </Reveal>
       </section>
+      )}
 
       {/* FINAL CTA */}
+      {!cmsHidden("block.home.cta") && (
       <section className="pb-16 pt-8" aria-labelledby="cta-h">
         <Reveal>
           <div className="glass-strong shine overflow-hidden rounded-[32px] px-6 py-9 text-center sm:px-10">
@@ -1007,9 +1037,9 @@ export function Landing({ shell }: { shell: Shell }) {
               <Kubi size={92} className="shadow-[0_18px_36px_rgba(22,59,92,0.25)] ring-4 ring-white/60" />
             </span>
             <h2 id="cta-h" className="mx-auto mt-5 max-w-lg text-2xl font-extrabold tracking-tight text-[var(--text)] sm:text-3xl">
-              {t("cta.title")}
+              {cmsText("home.cta.title", t("cta.title"))}
             </h2>
-            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[var(--dim)]">{t("cta.body")}</p>
+            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[var(--dim)]">{cmsText("home.cta.body", t("cta.body"))}</p>
             <div className="mt-6 flex flex-wrap justify-center gap-2.5">
               <button type="button" onClick={() => shell.go({ name: "register" })} className="rounded-full bg-[var(--accent)] px-6 py-3.5 text-sm font-extrabold text-white shadow-[0_12px_26px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-95">
                 {t("cta.register")}
@@ -1021,6 +1051,7 @@ export function Landing({ shell }: { shell: Shell }) {
           </div>
         </Reveal>
       </section>
+      )}
     </div>
   );
 }
@@ -2959,13 +2990,12 @@ export function Plans({ shell }: { shell: Shell }) {
               <Sparkles size={13} className="text-[#7fb0ff]" aria-hidden="true" /> Membresías KYVA · Sin permanencia
             </p>
             <h1 id="plans-h" className="font-display mt-5 uppercase">
-              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "140ms" }}>Dos roles.</span>
-              <span className="serif-accent blur-in my-1 block pl-1 text-[26px] text-[#9fc2ff] sm:text-4xl" style={{ animationDelay: "240ms" }}>un solo</span>
-              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "320ms" }}>Ecosistema<span className="text-[#4384ff]">.</span></span>
+              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "140ms" }}>{cmsText("plans.hero.line1", "Dos roles.")}</span>
+              <span className="serif-accent blur-in my-1 block pl-1 text-[26px] text-[#9fc2ff] sm:text-4xl" style={{ animationDelay: "240ms" }}>{cmsText("plans.hero.line2", "un solo")}</span>
+              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "320ms" }}>{cmsText("plans.hero.line3", "Ecosistema")}<span className="text-[#4384ff]">.</span></span>
             </h1>
             <p className="blur-in mt-4 max-w-lg text-[15px] leading-relaxed text-white/70" style={{ animationDelay: "400ms" }}>
-              Dos membresías independientes para contratar y para ofrecer servicios: chat privado KYVA CONNECT,
-              propuestas sin créditos, pagos con KYVA PAY y reputación verificable, desde el primer día.
+              {cmsText("plans.hero.sub", "Dos membresías independientes para contratar y para ofrecer servicios: chat privado KYVA CONNECT, propuestas sin créditos, pagos con KYVA PAY y reputación verificable, desde el primer día.")}
             </p>
             <div className="blur-in mt-6 flex flex-wrap items-end gap-x-5 gap-y-2" style={{ animationDelay: "470ms" }}>
               <p className="leading-none">
@@ -4199,9 +4229,9 @@ export function SupportPage({ shell: _shell }: { shell: Shell }) {
           <HandHeart size={14} aria-hidden="true" /> {t("support.kicker")}
         </p>
         <h1 className="mt-5 text-3xl font-extrabold tracking-tight text-[var(--text)] sm:text-[40px] sm:leading-[1.1]">
-          {t("support.title")}
+          {cmsText("support.title", t("support.title"))}
         </h1>
-        <p className="mx-auto mt-3 max-w-2xl text-[15px] leading-relaxed text-[var(--dim)]">{t("support.subtitle")}</p>
+        <p className="mx-auto mt-3 max-w-2xl text-[15px] leading-relaxed text-[var(--dim)]">{cmsText("support.subtitle", t("support.subtitle"))}</p>
       </div>
 
       {/* TRANSPARENCY TOTALS — real records, updated live */}

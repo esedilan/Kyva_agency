@@ -11,6 +11,7 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { categoryImage, kubi } from "./catimg";
+import { cmsImage } from "./cms";
 import { locale, t, tx } from "./i18n";
 
 export const FIELDS = actionFields<typeof Actions>();
@@ -81,11 +82,12 @@ export function Logo({ light = false, compact = false, horizontal = false }: { l
   );
 }
 
-/** KUBI, the official KYVA mascot (brand owner's artwork). */
+/** KUBI, the official KYVA mascot (brand owner's artwork). The super
+ * admin can replace the mascot image live from /ddadmin. */
 export function Kubi({ size = 96, className = "" }: { size?: number; className?: string }) {
   return (
     <img
-      src={kubi}
+      src={cmsImage("img.kubi", kubi)}
       alt={t("hero.kubiAlt")}
       width={size}
       height={size}
