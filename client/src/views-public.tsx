@@ -1484,6 +1484,16 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   const [showReport, setShowReport] = useState(false);
   const [notice, setNotice] = useState("");
   const [showBooking, setShowBooking] = useState(false);
+  // Buy-first gate for direct messages: when the viewer has not paid
+  // this professional yet, the Mensaje door opens this panel (default
+  // consultation + portfolio with buy buttons) instead of a chat.
+  const [showGate, setShowGate] = useState(false);
+  useEffect(() => {
+    if (!showGate) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setShowGate(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showGate]);
   const [selectedServiceId, setSelectedServiceId] = useState<number | null>(null);
   // Package tier + extras selection for the selected service, and the
   // free one-click contract clauses (NDA / IP assignment).
@@ -1568,8 +1578,16 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   }
   if (data.error || !data.data) return <div className="mx-auto max-w-5xl px-4 py-10"><EmptyState title="Perfil no disponible" body="Este perfil ya no está publicado en KYVA." /></div>;
 
-  const { profile, services, reviews } = data.data;
+  const { profile, services, reviews, viewerHasPaidContract } = data.data;
   const isOwn = shell.user?.id === profile.userId;
+  // Direct chat door: unlocked only when the viewer already paid this
+  // professional (the server enforces the same rule in
+  // startConversation / sendMessage). Locked → the buy-first panel.
+  const openChat = () => {
+    if (!shell.requireAuth()) return;
+    if (viewerHasPaidContract) startChat.mutate();
+    else setShowGate(true);
+  };
 
   const displayName = profile.businessName || profile.ownerName;
   const selectedService = services.find((s) => s.id === selectedServiceId) ?? services[0] ?? null;
@@ -1995,11 +2013,11 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   <div className="grid grid-cols-2 gap-2.5">
                     <button
                       type="button"
-                      disabled={!shell.user || startChat.isPending}
-                      onClick={() => (shell.requireAuth() ? startChat.mutate() : undefined)}
+                      disabled={startChat.isPending}
+                      onClick={openChat}
                       className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--navy)] py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98]"
                     >
-                      <MessageCircle size={15} aria-hidden="true" /> {t("detail.message")}
+                      {viewerHasPaidContract ? <MessageCircle size={15} aria-hidden="true" /> : <Lock size={15} aria-hidden="true" />} {t("detail.message")}
                     </button>
                     <button
                       type="button"
@@ -2136,12 +2154,12 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
           </span>
           <button
             type="button"
-            disabled={!shell.user || startChat.isPending}
-            onClick={() => (shell.requireAuth() ? startChat.mutate() : undefined)}
+            disabled={startChat.isPending}
+            onClick={openChat}
             className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--surface-2)] text-[var(--text)] transition active:scale-90"
             aria-label={t("detail.message")}
           >
-            <MessageCircle size={18} aria-hidden="true" />
+            {viewerHasPaidContract ? <MessageCircle size={18} aria-hidden="true" /> : <Lock size={18} aria-hidden="true" />}
           </button>
           {selectedService && hireArgs ? (
             <button
@@ -2161,6 +2179,82 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               Solicitar propuesta
             </button>
           )}
+          </div>
+        </div>
+      )}
+
+      {/* BUY-FIRST GATE — shown instead of the chat when the viewer
+          has not paid this professional yet: the rule, the default
+          consultation and the whole portfolio, each with its buy
+          button (the regular hire → KYVA PAY checkout flow). Paying
+          any of them unlocks the direct chat automatically. */}
+      {showGate && (
+        <div className="fixed inset-0 z-[80] grid place-items-center px-3 py-6" role="dialog" aria-modal="true" aria-labelledby="gate-title">
+          <button type="button" aria-label={t("gate.close")} onClick={() => setShowGate(false)} className="backdrop-in absolute inset-0 h-full w-full cursor-default bg-[#0b1220]/50 backdrop-blur-[3px]" />
+          <div className="menu-in relative max-h-[calc(100dvh-3rem)] w-full max-w-lg overflow-y-auto rounded-[28px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_32px_80px_rgba(9,13,19,0.4)] sm:p-7">
+            <button
+              type="button"
+              onClick={() => setShowGate(false)}
+              aria-label={t("gate.close")}
+              className="absolute right-4 top-4 grid h-9 w-9 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+            <p className="flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.22em] text-[var(--accent)]">
+              <Lock size={14} aria-hidden="true" /> KYVA CONNECT
+            </p>
+            <h2 id="gate-title" className="mt-2 pr-8 text-[22px] font-extrabold leading-tight tracking-tight text-[var(--text)]">
+              {t("gate.title")}
+            </h2>
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">{t("gate.body")}</p>
+            {services.length === 0 ? (
+              <div className="mt-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5">
+                <p className="text-sm leading-relaxed text-[var(--dim)]">{t("gate.noServices")}</p>
+                <button
+                  type="button"
+                  onClick={() => { setShowGate(false); shell.go({ name: "publish" }); }}
+                  className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99]"
+                >
+                  {t("gate.publishFree")}
+                </button>
+              </div>
+            ) : (
+              <ul className="mt-5 space-y-2.5">
+                {services.map((s, i) => (
+                  <li
+                    key={s.id}
+                    className={`flex items-center gap-3 rounded-3xl p-4 ${i === 0 ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)]" : "border border-[var(--border)] bg-[var(--surface)]"}`}
+                  >
+                    <span className="min-w-0 flex-1">
+                      {i === 0 && (
+                        <span className="mb-1 inline-block rounded-full bg-[var(--accent)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">{t("gate.default")}</span>
+                      )}
+                      <span className="block truncate text-sm font-extrabold text-[var(--text)]" title={s.title}>{s.title}</span>
+                      {s.deliveryTime && (
+                        <span className="mt-0.5 flex items-center gap-1 text-xs font-semibold text-[var(--faint)]">
+                          <Clock size={11} aria-hidden="true" /> {s.deliveryTime}
+                        </span>
+                      )}
+                    </span>
+                    <span className="shrink-0 text-right">
+                      <span className="block text-[15px] font-extrabold leading-none text-[var(--text)]">{money(s.price)}</span>
+                      <button
+                        type="button"
+                        disabled={hire.isPending}
+                        onClick={() => hire.mutate({ serviceId: s.id, tierIndex: -1, extraIndexes: [], includeNda: false, ipTransfer: false })}
+                        className="mt-2 rounded-full bg-[var(--accent)] px-4 py-2 text-[13px] font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-95 disabled:opacity-50"
+                      >
+                        {t("detail.hireNow")}
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="mt-4 flex items-start gap-2 text-xs font-semibold leading-relaxed text-[var(--dim)]">
+              <ShieldCheck size={14} className="mt-0.5 shrink-0 text-[var(--green)]" aria-hidden="true" />
+              Pago protegido con KYVA PAY y la Garantía KYVA: en relaciones nuevas tu dinero queda retenido hasta que apruebes la entrega.
+            </p>
           </div>
         </div>
       )}
@@ -2543,9 +2637,11 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
                       <button type="button" disabled={respond.isPending} onClick={() => respond.mutate({ proposalId: p.id, action: "reject" })} className="rounded-lg px-3 py-2 text-sm font-semibold text-[var(--red)]">Rechazar</button>
                     </>
                   )}
-                  <button type="button" disabled={chatWith.isPending} onClick={() => chatWith.mutate(p.professionalId)} className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-bold text-[var(--accent)]">
-                    <MessageCircle size={15} aria-hidden="true" /> Conversar
-                  </button>
+                  {(p.status === "sent" || p.status === "changes_requested" || p.status === "accepted") && (
+                    <button type="button" disabled={chatWith.isPending} onClick={() => chatWith.mutate(p.professionalId)} className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-bold text-[var(--accent)]">
+                      <MessageCircle size={15} aria-hidden="true" /> Conversar
+                    </button>
+                  )}
                 </div>
               </li>
             ))}

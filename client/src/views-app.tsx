@@ -1456,12 +1456,17 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   // sending is not possible yet it stays on screen in a disabled
   // state with the reason explained inside the composer itself —
   // it never disappears and leaves the user without a text field.
-  // `plan`: writing requires an active KYVA membership.
+  // `purchase`: a direct conversation still waiting for the client's
+  // first purchase with this provider — read-only, and the dock
+  // shows the provider's shop so the client can unlock it here.
+  // `plan`: writing requires an active KYVA membership (fallback for
+  // closed contract/proposal channels).
   // `e2ee`: the other person has not opened KYVA CONNECT yet, so
   // their encryption key does not exist and nothing may be sent.
-  const planBlocked = !!thread.data && !thread.data.canSend;
-  const e2eeBlocked = !planBlocked && !!thread.data && keyReady && !convKey;
-  const composerBlocked = planBlocked || e2eeBlocked;
+  const purchaseBlocked = !!thread.data && !thread.data.canSend && thread.data.needsPurchase;
+  const planBlocked = !!thread.data && !thread.data.canSend && !thread.data.needsPurchase;
+  const e2eeBlocked = !planBlocked && !purchaseBlocked && !!thread.data && keyReady && !convKey;
+  const composerBlocked = planBlocked || purchaseBlocked || e2eeBlocked;
 
   const timeOf = (iso: string) => new Date(iso).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" });
 
@@ -1721,6 +1726,49 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                 It is never swapped out for a bare notice. */}
             <div className="relative z-10 shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 pb-safe sm:px-5">
                 <div>
+                  {/* BUY PANEL — a direct conversation locked for lack
+                      of a purchase shows the provider's shop right in
+                      the dock: the default consultation first, then
+                      the rest of the portfolio, each with its buy
+                      button (the regular hire → checkout flow). */}
+                  {purchaseBlocked && thread.data?.myRole === "client" && (
+                    <div className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5">
+                      <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
+                        <Lock size={13} aria-hidden="true" /> {t("gate.unlockTitle")}
+                      </p>
+                      {thread.data.shopServices.length === 0 ? (
+                        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("gate.noServices")}</p>
+                      ) : (
+                        <ul className="mt-2 space-y-1.5">
+                          {thread.data.shopServices.map((s, i) => (
+                            <li key={s.id} className={`flex w-full items-center justify-between gap-3 rounded-2xl border bg-[var(--surface)] px-3.5 py-2.5 ${i === 0 ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
+                              <span className="min-w-0">
+                                {i === 0 && <span className="mb-0.5 inline-block rounded-full bg-[var(--accent)] px-2 py-0.5 text-[9px] font-extrabold uppercase tracking-wide text-white">{t("gate.default")}</span>}
+                                <span className="block truncate text-sm font-bold text-[var(--text)]">{s.title}</span>
+                                {s.deliveryTime && <span className="block text-[11px] font-medium text-[var(--faint)]">{s.deliveryTime}</span>}
+                              </span>
+                              <span className="flex shrink-0 items-center gap-2.5">
+                                <span className="text-sm font-extrabold text-[var(--accent)]">{moneyShort(s.price)}</span>
+                                <button
+                                  type="button"
+                                  disabled={hireMut.isPending}
+                                  onClick={() => hireMut.mutate({ serviceId: s.id, title: s.title, price: s.price })}
+                                  className="rounded-full bg-[var(--accent)] px-3.5 py-2 text-[13px] font-extrabold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-50"
+                                >
+                                  {t("chat.hireNow")}
+                                </button>
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {thread.data.shopProfileId > 0 && (
+                        <button type="button" onClick={() => shell.go({ name: "professional", profileId: thread.data!.shopProfileId })} className="mt-2.5 text-[13px] font-bold text-[var(--accent)] transition hover:underline">
+                          {t("gate.viewProfile")}
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {!composerBlocked && panel === "offer" && (
                     <div className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5">
                       <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
@@ -1805,10 +1853,17 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       explained in a strip INSIDE the composer. */}
                   <form onSubmit={submit} aria-disabled={composerBlocked || undefined} className={`rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition ${composerBlocked ? "" : "focus-within:border-[var(--accent)]"}`}>
                     {composerBlocked && (
-                      <div className={`mb-1.5 flex items-start gap-2.5 rounded-[20px] px-3.5 py-3 ${planBlocked ? "bg-[var(--amber-soft)]" : "bg-[var(--accent-soft)]"}`} role="status">
-                        <Lock size={16} className={`mt-0.5 shrink-0 ${planBlocked ? "text-[var(--amber)]" : "text-[var(--accent)]"}`} aria-hidden="true" />
+                      <div className={`mb-1.5 flex items-start gap-2.5 rounded-[20px] px-3.5 py-3 ${planBlocked || purchaseBlocked ? "bg-[var(--amber-soft)]" : "bg-[var(--accent-soft)]"}`} role="status">
+                        <Lock size={16} className={`mt-0.5 shrink-0 ${planBlocked || purchaseBlocked ? "text-[var(--amber)]" : "text-[var(--accent)]"}`} aria-hidden="true" />
                         <div className="min-w-0 flex-1">
-                          {planBlocked ? (
+                          {purchaseBlocked ? (
+                            <>
+                              <p className="text-[13px] font-extrabold leading-snug text-[var(--text)]">{t("gate.chatTitle")}</p>
+                              <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">
+                                {thread.data?.myRole === "client" ? t("gate.chatBodyClient") : t("gate.chatBodyPro")}
+                              </p>
+                            </>
+                          ) : planBlocked ? (
                             <>
                               <p className="text-[13px] font-extrabold leading-snug text-[var(--text)]">La mensajería privada requiere {thread.data?.needsPlan} activo</p>
                               <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">$50 MXN al mes. Leer la conversación siempre es gratis; la membresía desbloquea escribir y responder.</p>

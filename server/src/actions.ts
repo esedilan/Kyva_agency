@@ -4,10 +4,26 @@
 // in a clearly labeled test mode (status *_test, no real money moves) until
 // the owner expressly activates real charges.
 
-import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { HostContracts } from "@space/privileged";
+import { defineAction, definePrivilegedContracts, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import * as schema from "./schema.js";
+
+// The one host contract KYVA declares (reading the deployment's
+// Resend environment) is defined HERE, from the SDK itself — never
+// imported from "@space/privileged". That package only exists inside
+// the Muse artifact runtime (a tsconfig path alias); on Vercel the
+// static import survived into the compiled server bundle and every
+// production invocation died at module load with
+// ERR_MODULE_NOT_FOUND before any handler could run. The descriptor
+// below is byte-identical to the one server/src/privileged.ts
+// registers its handler under, so ctx.executePrivileged keeps
+// working wherever a privileged runner exists.
+const HostContracts = definePrivilegedContracts({
+  readResendEnv: {
+    request: z.object({}),
+    response: z.object({ apiKey: z.string(), from: z.string() }),
+  },
+});
 
 type Db = ReturnType<Ctx["db"]>;
 
@@ -706,10 +722,17 @@ type ResendConfig = {
 
 /**
  * Reads the deployment's Resend environment (RESEND_API_KEY /
- * RESEND_FROM) through the privileged host contract — action code
- * never touches the host environment directly. Any failure (contract
- * unavailable on a given host) degrades to "no env key", so the
- * KYVA ADMIN panel key still applies on its own.
+ * RESEND_FROM) through the host contract. There is NO
+ * "@space/privileged" import anywhere on this path: the descriptor
+ * above is defined locally from @hatch/space-sdk, so the compiled
+ * server bundle loads on any host. On Vercel the contract is
+ * answered by the production adapter (api/_lib/runtime.ts), which
+ * runs inside the function process itself and reads the values
+ * straight from process.env — exactly the deployment's environment
+ * variables. Inside the Muse artifact runtime the privileged
+ * runner answers it from server/src/privileged.ts. Any failure
+ * (contract unavailable on a given host) degrades to "no env key",
+ * so the KYVA ADMIN panel key still applies on its own.
  */
 async function readResendEnv(ctx: Ctx): Promise<{ apiKey: string; from: string }> {
   try {
@@ -944,12 +967,116 @@ async function notify(db: Db, userId: number, kind: string, text: string) {
 type ConvRow = typeof schema.conversations.$inferSelect;
 
 /**
+ * True when THIS client already PAID THIS professional at least once
+ * (the default consultation, any portfolio service, a proposal hire —
+ * the purchase that unlocks direct messaging between the two).
+ *
+ * The check is anchored on the payment row itself, scoped to the
+ * exact pair on BOTH sides: the contract must belong to the pair
+ * (buyer = the client making the request, provider = the
+ * professional being written to) AND the confirmed service payment
+ * on it must record that same buyer (payments.userId) paying that
+ * same provider (payments.counterpartyId). Another client's purchase
+ * from the same professional NEVER unlocks this pair: every client
+ * needs their own paid contract with the provider.
+ */
+async function pairHasPaidContract(db: Db, clientId: number, professionalId: number): Promise<boolean> {
+  const contracts = await db
+    .select({ id: schema.contracts.id })
+    .from(schema.contracts)
+    .where(and(eq(schema.contracts.clientId, clientId), eq(schema.contracts.professionalId, professionalId)));
+  if (contracts.length === 0) return false;
+  const pays = await db
+    .select({ id: schema.payments.id })
+    .from(schema.payments)
+    .where(
+      and(
+        inArray(schema.payments.contractId, contracts.map((c) => c.id)),
+        eq(schema.payments.userId, clientId),
+        eq(schema.payments.counterpartyId, professionalId),
+        eq(schema.payments.kind, "service"),
+        eq(schema.payments.status, "confirmed_test"),
+      ),
+    );
+  return pays.length > 0;
+}
+
+type ChatAccessReason = "contract" | "proposal" | "purchase" | "membership" | "purchase_required" | "plan_required";
+type ChatAccess = { canSend: boolean; reason: ChatAccessReason; needsPlan: string };
+
+/**
+ * The single KYVA CONNECT access rule, shared by every send path and
+ * by getMessages (which reports it to the client):
+ *
+ * 1. A conversation born from a hiring stays open while its contract
+ *    is alive (not cancelled / not refunded): the chat is part of
+ *    closing and delivering the work, paid or still pending payment.
+ * 2. A conversation born from a request stays open while the
+ *    professional's proposal on it is live (sent / changes requested /
+ *    accepted): the chat is part of closing the deal.
+ * 3. A direct conversation (from a profile or a service) is unlocked
+ *    ONLY by a paid contract between the pair — the client bought the
+ *    provider's default consultation or anything from their
+ *    portfolio. A membership alone NEVER unlocks a direct
+ *    conversation: without a purchase it is read-only for both sides.
+ * 4. When a work channel closed without any purchase (cancelled
+ *    contract, dead proposal), the previous membership rule applies
+ *    as the fallback.
+ */
+async function conversationAccess(db: Db, conv: ConvRow, senderId: number): Promise<ChatAccess> {
+  if (conv.contractId) {
+    const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, conv.contractId)).limit(1);
+    const c = rows[0];
+    // The contract only opens THIS conversation when it belongs to
+    // this exact pair (its buyer is the conversation's client and its
+    // provider is the conversation's professional) — a contract of
+    // any other pair never opens a channel here.
+    if (c && c.clientId === conv.clientId && c.professionalId === conv.professionalId && c.status !== "cancelled" && c.status !== "refunded") {
+      return { canSend: true, reason: "contract", needsPlan: "" };
+    }
+  }
+  if (conv.requestId) {
+    const props = await db
+      .select()
+      .from(schema.proposals)
+      .where(and(eq(schema.proposals.requestId, conv.requestId), eq(schema.proposals.professionalId, conv.professionalId)));
+    if (props.some((p) => p.status === "sent" || p.status === "changes_requested" || p.status === "accepted")) {
+      return { canSend: true, reason: "proposal", needsPlan: "" };
+    }
+  }
+  if (await pairHasPaidContract(db, conv.clientId, conv.professionalId)) {
+    return { canSend: true, reason: "purchase", needsPlan: "" };
+  }
+  if (!conv.contractId && !conv.requestId) {
+    return { canSend: false, reason: "purchase_required", needsPlan: "" };
+  }
+  const plan = conv.clientId === senderId ? "client" : "professional";
+  if ((await activeSub(db, senderId, plan as "client" | "professional")) !== null) {
+    return { canSend: true, reason: "membership", needsPlan: "" };
+  }
+  return { canSend: false, reason: "plan_required", needsPlan: plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL" };
+}
+
+/** The user-facing rejection for a locked conversation, by side. */
+function chatLockedError(conv: ConvRow, senderId: number, access: ChatAccess): Error {
+  if (access.reason === "purchase_required") {
+    return new Error(
+      conv.clientId === senderId
+        ? "Para escribirle a este proveedor primero contrata su asesoría o algún servicio de su portafolio: en cuanto tu pago se confirme, el chat se desbloquea automáticamente."
+        : "Esta conversación está en solo lectura: se desbloquea cuando el cliente contrate un servicio de tu portafolio.",
+    );
+  }
+  return new Error("La mensajería privada requiere tu membresía activa. Actívala en Planes por $50 MXN/mes.");
+}
+
+/**
  * Shared KYVA CONNECT send gate (text, image, offer and charge
  * messages all pass through it): the sender must be a participant of
- * an existing conversation, the account must be active, and sending
- * requires the matching active membership — or a paid contract on the
- * conversation. Also enforces the 20-messages-per-minute anti-spam
- * budget. Throws the same user-facing errors sendMessage always used.
+ * an existing conversation, the account must be active, and the
+ * conversation must be open under the access rule above (live
+ * contract, live proposal, a paid contract between the pair, or —
+ * only for closed work channels — the matching membership). Also
+ * enforces the 20-messages-per-minute anti-spam budget.
  */
 async function assertCanSendMessage(db: Db, conversationId: number, senderId: number): Promise<ConvRow> {
   const convs = await db.select().from(schema.conversations).where(eq(schema.conversations.id, conversationId)).limit(1);
@@ -958,21 +1085,8 @@ async function assertCanSendMessage(db: Db, conversationId: number, senderId: nu
     throw new Error("Conversación no encontrada.");
   }
   await assertAccountActive(db, senderId);
-  let allowed = false;
-  if (conv.contractId) {
-    const pays = await db
-      .select()
-      .from(schema.payments)
-      .where(and(eq(schema.payments.contractId, conv.contractId), eq(schema.payments.status, "confirmed_test")));
-    allowed = pays.length > 0;
-  }
-  if (!allowed) {
-    const plan = conv.clientId === senderId ? "client" : "professional";
-    allowed = (await activeSub(db, senderId, plan as "client" | "professional")) !== null;
-  }
-  if (!allowed) {
-    throw new Error("La mensajería privada requiere tu membresía activa. Actívala en Planes por $50 MXN/mes.");
-  }
+  const access = await conversationAccess(db, conv, senderId);
+  if (!access.canSend) throw chatLockedError(conv, senderId, access);
   const mine = await db.select().from(schema.messages).where(eq(schema.messages.senderId, senderId));
   const recentCount = mine.filter((x) => x.createdAt.getTime() > Date.now() - 60_000).length;
   if (recentCount >= 20) {
@@ -3169,7 +3283,7 @@ export const Actions = {
   }),
 
   getProfessional: defineAction({
-    description: "Returns one professional's full public profile: services, reviews and verification badges.",
+    description: "Returns one professional's full public profile: services, reviews and verification badges. Also reports whether the viewer already has a paid contract with this professional — the purchase that unlocks direct messaging with them.",
     request: z.object({
       profileId: z.number().int().positive(),
       viewerId: z.number().int().min(0).default(0),
@@ -3177,6 +3291,11 @@ export const Actions = {
     response: z.object({
       profile: profileShape,
       services: z.array(serviceShape),
+      // True when the viewer already paid this professional at least
+      // once: their direct chat is unlocked. False (the default for
+      // anonymous or new viewers) means the profile's message door
+      // shows the buy-first panel instead of opening a chat.
+      viewerHasPaidContract: z.boolean(),
       reviews: z.array(
         z.object({
           id: z.number(),
@@ -3240,11 +3359,16 @@ export const Actions = {
           .limit(1);
         isFavorite = fav.length > 0;
       }
+      const viewerHasPaidContract =
+        args.viewerId > 0 && args.viewerId !== p.userId
+          ? await pairHasPaidContract(db, args.viewerId, p.userId)
+          : false;
       return {
         profile,
         services: svcs.map(toService),
         reviews,
         isFavorite,
+        viewerHasPaidContract,
       };
     },
   }),
@@ -3732,7 +3856,7 @@ export const Actions = {
   // ---------- KYVA CONNECT (chat) ----------
 
   startConversation: defineAction({
-    description: "Opens (or reuses) a KYVA CONNECT conversation between a client and a professional.",
+    description: "Opens (or reuses) a KYVA CONNECT conversation between a client and a professional. Reusing an existing work conversation (born from a contract or a request) is always allowed for its own two participants; reusing a DIRECT conversation still requires this pair's own paid contract. CREATING one is gated: from a request it requires the professional's live proposal on it, and a brand-new direct conversation requires the requesting client's own paid contract with that provider first (the default consultation or any portfolio item) — another client's purchase never counts.",
     request: z.object({
       clientId: z.number().int().positive(),
       professionalId: z.number().int().positive(),
@@ -3750,7 +3874,37 @@ export const Actions = {
         .where(and(eq(schema.conversations.clientId, args.clientId), eq(schema.conversations.professionalId, args.professionalId)))
         .orderBy(desc(schema.conversations.id));
       const match = existing.find((c) => (args.requestId > 0 ? c.requestId === args.requestId : c.requestId === null)) ?? existing[0];
-      if (match) return { conversationId: match.id };
+      if (match) {
+        // Work channels (born from a contract or from a request with a
+        // live proposal) are reusable by their own two participants.
+        // A DIRECT conversation (no contract, no request behind it)
+        // is handed out only when THIS pair has its own paid contract:
+        // without one it falls through to the creation gate below,
+        // which rejects it — a direct conversation is never unlocked
+        // by another client's purchase from the same professional.
+        const isDirect = match.requestId === null && match.contractId === null;
+        if (!isDirect || (await pairHasPaidContract(db, args.clientId, args.professionalId))) {
+          return { conversationId: match.id };
+        }
+      }
+      // A NEW conversation is born through exactly one of two doors:
+      // a request whose professional already sent a live proposal, or
+      // a direct door that only a paid contract with this provider
+      // opens. Anything else is rejected here, on the server.
+      if (args.requestId > 0) {
+        const reqRows = await db.select().from(schema.requests).where(eq(schema.requests.id, args.requestId)).limit(1);
+        const req = reqRows[0];
+        if (!req || req.clientId !== args.clientId) throw new Error("Solicitud no encontrada.");
+        const props = await db
+          .select()
+          .from(schema.proposals)
+          .where(and(eq(schema.proposals.requestId, req.id), eq(schema.proposals.professionalId, args.professionalId)));
+        if (!props.some((p) => p.status === "sent" || p.status === "changes_requested" || p.status === "accepted")) {
+          throw new Error("La conversación de una solicitud se abre cuando el profesional ya te envió una propuesta.");
+        }
+      } else if (!(await pairHasPaidContract(db, args.clientId, args.professionalId))) {
+        throw new Error("Para escribirle a este proveedor primero contrata su asesoría o algún servicio de su portafolio: en cuanto tu pago se confirme, podrás escribirle de inmediato.");
+      }
       const [conv] = await db
         .insert(schema.conversations)
         .values({
@@ -3825,7 +3979,7 @@ export const Actions = {
   }),
 
   getMessages: defineAction({
-    description: "Returns a conversation's messages and marks the other party's messages as read. Also reports whether the viewer may send (membership or paid contract).",
+    description: "Returns a conversation's messages and marks the other party's messages as read. Also reports whether the viewer may send under the KYVA CONNECT access rule (live contract or proposal, paid contract between the pair, or membership fallback); when a direct conversation is locked for lack of a purchase it also returns the provider's shop (profile id + portfolio) so the client can buy and unlock it.",
     request: z.object({
       conversationId: z.number().int().positive(),
       userId: z.number().int().positive(),
@@ -3864,6 +4018,22 @@ export const Actions = {
       peerPublicKey: z.string(),
       canSend: z.boolean(),
       needsPlan: z.string(),
+      // Why the conversation is open or locked: contract | proposal |
+      // purchase | membership | purchase_required | plan_required.
+      accessReason: z.string(),
+      // True when this is a direct conversation locked because the
+      // client has not bought anything from this provider yet. The
+      // shop fields below feed the in-chat buy panel (empty otherwise).
+      needsPurchase: z.boolean(),
+      shopProfileId: z.number(),
+      shopServices: z.array(
+        z.object({
+          id: z.number(),
+          title: z.string(),
+          price: z.number(),
+          deliveryTime: z.string(),
+        }),
+      ),
       contractId: z.number().nullable(),
       // The viewer's side of this conversation: only the professional
       // side may send KYVA PAY charges from inside the chat.
@@ -3888,23 +4058,32 @@ export const Actions = {
           await db.update(schema.messages).set({ readAt: new Date() }).where(eq(schema.messages.id, m.id));
         }
       }
-      // Membership gate: private messaging needs the matching active plan,
-      // unless the conversation belongs to a paid contract (follow-up access).
-      let canSend = false;
-      let needsPlan = "";
-      if (conv.contractId) {
-        const pays = await db
-          .select()
-          .from(schema.payments)
-          .where(and(eq(schema.payments.contractId, conv.contractId), eq(schema.payments.status, "confirmed_test")));
-        canSend = pays.length > 0;
-      }
-      if (!canSend) {
-        const isClientSide = conv.clientId === args.userId;
-        const plan = isClientSide ? "client" : "professional";
-        const sub = await activeSub(db, args.userId, plan as "client" | "professional");
-        canSend = sub !== null;
-        needsPlan = isClientSide ? "KYVA CLIENT" : "KYVA PROFESSIONAL";
+      // The KYVA CONNECT access rule (shared with every send path):
+      // live contract or proposal, a paid contract between the pair,
+      // or the membership fallback for closed work channels. A direct
+      // conversation without a purchase is read-only.
+      const access = await conversationAccess(db, conv, args.userId);
+      const canSend = access.canSend;
+      const needsPlan = access.reason === "plan_required" ? access.needsPlan : "";
+      const needsPurchase = access.reason === "purchase_required";
+      // When a direct conversation is locked for lack of a purchase,
+      // ship the provider's shop so the client can unlock the chat
+      // from right here: profile id + the active portfolio, in the
+      // same order the public profile shows (first = the default
+      // consultation).
+      let shopProfileId = 0;
+      let shopServices: Array<{ id: number; title: string; price: number; deliveryTime: string }> = [];
+      if (needsPurchase) {
+        const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, conv.professionalId)).limit(1);
+        if (prof[0]) {
+          shopProfileId = prof[0].id;
+          const svcs = await db
+            .select()
+            .from(schema.services)
+            .where(and(eq(schema.services.profileId, prof[0].id), eq(schema.services.active, true)))
+            .orderBy(desc(schema.services.id));
+          shopServices = svcs.map((s) => ({ id: s.id, title: s.title, price: s.price, deliveryTime: s.deliveryTime }));
+        }
       }
       const outMessages = [];
       for (const m of msgs) {
@@ -3944,6 +4123,10 @@ export const Actions = {
         peerPublicKey: other[0]?.chatPublicKey ?? "",
         canSend,
         needsPlan,
+        accessReason: access.reason,
+        needsPurchase,
+        shopProfileId,
+        shopServices,
         contractId: conv.contractId ?? null,
         myRole: conv.clientId === args.userId ? ("client" as const) : ("professional" as const),
       };
@@ -3951,7 +4134,7 @@ export const Actions = {
   }),
 
   sendMessage: defineAction({
-    description: "Sends a KYVA CONNECT message. Requires the matching active membership or a paid contract on the conversation. The body arrives already encrypted end-to-end by the sender's device (AES-GCM ciphertext, prefix e2ee1:) and is stored verbatim — the server cannot read it.",
+    description: "Sends a KYVA CONNECT message. The conversation must be open under the access rule: a live contract or proposal behind it, a paid contract between the pair (direct conversations unlock ONLY this way — a membership never opens a direct chat), or the membership fallback for closed work channels. The body arrives already encrypted end-to-end by the sender's device (AES-GCM ciphertext, prefix e2ee1:) and is stored verbatim — the server cannot read it.",
     request: z.object({
       conversationId: z.number().int().positive(),
       senderId: z.number().int().positive(),
@@ -3960,36 +4143,9 @@ export const Actions = {
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const convs = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId)).limit(1);
-      const conv = convs[0];
-      if (!conv || (conv.clientId !== args.senderId && conv.professionalId !== args.senderId)) {
-        throw new Error("Conversación no encontrada.");
-      }
-      await assertAccountActive(db, args.senderId);
-      let allowed = false;
-      if (conv.contractId) {
-        const pays = await db
-          .select()
-          .from(schema.payments)
-          .where(and(eq(schema.payments.contractId, conv.contractId), eq(schema.payments.status, "confirmed_test")));
-        allowed = pays.length > 0;
-      }
-      if (!allowed) {
-        const plan = conv.clientId === args.senderId ? "client" : "professional";
-        allowed = (await activeSub(db, args.senderId, plan as "client" | "professional")) !== null;
-      }
-      if (!allowed) {
-        throw new Error("La mensajería privada requiere tu membresía activa. Actívala en Planes por $50 MXN/mes.");
-      }
-      // Anti-spam / anti-bot: at most 20 messages per minute per sender.
-      const lastMinute = await db
-        .select()
-        .from(schema.messages)
-        .where(eq(schema.messages.senderId, args.senderId));
-      const recentCount = lastMinute.filter((x) => x.createdAt.getTime() > Date.now() - 60_000).length;
-      if (recentCount >= 20) {
-        throw new Error("Estás enviando mensajes demasiado rápido. Espera un momento e inténtalo de nuevo.");
-      }
+      // One shared gate for every send path (participant, active
+      // account, access rule, 20-messages-per-minute anti-spam).
+      const conv = await assertCanSendMessage(db, args.conversationId, args.senderId);
       const [m] = await db
         .insert(schema.messages)
         .values({ conversationId: conv.id, senderId: args.senderId, body: args.body })
@@ -4016,6 +4172,14 @@ export const Actions = {
       if (!m || m.senderId !== args.userId) throw new Error("Mensaje no encontrado.");
       if (m.kind === "image") throw new Error("Las fotos no se pueden editar; envía una nueva si quieres cambiarla.");
       await assertAccountActive(db, args.userId);
+      // Editing is writing: a read-only conversation (e.g. a direct
+      // chat still waiting for the client's first purchase) rejects
+      // edits with the same lock error as sends.
+      const convRows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, m.conversationId)).limit(1);
+      const conv = convRows[0];
+      if (!conv) throw new Error("Conversación no encontrada.");
+      const access = await conversationAccess(db, conv, args.userId);
+      if (!access.canSend) throw chatLockedError(conv, args.userId, access);
       await db
         .update(schema.messages)
         .set({ body: args.body, editedAt: new Date() })
