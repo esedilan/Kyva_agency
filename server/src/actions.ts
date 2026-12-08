@@ -397,6 +397,46 @@ async function notify(db: Db, userId: number, kind: string, text: string) {
   await db.insert(schema.notifications).values({ userId, kind, text });
 }
 
+type ConvRow = typeof schema.conversations.$inferSelect;
+
+/**
+ * Shared KYVA CONNECT send gate (text, image, offer and charge
+ * messages all pass through it): the sender must be a participant of
+ * an existing conversation, the account must be active, and sending
+ * requires the matching active membership — or a paid contract on the
+ * conversation. Also enforces the 20-messages-per-minute anti-spam
+ * budget. Throws the same user-facing errors sendMessage always used.
+ */
+async function assertCanSendMessage(db: Db, conversationId: number, senderId: number): Promise<ConvRow> {
+  const convs = await db.select().from(schema.conversations).where(eq(schema.conversations.id, conversationId)).limit(1);
+  const conv = convs[0];
+  if (!conv || (conv.clientId !== senderId && conv.professionalId !== senderId)) {
+    throw new Error("Conversación no encontrada.");
+  }
+  await assertAccountActive(db, senderId);
+  let allowed = false;
+  if (conv.contractId) {
+    const pays = await db
+      .select()
+      .from(schema.payments)
+      .where(and(eq(schema.payments.contractId, conv.contractId), eq(schema.payments.status, "confirmed_test")));
+    allowed = pays.length > 0;
+  }
+  if (!allowed) {
+    const plan = conv.clientId === senderId ? "client" : "professional";
+    allowed = (await activeSub(db, senderId, plan as "client" | "professional")) !== null;
+  }
+  if (!allowed) {
+    throw new Error("La mensajería privada requiere tu membresía activa. Actívala en Planes por $50 MXN/mes.");
+  }
+  const mine = await db.select().from(schema.messages).where(eq(schema.messages.senderId, senderId));
+  const recentCount = mine.filter((x) => x.createdAt.getTime() > Date.now() - 60_000).length;
+  if (recentCount >= 20) {
+    throw new Error("Estás enviando mensajes demasiado rápido. Espera un momento e inténtalo de nuevo.");
+  }
+  return conv;
+}
+
 async function activeSub(db: Db, userId: number, plan: "client" | "professional") {
   const rows = await db
     .select()
@@ -466,6 +506,10 @@ const userShape = z.object({
   avatarUrl: z.string(),
   walletBalanceMxn: z.number(),
   mustChangePassword: z.boolean(),
+  // False only for genuinely new accounts that have not yet taken the
+  // guided AI tour; the client offers the tour exactly while this is
+  // false and calls markTourDone when it ends.
+  tourDone: z.boolean(),
   createdAt: z.string(),
 });
 
@@ -495,6 +539,7 @@ function toUser(u: typeof schema.users.$inferSelect, avatarUrl = "") {
     avatarUrl,
     walletBalanceMxn: u.walletBalanceMxn,
     mustChangePassword: u.mustChangePassword,
+    tourDone: u.tourCompletedAt !== null,
     createdAt: u.createdAt.toISOString(),
   };
 }
@@ -2535,6 +2580,7 @@ export const Actions = {
           // preview must never render (or leak) the raw ciphertext, so
           // the client shows a lock label instead of a text preview.
           lastEncrypted: z.boolean(),
+          lastKind: z.string(),
           lastAt: z.string(),
           unread: z.number(),
           contractId: z.number().nullable(),
@@ -2567,6 +2613,7 @@ export const Actions = {
           otherHeadline: prof[0]?.headline ?? "",
           lastMessage: last && !last.body.startsWith("e2ee1:") ? last.body : "",
           lastEncrypted: !!last && last.body.startsWith("e2ee1:"),
+          lastKind: last?.kind ?? "text",
           lastAt: (last?.createdAt ?? c.createdAt).toISOString(),
           unread: msgs.filter((m) => m.senderId !== args.userId && m.readAt === null).length,
           contractId: c.contractId ?? null,
@@ -2592,6 +2639,19 @@ export const Actions = {
           mine: z.boolean(),
           read: z.boolean(),
           createdAt: z.string(),
+          // Card/media metadata (the body stays E2EE ciphertext):
+          // kind text | image | service | charge; imageUrl for image
+          // messages; payload fields for offer/charge cards; edited
+          // marks a message the sender changed after sending.
+          kind: z.string(),
+          imageUrl: z.string(),
+          edited: z.boolean(),
+          serviceId: z.number(),
+          serviceTitle: z.string(),
+          servicePrice: z.number(),
+          contractId: z.number(),
+          chargeAmount: z.number(),
+          chargeStatus: z.string(),
         }),
       ),
       otherName: z.string(),
@@ -2605,6 +2665,9 @@ export const Actions = {
       canSend: z.boolean(),
       needsPlan: z.string(),
       contractId: z.number().nullable(),
+      // The viewer's side of this conversation: only the professional
+      // side may send KYVA PAY charges from inside the chat.
+      myRole: z.enum(["client", "professional"]),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -2643,15 +2706,38 @@ export const Actions = {
         canSend = sub !== null;
         needsPlan = isClientSide ? "KYVA CLIENT" : "KYVA PROFESSIONAL";
       }
-      return {
-        messages: msgs.map((m) => ({
+      const outMessages = [];
+      for (const m of msgs) {
+        let payload: Record<string, unknown> = {};
+        if (m.payload) {
+          try { payload = JSON.parse(m.payload) as Record<string, unknown>; } catch { payload = {}; }
+        }
+        let chargeStatus = "";
+        const payloadContractId = typeof payload.contractId === "number" ? payload.contractId : 0;
+        if (m.kind === "charge" && payloadContractId > 0) {
+          const cRows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, payloadContractId)).limit(1);
+          chargeStatus = cRows[0]?.status ?? "";
+        }
+        outMessages.push({
           id: m.id,
           senderId: m.senderId,
           body: m.body,
           mine: m.senderId === args.userId,
           read: m.readAt !== null,
           createdAt: m.createdAt.toISOString(),
-        })),
+          kind: m.kind,
+          imageUrl: m.kind === "image" ? await blobUrl(ctx, m.imageBlobKey) : "",
+          edited: m.editedAt !== null,
+          serviceId: typeof payload.serviceId === "number" ? payload.serviceId : 0,
+          serviceTitle: typeof payload.title === "string" ? payload.title : "",
+          servicePrice: typeof payload.price === "number" ? payload.price : 0,
+          contractId: payloadContractId,
+          chargeAmount: typeof payload.amount === "number" ? payload.amount : 0,
+          chargeStatus,
+        });
+      }
+      return {
+        messages: outMessages,
         otherName: other[0]?.name ?? "",
         otherAvatarUrl: other[0] ? await blobUrl(ctx, other[0].avatarBlobKey) : "",
         otherId,
@@ -2659,6 +2745,7 @@ export const Actions = {
         canSend,
         needsPlan,
         contractId: conv.contractId ?? null,
+        myRole: conv.clientId === args.userId ? ("client" as const) : ("professional" as const),
       };
     },
   }),
@@ -2711,6 +2798,178 @@ export const Actions = {
       await notify(db, otherId, "message", "Tienes un mensaje nuevo en KYVA CONNECT.");
       ctx.invalidateQueries();
       return { id: m!.id };
+    },
+  }),
+
+  editMessage: defineAction({
+    description: "Edits one of the sender's own KYVA CONNECT messages: the new E2EE ciphertext replaces the stored body, edited_at is stamped, and both participants converge on their next poll — including from a new device, because the restored key pair decrypts the same history.",
+    request: z.object({
+      messageId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+      body: z.string().trim().min(1).max(4000),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
+      const m = rows[0];
+      if (!m || m.senderId !== args.userId) throw new Error("Mensaje no encontrado.");
+      if (m.kind === "image") throw new Error("Las fotos no se pueden editar; envía una nueva si quieres cambiarla.");
+      await assertAccountActive(db, args.userId);
+      await db
+        .update(schema.messages)
+        .set({ body: args.body, editedAt: new Date() })
+        .where(eq(schema.messages.id, m.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  sendChatImage: defineAction({
+    description: "Sends a photo inside a KYVA CONNECT conversation: the (already client-cropped) image is validated by magic bytes and stored as an owned blob; the optional caption travels E2EE-encrypted in the body, exactly like a text message.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      senderId: z.number().int().positive(),
+      body: z.string().max(4000).default(""),
+      dataBase64: z.string().min(100).max(8_000_000),
+      mimeType: z.string().max(40),
+    }),
+    response: z.object({ id: z.number(), imageUrl: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = await assertCanSendMessage(db, args.conversationId, args.senderId);
+      const bytes = decodeImageUpload(args.dataBase64, args.mimeType);
+      const key = `chat/conversation-${conv.id}-${Date.now()}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      const [m] = await db
+        .insert(schema.messages)
+        .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "image", imageBlobKey: key })
+        .returning({ id: schema.messages.id });
+      const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
+      await notify(db, otherId, "message", "Te enviaron una foto en KYVA CONNECT.");
+      ctx.invalidateQueries();
+      return { id: m!.id, imageUrl: await blobUrl(ctx, key) };
+    },
+  }),
+
+  sendChatOffer: defineAction({
+    description: "Sends one of the sender's own published services as an offer card inside a KYVA CONNECT conversation. The card's public data (title, price, delivery time) is stored as payload; the body carries the E2EE-encrypted label.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      senderId: z.number().int().positive(),
+      serviceId: z.number().int().positive(),
+      body: z.string().trim().min(1).max(4000),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = await assertCanSendMessage(db, args.conversationId, args.senderId);
+      const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.senderId)).limit(1);
+      if (!prof[0]) throw new Error("Primero crea tu perfil profesional para ofrecer servicios.");
+      const svc = await db
+        .select()
+        .from(schema.services)
+        .where(and(eq(schema.services.id, args.serviceId), eq(schema.services.profileId, prof[0].id), eq(schema.services.active, true)))
+        .limit(1);
+      if (!svc[0]) throw new Error("Ese servicio ya no está disponible en tu portafolio.");
+      const payload = JSON.stringify({
+        serviceId: svc[0].id,
+        title: svc[0].title,
+        price: svc[0].price,
+        deliveryTime: svc[0].deliveryTime,
+      });
+      const [m] = await db
+        .insert(schema.messages)
+        .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "service", payload })
+        .returning({ id: schema.messages.id });
+      const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
+      await notify(db, otherId, "message", `Te ofrecieron un servicio en KYVA CONNECT: “${svc[0].title}”.`);
+      ctx.invalidateQueries();
+      return { id: m!.id };
+    },
+  }),
+
+  sendChatCharge: defineAction({
+    description: "The conversation's professional charges the client from inside the chat: creates a real pending-payment contract and a charge card message pointing at it. The client pays it through the normal KYVA PAY checkout (95/5 split applies); the card reads the contract's live status.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      senderId: z.number().int().positive(),
+      title: z.string().trim().min(3).max(120),
+      amount: z.number().int().min(1).max(10000000),
+      body: z.string().trim().min(1).max(4000),
+    }),
+    response: z.object({ id: z.number(), contractId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = await assertCanSendMessage(db, args.conversationId, args.senderId);
+      if (conv.professionalId !== args.senderId) {
+        throw new Error("Solo el profesional de esta conversación puede enviar un cobro.");
+      }
+      await enforceRateLimit(db, `user:${args.senderId}`, "chat_charge", 20, 60);
+      const [contract] = await db
+        .insert(schema.contracts)
+        .values({
+          clientId: conv.clientId,
+          professionalId: conv.professionalId,
+          title: args.title,
+          scope: "Cobro enviado desde KYVA CONNECT.",
+          amount: args.amount,
+          status: "pending_payment",
+        })
+        .returning({ id: schema.contracts.id });
+      const payload = JSON.stringify({ contractId: contract!.id, title: args.title, amount: args.amount });
+      const [m] = await db
+        .insert(schema.messages)
+        .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "charge", payload })
+        .returning({ id: schema.messages.id });
+      await notify(db, conv.clientId, "contract", `Tienes un cobro en KYVA CONNECT: “${args.title}” por $${args.amount.toLocaleString("es-MX")} MXN.`);
+      ctx.invalidateQueries();
+      return { id: m!.id, contractId: contract!.id };
+    },
+  }),
+
+  markTourDone: defineAction({
+    description: "Marks the new-user AI guided tour as finished or skipped for this account, so it is never offered again on any device.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.users)
+        .set({ tourCompletedAt: new Date() })
+        .where(eq(schema.users.id, args.userId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  getChatKeyBackup: defineAction({
+    description: "Returns the account's password-wrapped KYVA CONNECT key backup bundle (ciphertext only — the server cannot unwrap it), so a device signing in with the account password can restore the same key pair and read the full history.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({ backup: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
+      return { backup: rows[0]?.chatKeyBackup ?? "" };
+    },
+  }),
+
+  saveChatKeyBackup: defineAction({
+    description: "Stores the account's password-wrapped KYVA CONNECT key backup bundle. The bundle is AES-GCM ciphertext produced on the client with a PBKDF2 key derived from the account password; the server never sees the password or the private key.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      backup: z.string().min(10).max(20000),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await db
+        .update(schema.users)
+        .set({ chatKeyBackup: args.backup })
+        .where(eq(schema.users.id, args.userId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 

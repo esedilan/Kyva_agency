@@ -27,6 +27,7 @@ Membership, MyPayments, Notifications, ProfileEdit, PublishRequest,
 Verification, WalletView,
 } from "./views-app";
 import { AiMatch } from "./views-new";
+import { GuidedTour } from "./tour";
 import { ensureChatKeys } from "./e2ee";
 
 const STORAGE_KEY = "kyva-user-id";
@@ -95,9 +96,11 @@ function Splash({ leaving, onDismiss }: { leaving: boolean; onDismiss: () => voi
     >
       <div className="flex flex-col items-center px-6 text-center">
         {/* The same wordmark as the header, enlarged: it arrives with
-            the blur-settle and then carries the header's own living
-            shimmer + accent rule (the .logo-live treatment), so the
-            first thing a visitor sees is the site's real signature. */}
+            the blur-settle and carries the header's living shimmer —
+            but WITHOUT the gradient rule under the letters: in the
+            loader that line read as an underline stuck to the logo,
+            so .splash drops it (theme.css) and the header alone keeps
+            the brand's single line. */}
         <div className="splash-logo">
           <div className="logo-live px-3 pb-2.5 pt-1">
             <span className="block origin-center scale-[1.7] sm:scale-[2]">
@@ -299,6 +302,11 @@ export function App() {
   });
   const [menuOpen, setMenuOpen] = useState(false);
   const [googleError, setGoogleError] = useState("");
+  // New-user AI tour: offered once, only to accounts whose server-side
+  // tour flag is still open (genuinely new accounts — see migration
+  // 0014), after the splash has left.
+  const [tourOpen, setTourOpen] = useState(false);
+  const tourOfferedFor = useRef(0);
   const prefsSyncedFor = useRef(0);
 
   // The account hub closes with Escape, like a native sheet.
@@ -408,6 +416,18 @@ export function App() {
   }, [session.error]);
 
   const user: SessionUser | null = session.data?.user ?? null;
+
+  // Offer the guided tour to a brand-new account as soon as its
+  // session is live and the splash is gone. One offer per sign-in;
+  // finishing or skipping stamps the account server-side, so it never
+  // returns on any device.
+  useEffect(() => {
+    if (!user || splash || tourOfferedFor.current === user.id) return;
+    if (user.tourDone || user.accountType === "admin") return;
+    tourOfferedFor.current = user.id;
+    const tId = window.setTimeout(() => setTourOpen(true), 650);
+    return () => window.clearTimeout(tId);
+  }, [user, splash]);
 
   // Apply the account's saved preferences once per sign-in (cross-device sync).
   useEffect(() => {
@@ -679,6 +699,9 @@ export function App() {
   return (
     <div className="flex min-h-screen flex-col bg-[var(--bg)]">
       {splash && <Splash leaving={splashLeaving} onDismiss={dismissSplash} />}
+      {tourOpen && user && !user.tourDone && (
+        <GuidedTour shell={shell} onClose={() => setTourOpen(false)} />
+      )}
       {roleSwitchTarget && user && (
         <RoleSwitchModal
           userId={user.id}

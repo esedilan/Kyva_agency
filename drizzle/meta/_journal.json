@@ -92,6 +92,13 @@
       "when": 1796694022096,
       "tag": "0013_chat_public_key_e2ee",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796700117904,
+      "tag": "0014_tour_chat_media_key_backup",
+      "breakpoints": true
     }
   ]
 }

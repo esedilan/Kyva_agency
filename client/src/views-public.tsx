@@ -5,16 +5,17 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEven
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, Building2, CalendarClock, Check, Clock, CreditCard, Crown, FileCheck2, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
-MapPin, Megaphone, MessageCircle, PlusCircle, Scale, Search, ShieldCheck, SlidersHorizontal, Sparkles, Star, TriangleAlert, Wallet, Zap,
+MapPin, Megaphone, MessageCircle, PlusCircle, Scale, Search, ShieldCheck, SlidersHorizontal, Sparkles, Star, TriangleAlert, Wallet, X, Zap,
 } from "lucide-react";
 import { api } from "./api";
 import type { Shell } from "./types";
 import {
-Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, Logo, PasswordChecklist, PasswordField, availabilityInfo, modalityLabel,
+Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, Logo, PasswordChecklist, PasswordField, ShareButtons, availabilityInfo, modalityLabel,
 ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel, passwordMeetsPolicy,
 VerifiedBadges, fmtDate, money, moneyShort, useParallax, type Profile
 } from "./ui";
 import { categoryImage, heroPros, phone3d, shield3d } from "./catimg";
+import { syncChatKeyBackup } from "./e2ee";
 import { t } from "./i18n";
 
 // ---------------- Discover home (search-first, Airbnb / Fever style) ----------------
@@ -1057,8 +1058,9 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
            profiles, so its hero is built out of them: monumental type
            over the orbit glow, a living stack of REAL featured profiles'
            avatars, the platform's real counters, and the trust rules
-           stated up front. Below it, ONLY the grid of profile cards:
-           no search bar, no category rail, no filters — that listing
+           stated up front. Below it, ONLY the grid of profile cards
+           plus a profiles-only search engine (profile fields, never
+           services): no category rail, no filters — that listing
            chrome belongs to Explore services alone. */
         <section aria-labelledby="pros-h" className="clip-x relative pb-2 pt-8 sm:pt-10">
           <div
@@ -1139,14 +1141,102 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
                 <Lock size={15} className="shrink-0 text-[var(--accent)]" aria-hidden="true" /> {t("hero.trustNoDataSale")}
               </li>
             </ul>
+            {/* PROFILE SEARCH — this page is profiles and only
+                profiles, so its search engine matches profile data
+                alone (name, business, headline, category, specialties,
+                location — the server query never looks at services). */}
+            <div className="kyva-rise relative mx-auto mt-8 max-w-xl" style={{ animationDelay: "300ms" }}>
+              <div className="glass-strong shine flex items-center gap-2 rounded-full p-2 pl-5 shadow-[0_18px_40px_rgba(16,24,32,0.12)]">
+                <Search className="shrink-0 text-[var(--accent)]" size={20} aria-hidden="true" />
+                <label htmlFor="pros-search" className="sr-only">{t("pros.searchLabel")}</label>
+                <input
+                  id="pros-search"
+                  {...FIELDS.searchProfessionals.query}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t("pros.searchPh")}
+                  className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold text-[var(--text)] outline-none placeholder:font-medium placeholder:text-[var(--faint)]"
+                />
+                {query.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setQuery("")}
+                    aria-label={t("pros.searchLabel")}
+                    className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface-2)] text-[var(--dim)] transition hover:text-[var(--text)] active:scale-90"
+                  >
+                    <X size={16} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+              <p className="mt-2.5 text-xs font-medium text-[var(--faint)]">{t("pros.searchHint")}</p>
+            </div>
           </div>
         </section>
       ) : (
-        /* EXPLORE intro — one short paragraph that says what this
-           section is before the results begin. */
-        <p className="kyva-rise max-w-2xl pb-1 pt-6 text-[15px] font-medium leading-relaxed text-[var(--dim)]">
-          {t("explore.intro")}
-        </p>
+        /* EXPLORE SERVICES HERO — the services marketplace gets its
+           own stage: orbit glow + iso grid, monumental condensed
+           type with the serif accent line, the section's explanation
+           and the platform's real counters, closing with the door to
+           the profiles-only destination. The sticky search deck below
+           stays exactly as it was. */
+        <section aria-labelledby="explore-h" className="clip-x relative pb-2 pt-8 sm:pt-10">
+          <div
+            aria-hidden="true"
+            className="orbit-mask pointer-events-none absolute left-1/2 top-0 aspect-square w-[min(110vw,720px)] -translate-x-1/2 -translate-y-1/3 opacity-80"
+          >
+            <div
+              className="orbit-glow absolute left-1/2 top-1/2 h-full w-full rounded-full"
+              style={{ background: "radial-gradient(circle closest-side, rgba(36,107,253,0.3) 0%, rgba(36,107,253,0.13) 45%, transparent 75%)" }}
+            />
+            <span className="orbit-ring absolute left-1/2 top-1/2 aspect-square w-[62%] rounded-full border-2 border-[rgba(36,107,253,0.4)]" />
+            <span className="orbit-ring orbit-ring-2 absolute left-1/2 top-1/2 aspect-square w-[62%] rounded-full border-2 border-[rgba(36,107,253,0.4)]" />
+          </div>
+          <div className="iso-grid absolute inset-x-0 top-0 h-[300px]" aria-hidden="true" />
+          <div className="relative">
+            <p className="kyva-rise inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--accent)] shadow-[0_6px_18px_rgba(16,24,32,0.08)]">
+              <Sparkles size={13} aria-hidden="true" /> {t("explore.heroKicker")}
+            </p>
+            <h1 id="explore-h" className="kyva-rise mt-5" style={{ animationDelay: "60ms" }}>
+              <span className="font-display block text-[40px] uppercase leading-[0.98] text-[var(--text)] sm:text-[64px] lg:text-[76px]">
+                {t("explore.heroTitle")}
+              </span>
+              <span className="serif-accent mt-1 block text-[22px] leading-tight text-[var(--dim)] sm:text-[30px]">
+                {t("explore.heroAccent")}
+              </span>
+            </h1>
+            <p className="kyva-rise mt-4 max-w-2xl text-[15px] font-medium leading-relaxed text-[var(--dim)]" style={{ animationDelay: "120ms" }}>
+              {t("explore.intro")}
+            </p>
+            {boot.data && (
+              <div className="kyva-rise mt-6 flex flex-wrap items-center gap-x-6 gap-y-3" style={{ animationDelay: "180ms" }}>
+                <p className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs font-bold text-[var(--dim)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldCheck size={14} className="text-[var(--green)]" aria-hidden="true" />
+                    <CountUp value={boot.data.counts.verified} /> {t("hero.verifiedIds")}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="relative flex h-2 w-2" aria-hidden="true">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
+                    </span>
+                    <CountUp value={boot.data.counts.requests} /> {t("hero.openRequests")}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Check size={14} className="text-[var(--accent)]" aria-hidden="true" />
+                    <CountUp value={boot.data.counts.completedContracts} /> {t("hero.completed")}
+                  </span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => shell.go({ name: "explore", focus: "professionals" })}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--navy)] px-4 py-2.5 text-xs font-extrabold text-white shadow-[0_10px_24px_rgba(16,24,32,0.3)] transition hover:opacity-90 active:scale-95"
+                >
+                  {t("explore.heroCtaPros")} <ArrowRight size={14} aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
       )}
       {focus !== "professionals" && (
       <>
@@ -1394,6 +1484,10 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   <Building2 size={13} aria-hidden="true" /> {t("common.company")}
                 </span>
               )}
+              <ShareButtons
+                variant="icon"
+                text={`${t("share.profileText")}: ${displayName} — ${profile.headline} · ${profile.category} · ${profile.location} en KYVA AGENCY`}
+              />
               {!isOwn && (
                 <button
                   type="button"
@@ -1555,6 +1649,11 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   <span className="shrink-0 text-right">
                     <span className="block text-lg font-extrabold leading-none text-[var(--text)]">{moneyShort(s.price)}</span>
                     <span className="mt-1 block text-[10px] font-bold uppercase tracking-wide text-[var(--faint)]">MXN</span>
+                    {isOwn && (
+                      <span className="mt-2 block">
+                        <ShareButtons text={`${t("share.serviceText")}: "${s.title}" — ${money(s.price)} · ${displayName} en KYVA AGENCY`} />
+                      </span>
+                    )}
                   </span>
                   {!isOwn && (
                     <span
@@ -1992,9 +2091,15 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
             >
               <ArrowLeft size={16} aria-hidden="true" /> {t("detail.back")}
             </button>
-            <span className="glass-chip inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-xs font-extrabold">
-              <span className={`h-1.5 w-1.5 rounded-full ${request.status === "open" ? "dot-ring bg-[#20a47a]" : "bg-[#8b949e]"}`} aria-hidden="true" />
-              {statusLabel}
+            <span className="flex items-center gap-2">
+              <span className="glass-chip inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-xs font-extrabold">
+                <span className={`h-1.5 w-1.5 rounded-full ${request.status === "open" ? "dot-ring bg-[#20a47a]" : "bg-[#8b949e]"}`} aria-hidden="true" />
+                {statusLabel}
+              </span>
+              <ShareButtons
+                variant="icon"
+                text={`${t("share.requestText")}: "${request.title}" · ${request.category}${request.budget > 0 ? ` · ${money(request.budget)}` : ""} en KYVA AGENCY`}
+              />
             </span>
           </div>
         </div>
@@ -2684,7 +2789,13 @@ export function Login({ shell }: { shell: Shell }) {
   const [error, setError] = useState("");
   const login = useMutation({
     mutationFn: async (creds: { email: string; password: string }) => await api.login(creds),
-    onSuccess: (r) => { shell.setUser(r.user); shell.go({ name: "dashboard" }); },
+    onSuccess: (r, creds) => {
+      // Restore (or create) this account's password-wrapped chat key
+      // backup, so KYVA CONNECT history is readable on this device too.
+      void syncChatKeyBackup(r.user.id, creds.password);
+      shell.setUser(r.user);
+      shell.go({ name: "dashboard" });
+    },
     onError: (e) => setError(e instanceof Error ? e.message : "No se pudo iniciar sesión."),
   });
   return (
@@ -2815,6 +2926,10 @@ export function Register({ shell }: { shell: Shell }) {
     mutationFn: async () =>
       await api.register({ name: form.name, email: form.email, password: form.password, accountType, phone: form.phone, location: form.location, website: hp, formElapsedMs: Date.now() - mountedAt.current }),
     onSuccess: (r) => {
+      // Brand-new account: wrap this device's chat key pair with the
+      // password just chosen, so the history follows the account to
+      // any future device signed in with this password.
+      void syncChatKeyBackup(r.user.id, form.password);
       shell.setUser(r.user);
       shell.go(accountType === "client" ? { name: "dashboard" } : { name: "profileEdit" });
     },

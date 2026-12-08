@@ -5,18 +5,19 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Bell, Briefcase, CalendarClock, Camera, Check, CreditCard, Crown, FileCheck2,
-HandHeart, Heart, ImagePlus, Landmark, Lock, MessageCircle, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
+ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Bell, Briefcase, CalendarClock, Camera, Check, CircleDollarSign, CreditCard, Crown, FileCheck2,
+HandHeart, Heart, ImagePlus, Landmark, Lock, MessageCircle, Pencil, RotateCcw, Send, ShieldCheck, Sparkles, Star, TrendingUp, TriangleAlert, Wallet,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import type { Shell } from "./types";
 import {
-Avatar, Chip, EmptyState, FIELDS, PasswordChecklist, PasswordField, RatingSummary, Stars, VerifiedBadges,
+Avatar, Chip, EmptyState, FIELDS, PasswordChecklist, PasswordField, RatingSummary, ShareButtons, Stars, VerifiedBadges,
 contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort,
 passwordMeetsPolicy, proposalStatus, urgencyLabel,
 } from "./ui";
-import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody } from "./e2ee";
+import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody, rewrapChatKeyBackup } from "./e2ee";
+import { ImageCropper } from "./cropper";
 import { t } from "./i18n";
 import { LanguageToggle, ThemeToggle } from "./appearance";
 
@@ -1014,15 +1015,17 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   const active = activeId ?? convs.data?.conversations[0]?.id ?? null;
   const thread = useQuery({
     queryKey: ["messages", active, userId],
     queryFn: () => api.getMessages({ conversationId: active!, userId }),
     enabled: active !== null,
-    // Real-time thread: new messages and read receipts land on their
-    // own within ~1.5s, and React Query also refetches the moment the
-    // tab regains focus, so a conversation left open stays live.
+    // Real-time thread: new messages, edits and read receipts land on
+    // their own within ~1.5s, and React Query also refetches the moment
+    // the tab regains focus, so a conversation left open stays live —
+    // on every device the account signs in from.
     refetchInterval: 1500,
   });
 
@@ -1037,7 +1040,9 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   // The conversation key is derived on THIS device from my private key
   // (browser-only) and the other participant's published public key.
   // Without a derived key nothing can be sent: no message ever leaves
-  // this device unencrypted.
+  // this device unencrypted. The key pair itself is backed up wrapped
+  // with the account password (see e2ee.ts), so signing in on a new
+  // device restores it and the whole history decrypts there too.
   const [convKey, setConvKey] = useState<CryptoKey | null>(null);
   const [keyReady, setKeyReady] = useState(false);
   const peerPublicKey = thread.data?.peerPublicKey ?? "";
@@ -1064,7 +1069,10 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   // Display messages: ciphertext bodies are decrypted locally; legacy
   // pre-encryption messages (stored as plain text) render as-is; a
   // body this device cannot decrypt shows an explicit placeholder.
-  type DisplayMsg = { id: number; senderId: number; body: string; mine: boolean; read: boolean; createdAt: string; undecryptable: boolean };
+  // Card payloads (service / charge) are public catalog + contract
+  // data, so those cards render even when the label cannot decrypt.
+  type RawMsg = ApiResponse<typeof api, "getMessages">["messages"][number];
+  type DisplayMsg = RawMsg & { plain: string; undecryptable: boolean };
   const [displayMessages, setDisplayMessages] = useState<DisplayMsg[]>([]);
   useEffect(() => {
     let cancelled = false;
@@ -1074,9 +1082,9 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
       for (const m of msgs) {
         if (isEncryptedBody(m.body)) {
           const plain = convKey ? await decryptBody(convKey, m.body) : null;
-          out.push({ id: m.id, senderId: m.senderId, body: plain ?? "", mine: m.mine, read: m.read, createdAt: m.createdAt, undecryptable: plain === null });
+          out.push({ ...m, plain: plain ?? "", undecryptable: plain === null });
         } else {
-          out.push({ id: m.id, senderId: m.senderId, body: m.body, mine: m.mine, read: m.read, createdAt: m.createdAt, undecryptable: false });
+          out.push({ ...m, plain: m.body, undecryptable: false });
         }
       }
       if (!cancelled) setDisplayMessages(out);
@@ -1089,7 +1097,37 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     if (el) el.scrollTop = el.scrollHeight;
   }, [displayMessages.length, threadOpen]);
 
+  // ---- AFK privacy lock ----
+  // One full minute without pointer or keyboard activity seals the
+  // thread: the messages blur shut behind a lock notice until the
+  // user moves the cursor, touches the screen or types again.
+  const [afk, setAfk] = useState(false);
+  const lastActivity = useRef(Date.now());
+  useEffect(() => {
+    if (!threadOpen) return;
+    lastActivity.current = Date.now();
+    setAfk(false);
+    const bump = () => {
+      lastActivity.current = Date.now();
+      setAfk(false);
+    };
+    const evs = ["pointermove", "pointerdown", "keydown", "touchstart", "wheel"] as const;
+    evs.forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
+    const iv = window.setInterval(() => {
+      if (Date.now() - lastActivity.current > 60_000) setAfk(true);
+    }, 3000);
+    return () => {
+      evs.forEach((ev) => window.removeEventListener(ev, bump));
+      window.clearInterval(iv);
+    };
+  }, [threadOpen, active]);
+
   type ThreadData = ApiResponse<typeof api, "getMessages">;
+  const invalidateThread = () => {
+    qc.invalidateQueries({ queryKey: ["messages", active, userId] });
+    qc.invalidateQueries({ queryKey: ["conversations", userId] });
+  };
+
   const send = useMutation({
     mutationFn: async (text: string) => {
       // Encrypt BEFORE anything leaves the device: the server only
@@ -1112,7 +1150,11 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
           ...prev,
           messages: [
             ...prev.messages,
-            { id: -Date.now(), senderId: userId, body, mine: true, read: false, createdAt: new Date().toISOString() },
+            {
+              id: -Date.now(), senderId: userId, body, mine: true, read: false,
+              createdAt: new Date().toISOString(), kind: "text", imageUrl: "", edited: false,
+              serviceId: 0, serviceTitle: "", servicePrice: 0, contractId: 0, chargeAmount: 0, chargeStatus: "",
+            },
           ],
         });
       }
@@ -1121,12 +1163,9 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     onError: (e, _vars, context) => {
       if (context?.prev) qc.setQueryData(context.key, context.prev);
       if (context?.body) setDraft(context.body);
-      setNotice(e instanceof Error ? e.message : "No se pudo enviar el mensaje.");
+      setNotice(e instanceof Error ? e.message : t("chat.sendError"));
     },
-    onSettled: () => {
-      qc.invalidateQueries({ queryKey: ["messages", active, userId] });
-      qc.invalidateQueries({ queryKey: ["conversations", userId] });
-    },
+    onSettled: invalidateThread,
   });
 
   const submit = (e: FormEvent) => {
@@ -1136,12 +1175,101 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     send.mutate(draft.trim());
   };
 
+  // ---- Edit a sent message (both sides converge on the next poll) ----
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const editMut = useMutation({
+    mutationFn: async (args: { messageId: number; text: string }) => {
+      const cipher = await encryptBody(convKey!, args.text);
+      return await api.editMessage({ messageId: args.messageId, userId, body: cipher });
+    },
+    onSuccess: () => {
+      setEditingId(null);
+      setEditDraft("");
+      invalidateThread();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+
+  // ---- Photos: pick → crop → send (caption rides along encrypted) ----
+  const [chatCrop, setChatCrop] = useState<File | null>(null);
+  const imageMut = useMutation({
+    mutationFn: async (img: { dataBase64: string; mimeType: string }) => {
+      const caption = draft.trim();
+      const cipher = caption && convKey ? await encryptBody(convKey, caption) : "";
+      return await api.sendChatImage({ conversationId: active!, senderId: userId, body: cipher, dataBase64: img.dataBase64, mimeType: img.mimeType });
+    },
+    onSuccess: () => {
+      setDraft("");
+      setChatCrop(null);
+      invalidateThread();
+    },
+    onError: (e) => {
+      setChatCrop(null);
+      setNotice(e instanceof Error ? e.message : t("chat.sendError"));
+    },
+  });
+
+  // ---- In-chat panels: offer a service / charge the client ----
+  const [panel, setPanel] = useState<"none" | "offer" | "charge">("none");
+  const myServices = useQuery({
+    queryKey: ["myServices", userId],
+    queryFn: () => api.myServices({ userId }),
+    enabled: panel === "offer",
+  });
+  const offerMut = useMutation({
+    mutationFn: async (svc: { id: number; title: string }) => {
+      const cipher = await encryptBody(convKey!, svc.title);
+      return await api.sendChatOffer({ conversationId: active!, senderId: userId, serviceId: svc.id, body: cipher });
+    },
+    onSuccess: () => {
+      setPanel("none");
+      invalidateThread();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+  const [chargeForm, setChargeForm] = useState({ title: "", amount: "" });
+  const chargeMut = useMutation({
+    mutationFn: async () => {
+      const label = `${t("chat.chargeCard")}: ${chargeForm.title} — ${money(Number(chargeForm.amount))}`;
+      const cipher = await encryptBody(convKey!, label);
+      return await api.sendChatCharge({
+        conversationId: active!,
+        senderId: userId,
+        title: chargeForm.title.trim(),
+        amount: Number(chargeForm.amount),
+        body: cipher,
+      });
+    },
+    onSuccess: () => {
+      setPanel("none");
+      setChargeForm({ title: "", amount: "" });
+      invalidateThread();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+  const hireMut = useMutation({
+    mutationFn: async (svc: { serviceId: number; title: string; price: number }) =>
+      await api.hireService({ clientId: userId, serviceId: svc.serviceId }),
+    onSuccess: (r, svc) => {
+      shell.go({ name: "checkout", kind: "contract", contractId: r.contractId, title: svc.title, amount: svc.price });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+
   const openThread = (id: number) => {
     setActiveId(id);
     setThreadOpen(true);
+    setPanel("none");
+    setEditingId(null);
   };
 
   const activeConv = convs.data?.conversations.find((c) => c.id === active);
+  // Only the conversation's professional side can send charges; the
+  // server enforces the same rule in sendChatCharge.
+  const canCharge = thread.data?.myRole === "professional";
+
+  const timeOf = (iso: string) => new Date(iso).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" });
 
   return (
     <div className="mx-auto max-w-6xl px-0 sm:px-4 sm:py-8">
@@ -1177,16 +1305,23 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       <span className="truncate text-sm font-extrabold text-[var(--text)]">{c.otherName}</span>
                       <span className="shrink-0 text-[10px] font-semibold text-[var(--faint)]">{new Date(c.lastAt).toLocaleDateString("es-MX", { day: "numeric", month: "short" })}</span>
                     </span>
-                    <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>{c.lastEncrypted ? (<span className="inline-flex items-center gap-1"><Lock size={11} aria-hidden="true" /> {t("chat.encryptedPreview")}</span>) : (c.lastMessage || c.otherHeadline || "Conversación iniciada")}</span>
+                    <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>
+                      {c.lastKind === "image" && !c.lastMessage ? (
+                        <span className="inline-flex items-center gap-1"><Camera size={11} aria-hidden="true" /> {t("chat.photoPreview")}</span>
+                      ) : c.lastEncrypted ? (
+                        <span className="inline-flex items-center gap-1"><Lock size={11} aria-hidden="true" /> {t("chat.encryptedPreview")}</span>
+                      ) : (c.lastMessage || c.otherHeadline || "Conversación iniciada")}
+                    </span>
                   </span>
                 </button>
               </li>
             ))}
           </ul>
 
-          {/* THREAD — immersive full-screen view on mobile */}
-          <div className={`thread-in flex-col lg:flex ${threadOpen ? "flex" : "hidden"} h-[calc(100dvh-8.25rem)] sm:h-[560px] lg:h-[600px]`}>
-            <div className="relative flex items-center gap-2.5 overflow-hidden px-3 py-3 text-white sm:px-5" style={{ background: "linear-gradient(120deg, var(--navy), #1d4e79 65%, var(--accent))" }}>
+          {/* THREAD — immersive full-screen view on mobile. Solid
+              colors only: no gradients anywhere in the chat. */}
+          <div className={`thread-in relative flex-col lg:flex ${threadOpen ? "flex" : "hidden"} h-[calc(100dvh-8.25rem)] sm:h-[560px] lg:h-[600px]`}>
+            <div className="flex items-center gap-2.5 bg-[var(--navy)] px-3 py-3 text-white sm:px-5">
               <button
                 type="button"
                 onClick={() => setThreadOpen(false)}
@@ -1214,45 +1349,172 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
               )}
             </div>
 
-            <div
-              ref={scrollRef}
-              className="flex-1 space-y-2 overflow-y-auto px-3.5 py-4 sm:px-5"
-              style={{ background: "radial-gradient(rgba(36,107,253,0.07) 1px, transparent 1.2px)", backgroundSize: "22px 22px", backgroundColor: "var(--bg)" }}
-            >
-              <div className="mx-auto flex max-w-md items-start gap-2 rounded-2xl bg-[var(--accent-soft)] px-3.5 py-2.5" role="note">
-                <Lock size={14} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
-                <p className="text-[11px] font-semibold leading-relaxed text-[var(--accent-strong)]">{t("chat.e2eeNote")}</p>
-              </div>
-              {thread.isPending && <p className="text-sm text-[var(--dim)]">Cargando mensajes…</p>}
-              {thread.data && displayMessages.length === 0 && (
-                <div className="grid h-full place-items-center">
-                  <p className="max-w-[240px] text-center text-sm leading-relaxed text-[var(--faint)]">Todavía no hay mensajes. Escribe el primero y la otra parte recibirá una notificación al instante.</p>
+            <div className="relative flex-1 overflow-hidden">
+              <div
+                ref={scrollRef}
+                className={`h-full space-y-2 overflow-y-auto bg-[var(--bg)] px-3.5 py-4 sm:px-5 ${afk ? "afk-blur" : "afk-clear"}`}
+                aria-hidden={afk}
+              >
+                <div className="mx-auto flex max-w-md items-start gap-2 rounded-2xl bg-[var(--accent-soft)] px-3.5 py-2.5" role="note">
+                  <Lock size={14} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                  <p className="text-[11px] font-semibold leading-relaxed text-[var(--accent-strong)]">{t("chat.e2eeNote")}</p>
                 </div>
-              )}
-              {displayMessages.map((m) => (
-                <div key={m.id} className={`msg-in flex ${m.mine ? "justify-end" : "justify-start"}`}>
-                  <div
-                    className={`max-w-[82%] px-3.5 py-2.5 shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
-                      m.mine
-                        ? "rounded-[20px] rounded-br-md text-white"
-                        : "rounded-[20px] rounded-bl-md border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
-                    }`}
-                    style={m.mine ? { background: "linear-gradient(135deg, var(--accent), #1d4e79)" } : undefined}
-                  >
-                    {m.undecryptable ? (
-                      <p className="flex items-center gap-1.5 text-sm italic leading-relaxed opacity-80">
-                        <Lock size={13} className="shrink-0" aria-hidden="true" /> {t("chat.undecryptable")}
-                      </p>
-                    ) : (
-                      <p className="whitespace-pre-line text-sm leading-relaxed">{m.body}</p>
+                {thread.isPending && <p className="text-sm text-[var(--dim)]">Cargando mensajes…</p>}
+                {thread.data && displayMessages.length === 0 && (
+                  <div className="grid h-full place-items-center">
+                    <p className="max-w-[240px] text-center text-sm leading-relaxed text-[var(--faint)]">Todavía no hay mensajes. Escribe el primero y la otra parte recibirá una notificación al instante.</p>
+                  </div>
+                )}
+                {displayMessages.map((m) => (
+                  <div key={m.id} className={`msg-in msg-row flex items-end gap-1.5 ${m.mine ? "flex-row-reverse" : "flex-row"}`}>
+                    <div
+                      className={`max-w-[82%] shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
+                        m.kind === "image" || m.kind === "service" || m.kind === "charge"
+                          ? "overflow-hidden rounded-[20px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
+                          : m.mine
+                            ? "rounded-[20px] rounded-br-md bg-[var(--accent)] px-3.5 py-2.5 text-white"
+                            : "rounded-[20px] rounded-bl-md border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-[var(--text)]"
+                      }`}
+                    >
+                      {editingId === m.id ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (editDraft.trim() && convKey) editMut.mutate({ messageId: m.id, text: editDraft.trim() });
+                          }}
+                          className="w-[min(70vw,340px)] rounded-[20px] border border-[var(--accent)] bg-[var(--surface)] p-3 text-[var(--text)]"
+                        >
+                          <label htmlFor={`edit-msg-${m.id}`} className="text-[11px] font-extrabold uppercase tracking-wide text-[var(--accent)]">{t("chat.editing")}</label>
+                          <textarea
+                            id={`edit-msg-${m.id}`}
+                            {...FIELDS.editMessage.body}
+                            value={editDraft}
+                            onChange={(e) => setEditDraft(e.target.value)}
+                            rows={3}
+                            className="mt-1.5 w-full resize-none rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                          <span className="mt-2 flex gap-2">
+                            <button type="submit" disabled={editMut.isPending || !editDraft.trim()} className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-extrabold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-50">
+                              <Check size={13} aria-hidden="true" /> {t("chat.edit")}
+                            </button>
+                            <button type="button" onClick={() => setEditingId(null)} className="rounded-full border border-[var(--border)] px-3.5 py-1.5 text-xs font-extrabold text-[var(--dim)] transition hover:bg-[var(--surface-2)]">
+                              {t("crop.cancel")}
+                            </button>
+                          </span>
+                        </form>
+                      ) : m.kind === "image" ? (
+                        <figure>
+                          {m.imageUrl ? (
+                            <img src={m.imageUrl} alt={m.plain || t("chat.photoPreview")} className="max-h-72 w-full object-cover" loading="lazy" />
+                          ) : (
+                            <span className="grid h-40 w-56 place-items-center bg-[var(--surface-2)] text-[var(--faint)]"><Camera size={26} aria-hidden="true" /></span>
+                          )}
+                          <figcaption className="px-3.5 py-2.5">
+                            {m.undecryptable ? (
+                              <span className="flex items-center gap-1.5 text-sm italic text-[var(--dim)]"><Lock size={13} aria-hidden="true" /> {t("chat.undecryptable")}</span>
+                            ) : m.plain ? (
+                              <span className="whitespace-pre-line text-sm leading-relaxed">{m.plain}</span>
+                            ) : null}
+                            <span className="mt-1 block text-right text-[10px] font-semibold text-[var(--faint)]">
+                              {timeOf(m.createdAt)}{m.mine && (m.read ? " · Leído" : " · Enviado")}
+                            </span>
+                          </figcaption>
+                        </figure>
+                      ) : m.kind === "service" ? (
+                        <div className="w-[min(72vw,320px)]">
+                          <div className="flex items-center gap-2 bg-[var(--accent-soft)] px-3.5 py-2 text-[11px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">
+                            <Briefcase size={13} aria-hidden="true" /> {t("chat.offerCard")}
+                          </div>
+                          <div className="px-3.5 py-3">
+                            <p className="text-sm font-extrabold leading-snug text-[var(--text)]">{m.serviceTitle || m.plain}</p>
+                            <p className="mt-1 text-lg font-extrabold text-[var(--text)]">{money(m.servicePrice)}</p>
+                            <p className="mt-0.5 text-[10px] font-semibold text-[var(--faint)]">
+                              {timeOf(m.createdAt)}{m.mine && (m.read ? " · Leído" : " · Enviado")}
+                            </p>
+                            {!m.mine && m.serviceId > 0 && (
+                              <button
+                                type="button"
+                                disabled={hireMut.isPending}
+                                onClick={() => hireMut.mutate({ serviceId: m.serviceId, title: m.serviceTitle, price: m.servicePrice })}
+                                className="mt-2.5 w-full rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
+                              >
+                                {t("chat.hireNow")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : m.kind === "charge" ? (
+                        <div className="w-[min(72vw,320px)]">
+                          <div className="flex items-center gap-2 bg-[var(--navy)] px-3.5 py-2 text-[11px] font-extrabold uppercase tracking-wide text-white">
+                            <CircleDollarSign size={13} aria-hidden="true" /> {t("chat.chargeCard")}
+                          </div>
+                          <div className="px-3.5 py-3">
+                            <p className="text-sm font-extrabold leading-snug text-[var(--text)]">{m.serviceTitle}</p>
+                            <p className="mt-1 text-lg font-extrabold text-[var(--text)]">{money(m.chargeAmount)}</p>
+                            <p className="mt-1 flex items-center justify-between gap-2">
+                              <span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-extrabold ${m.chargeStatus === "pending_payment" ? "bg-[var(--amber-soft)] text-[var(--amber)]" : "bg-[var(--green-soft)] text-[var(--green)]"}`}>
+                                {m.chargeStatus === "pending_payment" ? t("chat.pendingPay") : m.chargeStatus ? contractStatus(m.chargeStatus).label : ""}
+                              </span>
+                              <span className="text-[10px] font-semibold text-[var(--faint)]">{timeOf(m.createdAt)}</span>
+                            </p>
+                            {!m.mine && m.chargeStatus === "pending_payment" && m.contractId > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => shell.go({ name: "checkout", kind: "contract", contractId: m.contractId, title: m.serviceTitle, amount: m.chargeAmount })}
+                                className="mt-2.5 w-full rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98]"
+                              >
+                                {t("chat.payNow")}
+                              </button>
+                            )}
+                            {m.chargeStatus && m.chargeStatus !== "pending_payment" && (
+                              <button type="button" onClick={() => shell.go({ name: "contracts" })} className="mt-2.5 w-full rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-extrabold text-[var(--text)] transition hover:bg-[var(--surface-2)]">
+                                {t("chat.viewInContracts")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : m.undecryptable ? (
+                        <p className="flex items-center gap-1.5 text-sm italic leading-relaxed opacity-80">
+                          <Lock size={13} className="shrink-0" aria-hidden="true" /> {t("chat.undecryptable")}
+                        </p>
+                      ) : (
+                        <>
+                          <p className="whitespace-pre-line text-sm leading-relaxed">{m.plain}</p>
+                          <p className={`mt-1 text-right text-[10px] font-semibold ${m.mine ? "text-white/70" : "text-[var(--faint)]"}`}>
+                            {timeOf(m.createdAt)}
+                            {m.edited && ` · ${t("chat.edited")}`}
+                            {m.mine && (m.read ? " · Leído" : " · Enviado")}
+                          </p>
+                        </>
+                      )}
+                    </div>
+                    {m.mine && editingId !== m.id && m.kind !== "image" && m.id > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => { setEditingId(m.id); setEditDraft(m.plain); setNotice(""); }}
+                        aria-label={`${t("chat.edit")} — ${timeOf(m.createdAt)}`}
+                        className="msg-actions grid h-8 w-8 shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] shadow-sm transition hover:text-[var(--accent)] active:scale-90"
+                      >
+                        <Pencil size={13} aria-hidden="true" />
+                      </button>
                     )}
-                    <p className={`mt-1 text-right text-[10px] font-semibold ${m.mine ? "text-white/70" : "text-[var(--faint)]"}`}>
-                      {new Date(m.createdAt).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" })}
-                      {m.mine && (m.read ? " · Leído" : " · Enviado")}
-                    </p>
+                  </div>
+                ))}
+              </div>
+
+              {/* AFK lock notice — pointer-events off so the very
+                  movement that wakes the user passes through. */}
+              {afk && (
+                <div className="pointer-events-none absolute inset-0 grid place-items-center px-6" role="status">
+                  <div className="menu-in max-w-xs rounded-[24px] border border-[var(--border)] bg-[var(--surface)] px-5 py-5 text-center shadow-[0_24px_60px_rgba(9,13,19,0.35)]">
+                    <span className="mx-auto grid h-12 w-12 place-items-center rounded-full bg-[var(--navy)] text-white">
+                      <Lock size={20} aria-hidden="true" />
+                    </span>
+                    <p className="mt-3 text-sm font-extrabold text-[var(--text)]">{t("chat.afkTitle")}</p>
+                    <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{t("chat.afkBody")}</p>
                   </div>
                 </div>
-              ))}
+              )}
             </div>
 
             <div className="border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 pb-safe sm:px-5">
@@ -1270,23 +1532,177 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{t("chat.e2eePending")}</p>
                 </div>
               ) : (
-                <form onSubmit={submit} className="flex items-end gap-2">
-                  <label htmlFor="chat-input" className="sr-only">Escribe un mensaje</label>
-                  <input
-                    id="chat-input"
-                    {...FIELDS.sendMessage.body}
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    placeholder="Escribe un mensaje…"
-                    className="min-w-0 flex-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-4.5 py-3 text-sm text-[var(--text)] shadow-inner outline-none transition focus:border-[var(--accent)]"
-                  />
-                  <button type="submit" disabled={send.isPending || !draft.trim() || !convKey} className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-white shadow-[0_10px_22px_rgba(36,107,253,0.4)] transition hover:opacity-90 active:scale-90 disabled:opacity-40" style={{ background: "linear-gradient(135deg, var(--accent), #1d4e79)" }} aria-label="Enviar mensaje">
-                    <Send size={18} aria-hidden="true" />
-                  </button>
-                </form>
+                <div>
+                  {panel === "offer" && (
+                    <div className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5">
+                      <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
+                        <Briefcase size={13} aria-hidden="true" /> {t("chat.yourServices")}
+                      </p>
+                      {myServices.isPending && <p className="mt-2 text-sm text-[var(--dim)]">Cargando…</p>}
+                      {myServices.data && myServices.data.services.filter((s) => s.active).length === 0 && (
+                        <p className="mt-2 text-sm text-[var(--dim)]">{t("chat.noServices")}</p>
+                      )}
+                      <ul className="mt-2 space-y-1.5">
+                        {myServices.data?.services.filter((s) => s.active).map((s) => (
+                          <li key={s.id}>
+                            <button
+                              type="button"
+                              disabled={offerMut.isPending || !convKey}
+                              onClick={() => offerMut.mutate({ id: s.id, title: s.title })}
+                              className="flex w-full items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-left transition hover:border-[var(--accent)] active:scale-[0.99] disabled:opacity-50"
+                            >
+                              <span className="min-w-0">
+                                <span className="block truncate text-sm font-bold text-[var(--text)]">{s.title}</span>
+                                {s.deliveryTime && <span className="block text-[11px] font-medium text-[var(--faint)]">{s.deliveryTime}</span>}
+                              </span>
+                              <span className="shrink-0 text-sm font-extrabold text-[var(--accent)]">{moneyShort(s.price)}</span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {panel === "charge" && (
+                    <form
+                      className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (chargeForm.title.trim().length >= 3 && Number(chargeForm.amount) > 0 && convKey) chargeMut.mutate();
+                      }}
+                    >
+                      <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
+                        <CircleDollarSign size={13} aria-hidden="true" /> {t("chat.chargeCard")}
+                      </p>
+                      <div className="mt-2.5 grid gap-2 sm:grid-cols-[1fr_130px]">
+                        <div>
+                          <label htmlFor="charge-title" className="sr-only">{t("chat.chargeTitlePh")}</label>
+                          <input
+                            id="charge-title"
+                            {...FIELDS.sendChatCharge.title}
+                            value={chargeForm.title}
+                            onChange={(e) => setChargeForm({ ...chargeForm, title: e.target.value })}
+                            placeholder={t("chat.chargeTitlePh")}
+                            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="charge-amount" className="sr-only">{t("chat.chargeAmountPh")}</label>
+                          <input
+                            id="charge-amount"
+                            {...FIELDS.sendChatCharge.amount}
+                            type="number"
+                            inputMode="numeric"
+                            value={chargeForm.amount}
+                            onChange={(e) => setChargeForm({ ...chargeForm, amount: e.target.value })}
+                            placeholder={t("chat.chargeAmountPh")}
+                            className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={chargeMut.isPending || !convKey || chargeForm.title.trim().length < 3 || !(Number(chargeForm.amount) > 0)}
+                        className="mt-2.5 w-full rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99] disabled:opacity-50"
+                      >
+                        {t("chat.chargeSend")}
+                      </button>
+                    </form>
+                  )}
+
+                  {/* COMPOSER — roomy, solid, with the chat's tools
+                      built in: photo (with crop), service offers and
+                      charges live one tap away from the text field. */}
+                  <form onSubmit={submit} className="rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition focus-within:border-[var(--accent)]">
+                    <label htmlFor="chat-input" className="sr-only">Escribe un mensaje</label>
+                    <textarea
+                      id="chat-input"
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          if (draft.trim() && convKey) {
+                            setNotice("");
+                            send.mutate(draft.trim());
+                          }
+                        }
+                      }}
+                      placeholder="Escribe un mensaje…"
+                      rows={2}
+                      {...FIELDS.sendMessage.body}
+                      className="max-h-32 min-h-[44px] w-full resize-none bg-transparent px-3 pt-1.5 text-sm leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--faint)]"
+                    />
+                    <div className="flex items-center gap-1.5 px-1 pb-0.5">
+                      <input
+                        ref={fileRef}
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        className="sr-only"
+                        aria-label={t("chat.attachPhoto")}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = "";
+                          if (f) setChatCrop(f);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => fileRef.current?.click()}
+                        aria-label={t("chat.attachPhoto")}
+                        className="grid h-10 w-10 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--accent)] active:scale-90"
+                      >
+                        <ImagePlus size={19} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPanel(panel === "offer" ? "none" : "offer")}
+                        aria-label={t("chat.offerService")}
+                        aria-pressed={panel === "offer"}
+                        className={`grid h-10 w-10 place-items-center rounded-full transition active:scale-90 ${panel === "offer" ? "bg-[var(--accent)] text-white" : "text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"}`}
+                      >
+                        <Briefcase size={19} aria-hidden="true" />
+                      </button>
+                      {canCharge && (
+                        <button
+                          type="button"
+                          onClick={() => setPanel(panel === "charge" ? "none" : "charge")}
+                          aria-label={t("chat.charge")}
+                          aria-pressed={panel === "charge"}
+                          className={`grid h-10 w-10 place-items-center rounded-full transition active:scale-90 ${panel === "charge" ? "bg-[var(--navy)] text-white" : "text-[var(--dim)] hover:bg-[var(--surface-2)] hover:text-[var(--accent)]"}`}
+                        >
+                          <CircleDollarSign size={19} aria-hidden="true" />
+                        </button>
+                      )}
+                      <span className="flex-1" />
+                      <button
+                        type="submit"
+                        disabled={send.isPending || !draft.trim() || !convKey}
+                        className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-white shadow-[0_10px_22px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-90 disabled:opacity-40"
+                        aria-label="Enviar mensaje"
+                      >
+                        <Send size={18} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </form>
+                </div>
               )}
               {notice && <p className="mt-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{notice}</p>}
             </div>
+
+            {chatCrop && (
+              <ImageCropper
+                file={chatCrop}
+                aspect={4 / 3}
+                outW={1200}
+                outH={900}
+                title={t("crop.chatTitle")}
+                hint={t("crop.hint")}
+                confirmLabel={t("crop.confirm")}
+                cancelLabel={t("crop.cancel")}
+                onCancel={() => setChatCrop(null)}
+                onDone={(img) => imageMut.mutate(img)}
+              />
+            )}
           </div>
         </div>
       )}
@@ -1894,14 +2310,17 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
     onSuccess: () => { setNotice("Banner actualizado. Es la portada de tu perfil público."); qc.invalidateQueries(); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo subir el banner."),
   });
-  const pickImage = async (file: File | undefined, mut: { mutate: (img: { dataBase64: string; mimeType: string }) => void }) => {
+  // Every upload passes through the cropper first: the user frames
+  // the photo (square) or the banner (panoramic) by dragging and
+  // zooming, and only the framed result is uploaded.
+  const [crop, setCrop] = useState<{ file: File; target: "avatar" | "banner" } | null>(null);
+  const pickImage = (file: File | undefined, target: "avatar" | "banner") => {
     if (!file) return;
-    try {
-      const img = await fileToBase64(file);
-      mut.mutate({ dataBase64: img.dataBase64, mimeType: img.mimeType });
-    } catch {
+    if (!/image\/(jpeg|png|webp)/.test(file.type)) {
       setNotice("No se pudo leer la imagen. Prueba con un JPG, PNG o WebP.");
+      return;
     }
+    setCrop({ file, target });
   };
 
   const isCompany = shell.user!.accountType === "company";
@@ -1930,19 +2349,38 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
         <div className="flex flex-wrap gap-2.5 p-5">
           <label className={`inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 ${uploadAvatarMut.isPending ? "pointer-events-none opacity-50" : ""}`}>
             <Camera size={16} aria-hidden="true" /> {uploadAvatarMut.isPending ? "Subiendo foto…" : "Cambiar foto de perfil"}
-            <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" aria-label="Subir foto de perfil" onChange={(e) => { void pickImage(e.target.files?.[0], uploadAvatarMut); e.target.value = ""; }} />
+            <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" aria-label="Subir foto de perfil" onChange={(e) => { pickImage(e.target.files?.[0], "avatar"); e.target.value = ""; }} />
           </label>
           {p ? (
             <label className={`inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)] ${uploadBannerMut.isPending ? "pointer-events-none opacity-50" : ""}`}>
               <ImagePlus size={16} aria-hidden="true" /> {uploadBannerMut.isPending ? "Subiendo banner…" : p.bannerUrl ? "Cambiar banner" : "Agregar banner"}
-              <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" aria-label="Subir banner del perfil" onChange={(e) => { void pickImage(e.target.files?.[0], uploadBannerMut); e.target.value = ""; }} />
+              <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" aria-label="Subir banner del perfil" onChange={(e) => { pickImage(e.target.files?.[0], "banner"); e.target.value = ""; }} />
             </label>
           ) : (
             <p className="self-center text-xs font-medium text-[var(--faint)]">Guarda primero tu perfil profesional para poder agregar un banner.</p>
           )}
-          <p className="w-full text-xs text-[var(--faint)]">Imágenes JPG, PNG o WebP de hasta 6 MB. La foto aparece en tu cuenta, tus tarjetas y KYVA CONNECT; el banner es la portada de tu perfil público. Para que se vea bien en tu publicación: foto cuadrada de 800×800 o mayor, y banner de 1600×1000 o mayor — se muestra recortado y centrado (16:10 en las tarjetas, panorámico en tu perfil), así que deja lo importante en el centro de la imagen.</p>
+          <p className="w-full text-xs text-[var(--faint)]">Imágenes JPG, PNG o WebP de hasta 6 MB. Al elegir una imagen se abre el recortador: arrastra y acerca hasta dejarla perfecta antes de subirla. La foto aparece en tu cuenta, tus tarjetas y KYVA CONNECT; el banner es la portada de tu perfil público.</p>
         </div>
       </section>
+
+      {crop && (
+        <ImageCropper
+          file={crop.file}
+          aspect={crop.target === "avatar" ? 1 : 16 / 9}
+          outW={crop.target === "avatar" ? 800 : 1600}
+          outH={crop.target === "avatar" ? 800 : 900}
+          title={crop.target === "avatar" ? t("crop.avatarTitle") : t("crop.bannerTitle")}
+          hint={t("crop.hint")}
+          confirmLabel={t("crop.confirm")}
+          cancelLabel={t("crop.cancel")}
+          onCancel={() => setCrop(null)}
+          onDone={(img) => {
+            if (crop.target === "avatar") uploadAvatarMut.mutate(img);
+            else uploadBannerMut.mutate(img);
+            setCrop(null);
+          }}
+        />
+      )}
 
       <form
         className="mt-6 grid gap-4 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6"
@@ -2048,6 +2486,9 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                     <span className="block font-extrabold text-[var(--text)]">{s.title}</span>
                     <span className="block text-sm text-[var(--dim)]">{money(s.price)} · {s.deliveryTime || "Tiempo por definir"} · {s.active ? "Publicado" : "En pausa"}</span>
                   </span>
+                  {s.active && (
+                    <ShareButtons text={`${t("share.serviceText")}: "${s.title}" — ${money(s.price)} · ${shell.user!.name} en KYVA AGENCY`} />
+                  )}
                   <button type="button" disabled={toggleService.isPending} onClick={() => toggleService.mutate({ serviceId: s.id, active: !s.active })} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
                     {s.active ? "Pausar" : "Publicar"}
                   </button>
@@ -2293,7 +2734,9 @@ export function Account({ shell }: { shell: Shell }) {
   const [pwError, setPwError] = useState("");
   const changePw = useMutation({
     mutationFn: async () => await api.changePassword({ userId, currentPassword: pw.current, newPassword: pw.next }),
-    onSuccess: () => {
+    onSuccess: (_r, _vars) => {
+      // Keep the chat key backup openable with the NEW password.
+      void rewrapChatKeyBackup(userId, pw.next);
       setPw({ current: "", next: "", confirm: "" });
       setPwError("");
       setPwNotice(t("account.pwChanged"));

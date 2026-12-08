@@ -57,20 +57,55 @@ export function AiMatch({ shell }: { shell: Shell }) {
     : [];
 
   return (
-    <div className="mx-auto max-w-4xl px-4 pb-12 pt-8">
-      <div className="flex flex-wrap items-center gap-4">
-        <span className="kyva-float block">
-          <Kubi size={84} className="shadow-[0_16px_34px_rgba(22,59,92,0.25)] ring-4 ring-white/70" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <h1 className="flex items-center gap-2 text-3xl font-extrabold tracking-tight text-[var(--text)]">
-            <Sparkles size={26} className="text-[var(--accent)]" aria-hidden="true" /> {t("aimatch.title")}
-          </h1>
-          <p className="mt-1 max-w-2xl text-sm leading-relaxed text-[var(--dim)]">{t("aimatch.sub")}</p>
+    <div className="mx-auto max-w-5xl px-4 pb-12">
+      {/* IMMERSIVE MATCH STAGE — the composer sits inside the same
+          living orbit the home hero radiates: a breathing blue glow
+          and sonar rings rise from behind the stage, the iso grid
+          grounds it, monumental condensed type carries the name and
+          KUBI hosts from a floating medallion at the stage's edge. */}
+      <section aria-labelledby="aimatch-h" className="clip-x relative pt-10 sm:pt-14">
+        <div
+          aria-hidden="true"
+          className="orbit-mask pointer-events-none absolute left-1/2 top-0 aspect-square w-[min(115vw,760px)] -translate-x-1/2 -translate-y-1/3"
+        >
+          <div
+            className="orbit-glow absolute left-1/2 top-1/2 h-full w-full rounded-full"
+            style={{ background: "radial-gradient(circle closest-side, rgba(36,107,253,0.32) 0%, rgba(36,107,253,0.14) 45%, transparent 75%)" }}
+          />
+          <span className="orbit-ring absolute left-1/2 top-1/2 aspect-square w-[62%] rounded-full border-2 border-[rgba(36,107,253,0.4)]" />
+          <span className="orbit-ring orbit-ring-2 absolute left-1/2 top-1/2 aspect-square w-[62%] rounded-full border-2 border-[rgba(36,107,253,0.4)]" />
+          <span className="orbit-ring orbit-ring-3 absolute left-1/2 top-1/2 aspect-square w-[62%] rounded-full border border-[rgba(36,107,253,0.3)]" />
         </div>
-      </div>
+        <div className="iso-grid absolute inset-x-0 top-0 h-[340px]" aria-hidden="true" />
 
-      <form onSubmit={submit} className={`glass-strong shine mt-6 rounded-[28px] p-4 sm:p-5 ${match.isPending ? "scan-glow" : ""}`}>
+        <div className="relative text-center">
+          <p className="kyva-rise inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--accent)] shadow-[0_6px_18px_rgba(16,24,32,0.08)]">
+            <Sparkles size={13} aria-hidden="true" /> {t("aimatch.heroKicker")}
+          </p>
+          <div className="relative mx-auto mt-5 w-fit">
+            <h1 id="aimatch-h" className="kyva-rise" style={{ animationDelay: "60ms" }}>
+              <span className="font-display block text-[46px] uppercase leading-[0.95] text-[var(--text)] sm:text-[76px] lg:text-[88px]">
+                KYVA AI MATCH
+              </span>
+              <span className="serif-accent mt-1 block text-[22px] leading-tight text-[var(--dim)] sm:text-[30px]">
+                {t("aimatch.heroAccent")}
+              </span>
+            </h1>
+            <span className="kyva-float absolute -right-24 top-1/2 hidden -translate-y-1/2 lg:block" aria-hidden="true">
+              <Kubi size={92} className="shadow-[0_18px_38px_rgba(22,59,92,0.3)] ring-4 ring-white/70" />
+            </span>
+          </div>
+          <p className="kyva-rise mx-auto mt-4 max-w-2xl text-[15px] font-medium leading-relaxed text-[var(--dim)]" style={{ animationDelay: "120ms" }}>
+            {t("aimatch.sub")}
+          </p>
+          <span className="kyva-rise mt-5 inline-block lg:hidden" style={{ animationDelay: "160ms" }} aria-hidden="true">
+            <span className="kyva-float block">
+              <Kubi size={72} className="shadow-[0_16px_34px_rgba(22,59,92,0.25)] ring-4 ring-white/70" />
+            </span>
+          </span>
+        </div>
+
+      <form onSubmit={submit} className={`glass-strong shine relative mx-auto mt-8 max-w-3xl rounded-[28px] p-4 sm:p-5 ${match.isPending ? "scan-glow" : ""}`}>
         <label htmlFor="aimatch-text" className="sr-only">{t("aimatch.title")}</label>
         <textarea
           id="aimatch-text"
@@ -104,7 +139,8 @@ export function AiMatch({ shell }: { shell: Shell }) {
           </button>
         </div>
       </form>
-      {error && <p className="mt-3 rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+      </section>
+      {error && <p className="mx-auto mt-3 max-w-3xl rounded-xl bg-[var(--red-soft)] px-4 py-3 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
 
       {match.isPending && (
         <div className="glass mt-6 rounded-[28px] px-6 py-8" role="status" aria-label={t("aimatch.running")}>

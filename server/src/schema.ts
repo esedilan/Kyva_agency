@@ -46,6 +46,18 @@ export const users = sqliteTable("users", {
   // only ever stores ciphertext plus this public key and cannot read
   // message bodies.
   chatPublicKey: text("chat_public_key").notNull().default(""),
+  // KYVA CONNECT key backup: the account's private key wrapped
+  // (AES-GCM) with a key derived on the client from the account
+  // password (PBKDF2). The server stores only this ciphertext bundle —
+  // it cannot unwrap it — and a new device that signs in with the
+  // password restores the same key pair, so the full encrypted history
+  // stays readable and editable across devices.
+  chatKeyBackup: text("chat_key_backup").notNull().default(""),
+  // New-user AI tour: NULL until the account finishes (or skips) the
+  // guided tour. Accounts that existed before the tour shipped were
+  // stamped with their creation date by the migration, so the tour is
+  // only ever offered to genuinely new accounts.
+  tourCompletedAt: integer("tour_completed_at", { mode: "timestamp_ms" }),
   langPref: text("lang_pref", { enum: ["es", "en"] })
     .notNull()
     .default("es"),
@@ -208,6 +220,18 @@ export const messages = sqliteTable("messages", {
     .notNull()
     .references(() => users.id),
   body: text("body").notNull(),
+  // Message kind: plain E2EE text, an image (blob below, body holds the
+  // encrypted caption), a service offer card or a charge card (both
+  // carry their public catalog/contract data in `payload` JSON — the
+  // body still travels E2EE-encrypted as the card's label).
+  kind: text("kind", { enum: ["text", "image", "service", "charge"] })
+    .notNull()
+    .default("text"),
+  imageBlobKey: text("image_blob_key").notNull().default(""),
+  payload: text("payload").notNull().default(""),
+  // Set when the sender edits the message; the new body replaces the
+  // old ciphertext and both sides converge on the next poll.
+  editedAt: integer("edited_at", { mode: "timestamp_ms" }),
   readAt: integer("read_at", { mode: "timestamp_ms" }),
   createdAt: ts("created_at"),
 });

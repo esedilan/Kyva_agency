@@ -5,7 +5,7 @@ import {
 BookOpen, Briefcase, Calculator, Camera, Compass, Flower2, Hammer, HeartPulse,
 Home, MapPin, Megaphone, PartyPopper, PenTool, Scale, Sparkles, Truck, Code2, Star,
 BadgeCheck, ShieldCheck, MailCheck, PhoneCall, FileCheck2, Check, CircleDashed,
-Crown, TriangleAlert, Building2, ChevronLeft, ChevronRight, Eye, EyeOff,
+Crown, TriangleAlert, Building2, ChevronLeft, ChevronRight, Eye, EyeOff, Share2,
 } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -815,6 +815,117 @@ export function TrustPassport({ profile }: { profile: Profile }) {
         ))}
       </ul>
     </section>
+  );
+}
+
+/**
+ * Social sharing for KYVA publications — profiles, services and
+ * requests. The share text describes the actual publication and links
+ * to KYVA's live public address (the owner's deployed site), opening
+ * each network's own share dialog; on devices with a native share
+ * sheet that comes first. Nothing about the current in-app location
+ * is read or shared.
+ */
+const KYVA_PUBLIC_URL = "https://kyvaagency-eight.vercel.app/";
+
+export function ShareButtons({
+  text,
+  variant = "pill",
+}: {
+  /** The publication's own description, e.g. "Asesoría legal — $450 MXN · Araceli Martínez en KYVA AGENCY". */
+  text: string;
+  variant?: "pill" | "icon";
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement>(null);
+  const url = KYVA_PUBLIC_URL;
+  const full = `${text} ${url}`;
+  const enc = encodeURIComponent;
+  const networks: Array<{ name: string; initial: string; color: string; href: string }> = [
+    { name: "WhatsApp", initial: "W", color: "#25d366", href: `https://wa.me/?text=${enc(full)}` },
+    { name: "Facebook", initial: "f", color: "#1877f2", href: `https://www.facebook.com/sharer/sharer.php?u=${enc(url)}&quote=${enc(text)}` },
+    { name: "X", initial: "X", color: "#000000", href: `https://twitter.com/intent/tweet?text=${enc(text)}&url=${enc(url)}` },
+    { name: "Telegram", initial: "T", color: "#229ed9", href: `https://t.me/share/url?url=${enc(url)}&text=${enc(text)}` },
+    { name: "LinkedIn", initial: "in", color: "#0a66c2", href: `https://www.linkedin.com/sharing/share-offsite/?url=${enc(url)}` },
+  ];
+  const canNativeShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open ]);
+
+  return (
+    <span ref={wrapRef} className="relative inline-block">
+      {variant === "icon" ? (
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          aria-label={t("share.cta")}
+          className="glass-chip grid h-10 w-10 place-items-center rounded-full transition active:scale-90"
+        >
+          <Share2 size={17} aria-hidden="true" />
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent-strong)] active:scale-95"
+        >
+          <Share2 size={15} aria-hidden="true" /> {t("share.cta")}
+        </button>
+      )}
+      {open && (
+        <span className="menu-in absolute right-0 top-[calc(100%+8px)] z-40 block w-56 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 text-left shadow-[0_24px_60px_rgba(9,13,19,0.3)]">
+          {canNativeShare && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                navigator.share({ title: "KYVA AGENCY", text, url }).catch(() => { /* user closed the sheet */ });
+              }}
+              className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)]"
+            >
+              <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-[var(--accent)] text-white">
+                <Share2 size={15} aria-hidden="true" />
+              </span>
+              {t("share.native")}
+            </button>
+          )}
+          {networks.map((n) => (
+            <a
+              key={n.name}
+              href={n.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => setOpen(false)}
+              className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-bold text-[var(--text)] transition hover:bg-[var(--surface-2)]"
+              aria-label={`${t("share.on")} ${n.name}`}
+            >
+              <span
+                className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[13px] font-black text-white"
+                style={{ background: n.color }}
+                aria-hidden="true"
+              >
+                {n.initial}
+              </span>
+              {n.name}
+            </a>
+          ))}
+        </span>
+      )}
+    </span>
   );
 }
 
