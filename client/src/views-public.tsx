@@ -2115,9 +2115,17 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
 
       {/* MOBILE FLOATING ACTION BAR — follows the selected service. The app
           nav slides away on detail routes, so the bar owns the bottom edge
-          (with safe-area clearance) and nothing covers its buttons. */}
+          (with safe-area clearance) and nothing covers its buttons. While
+          the account hub is open, this wrapper withdraws the bar completely
+          — off-canvas, transparent and inert — exactly like the bottom
+          navigation, so the hub's logout row stays visible and tappable. */}
       {!isOwn && (
-        <div className="glass-strong bar-in fixed inset-x-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] z-40 flex items-center gap-2.5 rounded-full p-2 pl-4 shadow-[0_18px_40px_rgba(16,24,32,0.28)] lg:hidden">
+        <div
+          className={`fixed inset-x-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] z-40 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${shell.accountMenuOpen ? "pointer-events-none translate-y-[135%] opacity-0" : ""}`}
+          aria-hidden={shell.accountMenuOpen}
+          inert={shell.accountMenuOpen}
+        >
+          <div className="glass-strong bar-in flex items-center gap-2.5 rounded-full p-2 pl-4 shadow-[0_18px_40px_rgba(16,24,32,0.28)]">
           <span className="min-w-0 flex-1 leading-tight">
             <span className="block truncate text-[10px] font-bold uppercase tracking-wide text-[var(--faint)]">
               {selectedService ? selectedService.title : t("common.from")}
@@ -2153,6 +2161,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               Solicitar propuesta
             </button>
           )}
+          </div>
         </div>
       )}
       </div>

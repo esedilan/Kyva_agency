@@ -639,8 +639,9 @@ export function App() {
       setTheme,
       lang,
       setLang,
+      accountMenuOpen: menuOpen,
     }),
-    [user, session.data, mode, switchMode, go, requireAuth, setUser, theme, setTheme, lang, setLang],
+    [user, session.data, mode, switchMode, go, requireAuth, setUser, theme, setTheme, lang, setLang, menuOpen],
   );
 
   const unreadN = session.data?.unreadNotifications ?? 0;

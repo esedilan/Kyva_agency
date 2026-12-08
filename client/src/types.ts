@@ -60,4 +60,8 @@ export interface Shell {
   /** UI language: es (default) or en; persisted + account-synced. */
   lang: Lang;
   setLang: (l: Lang) => void;
+  /** True while the header account hub is open. Floating detail actions
+   * read it so they can withdraw completely instead of covering the
+   * hub's lower rows (language controls and logout). */
+  accountMenuOpen: boolean;
 }
