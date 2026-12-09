@@ -702,7 +702,7 @@ function WorkspacePanel({ contractId, userId, role }: { contractId: number; user
             >
               <label htmlFor={`task-${contractId}`} className="sr-only">{t("workspace.addTask")}</label>
               <input id={`task-${contractId}`} {...FIELDS.addProjectTask.title} value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} placeholder={t("workspace.addTask")} className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
-              <button type="submit" disabled={addTask.isPending} className="shrink-0 rounded-lg bg-[var(--navy)] px-3.5 py-2 text-sm font-bold text-white">+</button>
+              <button type="submit" disabled={addTask.isPending} className="min-h-[45px] min-w-[45px] shrink-0 rounded-lg bg-[var(--navy)] px-3.5 py-2 text-sm font-bold text-white">+</button>
             </form>
           </div>
           <div>
@@ -736,7 +736,7 @@ function WorkspacePanel({ contractId, userId, role }: { contractId: number; user
               <div className="flex gap-2">
                 <label htmlFor={`deliv-note-${contractId}`} className="sr-only">{t("workspace.deliverableNote")}</label>
                 <input id={`deliv-note-${contractId}`} {...FIELDS.addProjectDeliverable.note} value={deliv.note} onChange={(e) => setDeliv({ ...deliv, note: e.target.value })} placeholder={t("workspace.deliverableNote")} className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
-                <button type="submit" disabled={addDeliv.isPending} className="shrink-0 rounded-lg bg-[var(--navy)] px-3.5 py-2 text-sm font-bold text-white">+</button>
+                <button type="submit" disabled={addDeliv.isPending} className="min-h-[45px] min-w-[45px] shrink-0 rounded-lg bg-[var(--navy)] px-3.5 py-2 text-sm font-bold text-white">+</button>
               </div>
             </form>
           </div>
@@ -3572,7 +3572,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         type="button"
                         onClick={() => { setEditingId(m.id); setEditDraft(m.plain); setNotice(""); }}
                         aria-label={`${t("chat.edit")} — ${timeOf(m.createdAt)}`}
-                        className="msg-actions grid h-8 w-8 shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] shadow-sm transition hover:text-[var(--accent)] active:scale-90"
+                        className="msg-actions grid h-[45px] w-[45px] shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] shadow-sm transition hover:text-[var(--accent)] active:scale-90"
                       >
                         <Pencil size={13} aria-hidden="true" />
                       </button>
@@ -3582,7 +3582,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         type="button"
                         onClick={() => { setDeleteMsg({ id: m.id, mine: m.mine, kind: m.kind }); setNotice(""); }}
                         aria-label={`${t("chat.deleteMessage")} — ${timeOf(m.createdAt)}`}
-                        className="msg-actions grid h-8 w-8 shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] shadow-sm transition hover:text-[var(--red)] active:scale-90"
+                        className="msg-actions grid h-[45px] w-[45px] shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] shadow-sm transition hover:text-[var(--red)] active:scale-90"
                       >
                         <Trash2 size={13} aria-hidden="true" />
                       </button>
@@ -7099,6 +7099,9 @@ function AdminDiagnosticsPanel({ adminId }: { adminId: number }) {
       </h2>
       <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("diag.body")}</p>
       {diag.isPending && <p className="mt-3 text-sm font-semibold text-[var(--dim)]">{t("diag.loading")}</p>}
+      {d && d.moderation && !d.moderation.inferenceConfigured && (
+        <p className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-sm font-bold text-[var(--amber)]" role="alert">{t("diag.moderationNotConfigured")}</p>
+      )}
       {d && (
         <>
           <p className="mt-4 text-[11px] font-extrabold uppercase tracking-[0.14em] text-[var(--faint)]">{t("diag.counts")}</p>
@@ -8880,7 +8883,7 @@ function SiteTextRow({ superAdminId, slot, current, onSaved }: {
           type="button"
           disabled={!dirty || save.isPending}
           onClick={() => save.mutate()}
-          className="rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-extrabold text-white shadow-[0_8px_18px_rgba(36,107,253,0.35)] transition active:scale-95 disabled:opacity-50"
+          className="min-h-[45px] rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-extrabold text-white shadow-[0_8px_18px_rgba(36,107,253,0.35)] transition active:scale-95 disabled:opacity-50"
         >
           {save.isPending ? "Publicando…" : "Publicar cambio en vivo"}
         </button>
@@ -9179,13 +9182,13 @@ function SuperAdminAuditLog({ superAdminId }: { superAdminId: number }) {
       ) : (
         <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
           {log.data.entries.map((e) => (
-            <li key={e.id} className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
+            <li key={e.id} className="flex flex-col items-stretch gap-1 px-4 py-3 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
               <Chip tone="blue">{e.actionLabel}</Chip>
-              <span className="min-w-0 flex-1 text-[var(--dim)]">
+              <span className="min-w-0 w-full flex-1 break-words text-[var(--dim)] sm:w-auto">
                 <span className="font-bold text-[var(--text)]">{e.targetName}</span>
                 {e.detail ? ` — ${e.detail}` : ""} · por {e.actorName}
               </span>
-              <span className="text-xs font-semibold text-[var(--faint)]">{fmtDateTime(e.createdAt)}</span>
+              <span className="self-end text-xs font-semibold text-[var(--faint)] sm:self-auto">{fmtDateTime(e.createdAt)}</span>
             </li>
           ))}
         </ul>

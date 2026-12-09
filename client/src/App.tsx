@@ -52,9 +52,9 @@ function scrollRootEl(): HTMLElement | null {
 // mobile KUBI dock floating above the bottom nav) steps aside: AI
 // MATCH itself (you are already there) and the routes whose own
 // bottom action bar or focused task owns the screen (case and
-// professional detail, chat, checkout, the admin surfaces and their
-// login gates).
-const AI_MATCH_HIDDEN_ROUTES: readonly string[] = ["aimatch", "story", "professional", "request", "chat", "checkout", "admin", "superadmin", "admin-login", "superadmin-login"];
+// professional detail, chat, checkout, contracts and their dispute
+// flow, the admin surfaces and their login gates).
+const AI_MATCH_HIDDEN_ROUTES: readonly string[] = ["aimatch", "story", "professional", "request", "chat", "checkout", "contracts", "admin", "superadmin", "admin-login", "superadmin-login"];
 function scrollToTop() {
   const el = scrollRootEl();
   if (el) {

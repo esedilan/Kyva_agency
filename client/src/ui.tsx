@@ -987,7 +987,7 @@ export function ShareButtons({
           onClick={toggle}
           aria-expanded={open}
           aria-label={t("share.cta")}
-          className="glass-chip grid h-10 w-10 place-items-center rounded-full transition active:scale-90"
+          className="glass-chip grid h-[45px] w-[45px] place-items-center rounded-full transition active:scale-90"
         >
           <Share2 size={17} aria-hidden="true" />
         </button>
@@ -1139,7 +1139,7 @@ export function ProCard({
         <span className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-semibold text-[var(--dim)]">
           <span>{profile.completedContracts} {t("dir.completed")}</span>
           <span>{profile.successStoriesCount} {t("dir.stories")}</span>
-          <span>{profile.activeProjectsCount} {t("dir.activeProjects")}</span>
+          <span>{profile.activeProjectsCount} {profile.activeProjectsCount === 1 ? t("dir.activeProject") : t("dir.activeProjects")}</span>
         </span>
         <span className="mt-auto flex items-end justify-between pt-2.5">
           <span className="text-xs font-medium text-[var(--faint)]">

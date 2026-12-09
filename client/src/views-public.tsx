@@ -1461,7 +1461,7 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
             <button
               type="button"
               onClick={() => setShowFilters(!showFilters)}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 py-2.5 text-sm font-extrabold transition active:scale-95 ${showFilters ? "bg-[var(--navy)] text-white" : "bg-[var(--accent)] text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)]"}`}
+              className={`inline-flex min-h-[45px] shrink-0 items-center gap-1.5 rounded-full px-4 py-2.5 text-sm font-extrabold transition active:scale-95 ${showFilters ? "bg-[var(--navy)] text-white" : "bg-[var(--accent)] text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)]"}`}
               aria-expanded={showFilters}
             >
               <SlidersHorizontal size={16} aria-hidden="true" /> {t("explore.filters")}
@@ -1868,7 +1868,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   type="button"
                   disabled={!shell.user || fav.isPending}
                   onClick={() => (shell.requireAuth() ? fav.mutate() : undefined)}
-                  className={`grid h-10 w-10 place-items-center rounded-full transition active:scale-90 ${data.data.isFavorite ? "bg-[var(--red)] text-white shadow-[0_10px_24px_rgba(192,57,43,0.4)]" : "glass-chip"}`}
+                  className={`grid h-[45px] w-[45px] place-items-center rounded-full transition active:scale-90 ${data.data.isFavorite ? "bg-[var(--red)] text-white shadow-[0_10px_24px_rgba(192,57,43,0.4)]" : "glass-chip"}`}
                   aria-pressed={data.data.isFavorite}
                   aria-label={data.data.isFavorite ? "Quitar de favoritos" : "Guardar en favoritos"}
                 >
@@ -1928,7 +1928,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               {/* Real directory counts from the database — never invented. */}
               <span className="inline-flex items-center gap-1"><Check size={14} aria-hidden="true" /> {profile.completedContracts} {t("dir.completed")}</span>
               <span className="inline-flex items-center gap-1"><Sparkles size={14} aria-hidden="true" /> {profile.successStoriesCount} {t("dir.stories")}</span>
-              <span className="inline-flex items-center gap-1"><CalendarClock size={14} aria-hidden="true" /> {profile.activeProjectsCount} {t("dir.activeProjects")}</span>
+              <span className="inline-flex items-center gap-1"><CalendarClock size={14} aria-hidden="true" /> {profile.activeProjectsCount} {profile.activeProjectsCount === 1 ? t("dir.activeProject") : t("dir.activeProjects")}</span>
               {isOwn && (
                 <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="glass-chip inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-extrabold text-white transition hover:opacity-90">
                   {t("profile.changeCover")}
@@ -2008,7 +2008,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   <p className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wide text-[var(--faint)]">
                     <Icon size={13} className="text-[var(--accent)]" aria-hidden="true" /> {label}
                   </p>
-                  <p className="mt-1 truncate text-sm font-extrabold text-[var(--text)]" title={value}>{value}</p>
+                  <p className="mt-1 line-clamp-2 leading-snug text-sm font-extrabold text-[var(--text)]" title={value}>{value}</p>
                 </div>
               ))}
             </div>
@@ -2564,7 +2564,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
             type="button"
             disabled={startChat.isPending}
             onClick={openChat}
-            className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--surface-2)] text-[var(--text)] transition active:scale-90"
+            className="grid h-[45px] w-[45px] shrink-0 place-items-center rounded-full bg-[var(--surface-2)] text-[var(--text)] transition active:scale-90"
             aria-label={t("detail.message")}
           >
             {viewerHasPaidContract ? <MessageCircle size={18} aria-hidden="true" /> : <Lock size={18} aria-hidden="true" />}
@@ -2574,7 +2574,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               type="button"
               disabled={hire.isPending}
               onClick={() => (shell.requireAuth() ? hire.mutate(hireArgs) : undefined)}
-              className="shine inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)] transition active:scale-95 disabled:opacity-50"
+              className="shine inline-flex min-h-[45px] shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)] transition active:scale-95 disabled:opacity-50"
             >
               {t("detail.hireNow")}
             </button>
@@ -2582,7 +2582,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
             <button
               type="button"
               onClick={() => shell.go({ name: "publish" })}
-              className="shine inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)] transition active:scale-95"
+              className="shine inline-flex min-h-[45px] shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-3 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.4)] transition active:scale-95"
             >
               Solicitar propuesta
             </button>

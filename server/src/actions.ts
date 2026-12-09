@@ -2384,12 +2384,15 @@ function decodeDocumentUpload(
 //     documents, card cloning, child sexual content, sexual services)
 //     are blocked outright, no model involved.
 //  3. AI classification (ctx.inference) of the same text — and, for
-//     images and video poster frames in JPEG/PNG, a vision pass —
+//     images and video poster frames in JPEG/PNG/WebP, a vision pass —
 //     returning allowed / flagged / blocked. "flagged" is stored but
 //     hidden from the feed until KYVA ADMIN decides; "blocked" is
-//     never published. If inference is unavailable, layer 2 still
-//     applies and the case is published only when the blocklist is
-//     clean, so the gate never silently disappears.
+//     never published. If inference is unavailable, the case is
+//     FLAGGED for manual review instead of published: fail-closed,
+//     so the gate never silently disappears — a doubtful case must
+//     never reach the public feed just because the model could not
+//     run. Layer 2 (the blocklist) still applies first and never
+//     depends on the model.
 
 type StoryModVerdict = { status: "passed" | "flagged" | "blocked"; reason: string };
 
@@ -2457,11 +2460,22 @@ async function moderateStoryText(
     if (out.verdict === "blocked") return { status: "blocked", reason: `Moderación automática: ${out.reason}` };
     if (out.verdict === "flagged") return { status: "flagged", reason: `En revisión por KYVA ADMIN: ${out.reason}` };
     return { status: "passed", reason: "" };
-  } catch {
-    // Inference unavailable: the deterministic blocklist already ran
-    // clean, so the case may publish; the gate's file + blocklist
-    // layers never depend on the model.
-    return { status: "passed", reason: "" };
+  } catch (e) {
+    // Fail-closed: inference is unavailable (no key configured,
+    // provider down, timeout, invalid response). The deterministic
+    // blocklist already ran clean, but "clean" is not "verified" —
+    // a doubtful case must wait for a human instead of publishing
+    // silently as if it had passed. The failure is logged (message
+    // only, never credentials) and surfaced in /admin diagnostics.
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error("[moderation] story text inference failed; case flagged for manual review:", msg);
+    const notConfigured = msg.includes("not configured");
+    return {
+      status: "flagged",
+      reason: notConfigured
+        ? "En revisión por KYVA ADMIN: la moderación automática no está configurada en este despliegue."
+        : "En revisión por KYVA ADMIN: la moderación automática no pudo verificar este caso.",
+    };
   }
 }
 
@@ -2470,9 +2484,11 @@ async function moderateStoryImage(
   img: { dataBase64: string; mimeType: string },
   contextTitle: string,
 ): Promise<StoryModVerdict> {
-  // Vision moderation only accepts JPEG/PNG; other image formats were
-  // already signature-checked and their text was fully moderated.
-  if (img.mimeType !== "image/jpeg" && img.mimeType !== "image/png") {
+  // Vision moderation accepts JPEG, PNG and WebP (the OpenAI-
+  // compatible provider takes WebP in image_url data URIs); other
+  // image formats were already signature-checked and their text was
+  // fully moderated.
+  if (img.mimeType !== "image/jpeg" && img.mimeType !== "image/png" && img.mimeType !== "image/webp") {
     return { status: "passed", reason: "" };
   }
   try {
@@ -2482,13 +2498,27 @@ async function moderateStoryImage(
         `Responde "flagged" si muestra datos personales sensibles legibles (números completos de documentos oficiales, tarjetas bancarias), violencia moderada o algo dudoso que un humano deba revisar. ` +
         `Responde "allowed" para imágenes normales de trabajo profesional: espacios, resultados, antes/después, equipos, personas trabajando. ` +
         `reason: una frase breve en español.`,
+      // The SDK types image mimeType as JPEG/PNG only, but the runtime
+      // forwards the real string into the data URI and the
+      // OpenAI-compatible provider accepts WebP there too — the cast
+      // is type-level only; the value sent is img.mimeType ("image/webp").
       { schema: storyModSchema, images: [{ dataBase64: img.dataBase64, mimeType: img.mimeType as "image/jpeg" | "image/png", caption: contextTitle }] },
     );
     if (out.verdict === "blocked") return { status: "blocked", reason: `Moderación automática de imagen: ${out.reason}` };
     if (out.verdict === "flagged") return { status: "flagged", reason: `Imagen en revisión por KYVA ADMIN: ${out.reason}` };
     return { status: "passed", reason: "" };
-  } catch {
-    return { status: "passed", reason: "" };
+  } catch (e) {
+    // Fail-closed, same as text: an image the vision pass could not
+    // verify waits for a human instead of publishing unchecked.
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error("[moderation] story image inference failed; case flagged for manual review:", msg);
+    const notConfigured = msg.includes("not configured");
+    return {
+      status: "flagged",
+      reason: notConfigured
+        ? "En revisión por KYVA ADMIN: la moderación automática no está configurada en este despliegue."
+        : "En revisión por KYVA ADMIN: la moderación automática no pudo verificar este caso.",
+    };
   }
 }
 
@@ -10318,7 +10348,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
       if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
-      const rows = await db.select().from(schema.paymentVerifications).orderBy(desc(schema.paymentVerifications.id)).limit(60);
+      const rows = await db.select().from(schema.paymentVerifications).where(eq(schema.paymentVerifications.status, "pendiente")).orderBy(desc(schema.paymentVerifications.id)).limit(60);
       const out = [];
       for (const v of rows) {
         const u = (await db.select().from(schema.users).where(eq(schema.users.id, v.userId)).limit(1))[0];
@@ -11892,6 +11922,9 @@ export const Actions = {
         lastErrorAt: z.string(),
         lastCounts: z.string(),
       }),
+      moderation: z.object({
+        inferenceConfigured: z.boolean(),
+      }),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -11962,6 +11995,12 @@ export const Actions = {
           lastError: await getSetting(db, "seed_last_error"),
           lastErrorAt: await getSetting(db, "seed_last_error_at"),
           lastCounts: await getSetting(db, "seed_last_counts"),
+        },
+        moderation: {
+          // Presence only — the key value never leaves the server.
+          // When false, /admin warns that story moderation runs
+          // fail-closed (doubtful cases wait in the review queue).
+          inferenceConfigured: Boolean(process.env.OPENAI_API_KEY ?? process.env.AI_API_KEY),
         },
       };
     },

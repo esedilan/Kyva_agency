@@ -208,6 +208,16 @@ export function CallOverlay({
   const remoteDescRef = useRef(false);
   const signalCursorRef = useRef(0);
   const signalChainRef = useRef<Promise<void>>(Promise.resolve());
+  // B-1: an offer that arrives before the peer connection exists is
+  // queued here instead of dropped (the sync cursor has already
+  // moved past it, so it would never be re-delivered).
+  const pendingOfferRef = useRef<{ id: number; senderId: number; type: string; payload: string } | null>(null);
+  // B-2: the id of the last offer we already answered, so overlapping
+  // sync ticks can never answer the same offer twice.
+  const answeredOfferIdRef = useRef(0);
+  // B-2: true while a sync tick is still in flight; a new interval
+  // tick skips instead of overlapping the previous one.
+  const tickInFlightRef = useRef(false);
   const startedAtMsRef = useRef(0);
   const wasLiveRef = useRef(false);
   const endedRef = useRef(false);
@@ -474,7 +484,7 @@ export function CallOverlay({
     }
   };
 
-  const applySignal = async (sig: { senderId: number; type: string; payload: string }) => {
+  const applySignal = async (sig: { id: number; senderId: number; type: string; payload: string }) => {
     if (sig.senderId === userId) return;
     const pc = pcRef.current;
     if (sig.type === "bye") {
@@ -494,14 +504,26 @@ export function CallOverlay({
       } catch { /* a bad segment never kills the call */ }
       return;
     }
-    if (!pc) return;
+    // B-1: no peer connection yet (camera permission or ICE servers
+    // still resolving). Queue the offer like ICE candidates are
+    // queued, instead of dropping it: the sync cursor already moved
+    // past it, so nothing would ever re-deliver it.
+    if (!pc) {
+      if (sig.type === "offer") pendingOfferRef.current = sig;
+      return;
+    }
     try {
       if (sig.type === "offer") {
+        // B-2: answer each offer id at most once — two overlapping
+        // ticks can deliver the same offer, and answering twice
+        // re-runs setRemoteDescription mid-call for nothing.
+        if (answeredOfferIdRef.current === sig.id) return;
         await pc.setRemoteDescription(JSON.parse(sig.payload) as RTCSessionDescriptionInit);
         remoteDescRef.current = true;
         await flushIce(pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
+        answeredOfferIdRef.current = sig.id;
         sendSignal("answer", JSON.stringify(answer));
       } else if (sig.type === "answer") {
         await pc.setRemoteDescription(JSON.parse(sig.payload) as RTCSessionDescriptionInit);
@@ -569,6 +591,12 @@ export function CallOverlay({
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
           sendSignal("offer", JSON.stringify(offer));
+        } else if (pendingOfferRef.current) {
+          // B-1: the offer arrived before this PC existed and was
+          // queued by applySignal — answer it now that we can.
+          const queued = pendingOfferRef.current;
+          pendingOfferRef.current = null;
+          await applySignal(queued);
         }
       } catch {
         if (!cancelled) {
@@ -592,6 +620,11 @@ export function CallOverlay({
     if (phase !== "connecting" && phase !== "live") return;
     let stopped = false;
     const tick = async () => {
+      // B-2: never overlap two sync ticks — a slow tick must finish
+      // (and move the cursor) before the next one reads it, or both
+      // ticks see the same offer and both answer it.
+      if (tickInFlightRef.current) return;
+      tickInFlightRef.current = true;
       try {
         const r = await api.callSync({ callId: session.callId, userId, afterSignalId: signalCursorRef.current });
         if (stopped || endedRef.current) return;
@@ -607,7 +640,9 @@ export function CallOverlay({
           teardownMedia();
           enterEnded(r.status === "missed" ? t("call.noAnswer") : r.status === "rejected" ? t("call.rejectedLabel") : t("call.peerLeft"));
         }
-      } catch { /* next tick retries */ }
+      } catch { /* next tick retries */ } finally {
+        tickInFlightRef.current = false;
+      }
     };
     void tick();
     const iv = window.setInterval(() => { void tick(); }, 1000);
