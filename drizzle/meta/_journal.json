@@ -1,314 +1,321 @@
 {
-    "version": "7",
-    "dialect": "sqlite",
-    "entries": [
-        {
-            "idx": 0,
-            "version": "6",
-            "when": 1796606785201,
-            "tag": "0001_initial",
-            "breakpoints": true
-        },
-        {
-            "idx": 1,
-            "version": "6",
-            "when": 1796606785201,
-            "tag": "0002_kyva_core_tables",
-            "breakpoints": true
-        },
-        {
-            "idx": 2,
-            "version": "6",
-            "when": 1796673533381,
-            "tag": "0003_prefs_live_booking_workspace_resolve_insights",
-            "breakpoints": true
-        },
-        {
-            "idx": 3,
-            "version": "6",
-            "when": 1796675589289,
-            "tag": "0004_commission_split_stripe_connect_security_events",
-            "breakpoints": true
-        },
-        {
-            "idx": 4,
-            "version": "6",
-            "when": 1796675948111,
-            "tag": "0005_abuse_events_rate_limiting",
-            "breakpoints": true
-        },
-        {
-            "idx": 5,
-            "version": "6",
-            "when": 1796677667261,
-            "tag": "0006_avatars_banners_vip_cedula_wallet_deposits",
-            "breakpoints": true
-        },
-        {
-            "idx": 6,
-            "version": "6",
-            "when": 1796678602405,
-            "tag": "0007_admin_password_setup_required",
-            "breakpoints": true
-        },
-        {
-            "idx": 7,
-            "version": "6",
-            "when": 1796680281395,
-            "tag": "0008_support_entries_sponsorships_collaborations_donations",
-            "breakpoints": true
-        },
-        {
-            "idx": 8,
-            "version": "6",
-            "when": 1796681101444,
-            "tag": "0009_refund_resolution_flow",
-            "breakpoints": true
-        },
-        {
-            "idx": 9,
-            "version": "6",
-            "when": 1796684635597,
-            "tag": "0010_provider_settlement_ledger",
-            "breakpoints": true
-        },
-        {
-            "idx": 10,
-            "version": "6",
-            "when": 1796686871970,
-            "tag": "0011_app_settings_google_oauth",
-            "breakpoints": true
-        },
-        {
-            "idx": 11,
-            "version": "6",
-            "when": 1796687118484,
-            "tag": "0012_admin_owner_only_lock_demo_accounts",
-            "breakpoints": true
-        },
-        {
-            "idx": 12,
-            "version": "6",
-            "when": 1796694022096,
-            "tag": "0013_chat_public_key_e2ee",
-            "breakpoints": true
-        },
-        {
-            "idx": 13,
-            "version": "6",
-            "when": 1796700117904,
-            "tag": "0014_tour_chat_media_key_backup",
-            "breakpoints": true
-        },
-        {
-            "idx": 14,
-            "version": "6",
-            "when": 1796701449962,
-            "tag": "0015_password_resets_support_assisted_recovery",
-            "breakpoints": true
-        },
-        {
-            "idx": 15,
-            "version": "6",
-            "when": 1796702741326,
-            "tag": "0016_escrow_skills_referrals_searches_recurring",
-            "breakpoints": true
-        },
-        {
-            "idx": 16,
-            "version": "6",
-            "when": 1796713821642,
-            "tag": "0017_success_stories_casos_de_exito",
-            "breakpoints": true
-        },
-        {
-            "idx": 17,
-            "version": "6",
-            "when": 1796713821642,
-            "tag": "0018_super_admin_ddadmin",
-            "breakpoints": true
-        },
-        {
-            "idx": 18,
-            "version": "6",
-            "when": 1796714825459,
-            "tag": "0019_contact_us_inbox_and_captcha_challenges",
-            "breakpoints": true
-        },
-        {
-            "idx": 19,
-            "version": "6",
-            "when": 1796717225608,
-            "tag": "0020_story_attached_pdf_document",
-            "breakpoints": true
-        },
-        {
-            "idx": 20,
-            "version": "6",
-            "when": 1796718376067,
-            "tag": "0021_review_photos_and_contract_service_link",
-            "breakpoints": true
-        },
-        {
-            "idx": 21,
-            "version": "6",
-            "when": 1796719459527,
-            "tag": "0022_mercado_pago_oxxo_payments_and_cfdi_invoicing",
-            "breakpoints": true
-        },
-        {
-            "idx": 22,
-            "version": "6",
-            "when": 1796720078500,
-            "tag": "0023_connect_calls_and_conferences",
-            "breakpoints": true
-        },
-        {
-            "idx": 23,
-            "version": "6",
-            "when": 1796747713598,
-            "tag": "0024_chat_voice_messages_audio_blob",
-            "breakpoints": true
-        },
-        {
-            "idx": 24,
-            "version": "6",
-            "when": 1796748964289,
-            "tag": "0025_contract_deliverables_and_delivery_date",
-            "breakpoints": true
-        },
-        {
-            "idx": 25,
-            "version": "6",
-            "when": 1796749463626,
-            "tag": "0026_push_subscriptions_pwa",
-            "breakpoints": true
-        },
-        {
-            "idx": 26,
-            "version": "6",
-            "when": 1796754057558,
-            "tag": "0027_hourly_contracts_time_tracking_weekly_logs",
-            "breakpoints": true
-        },
-        {
-            "idx": 27,
-            "version": "6",
-            "when": 1796755527439,
-            "tag": "0028_live_site_editor_super_admin_content_overrides",
-            "breakpoints": true
-        },
-        {
-            "idx": 28,
-            "version": "6",
-            "when": 1796757260400,
-            "tag": "0029_countries_office_location_subcategories_chat_location",
-            "breakpoints": true
-        },
-        {
-            "idx": 29,
-            "version": "6",
-            "when": 1796757260400,
-            "tag": "0030_booking_contract_link_and_reminder",
-            "breakpoints": true
-        },
-        {
-            "idx": 30,
-            "version": "6",
-            "when": 1796757260400,
-            "tag": "0031_provider_weekly_hours_and_booking_cancellation_fee",
-            "breakpoints": true
-        },
-        {
-            "idx": 31,
-            "version": "6",
-            "when": 1796758993956,
-            "tag": "0032_identity_and_payment_verification_antifraud",
-            "breakpoints": true
-        },
-        {
-            "idx": 32,
-            "version": "6",
-            "when": 1796769046132,
-            "tag": "0033_sessions_form_emails_admin_audit",
-            "breakpoints": true
-        },
-        {
-            "idx": 33,
-            "version": "6",
-            "when": 1796769046131,
-            "tag": "0034_deactivate_seeded_denisse_example_profile",
-            "breakpoints": true
-        },
-        {
-            "idx": 34,
-            "version": "6",
-            "when": 1796769046131,
-            "tag": "0035_dispute_prior_contract_status",
-            "breakpoints": true
-        },
-        {
-            "idx": 35,
-            "version": "6",
-            "when": 1796773219466,
-            "tag": "0036_suspension_appeals_lifetime_ban",
-            "breakpoints": true
-        },
-        {
-            "idx": 36,
-            "version": "6",
-            "when": 1796778000000,
-            "tag": "0037_dia_admin_activation_code",
-            "breakpoints": true
-        },
-        {
-            "idx": 37,
-            "version": "6",
-            "when": 1796778277000,
-            "tag": "0038_chat_message_chat_management",
-            "breakpoints": true
-        },
-        {
-            "idx": 38,
-            "version": "6",
-            "when": 1796781000000,
-            "tag": "0039_alerts_recommendations_presence_saves",
-            "breakpoints": true
-        },
-        {
-            "idx": 39,
-            "version": "6",
-            "when": 1796781000000,
-            "tag": "0040_refund_requests_super_admin",
-            "breakpoints": true
-        },
-        {
-            "idx": 40,
-            "version": "6",
-            "when": 1796783841656,
-            "tag": "0041_chat_documents",
-            "breakpoints": true
-        },
-        {
-            "idx": 41,
-            "version": "6",
-            "when": 1796788387326,
-            "tag": "0042_nda_signatures",
-            "breakpoints": true
-        },
-        {
-            "idx": 42,
-            "version": "6",
-            "when": 1796800000000,
-            "tag": "0043_request_attachments_proposal_pdf",
-            "breakpoints": true
-        },
-        {
-            "idx": 43,
-            "version": "6",
-            "when": 1796800000000,
-            "tag": "0044_service_soft_delete",
-            "breakpoints": true
-        }
-    ]
+ "version": "7",
+ "dialect": "sqlite",
+ "entries": [
+  {
+   "idx": 0,
+   "version": "6",
+   "when": 1796606785201,
+   "tag": "0001_initial",
+   "breakpoints": true
+  },
+  {
+   "idx": 1,
+   "version": "6",
+   "when": 1796606785201,
+   "tag": "0002_kyva_core_tables",
+   "breakpoints": true
+  },
+  {
+   "idx": 2,
+   "version": "6",
+   "when": 1796673533381,
+   "tag": "0003_prefs_live_booking_workspace_resolve_insights",
+   "breakpoints": true
+  },
+  {
+   "idx": 3,
+   "version": "6",
+   "when": 1796675589289,
+   "tag": "0004_commission_split_stripe_connect_security_events",
+   "breakpoints": true
+  },
+  {
+   "idx": 4,
+   "version": "6",
+   "when": 1796675948111,
+   "tag": "0005_abuse_events_rate_limiting",
+   "breakpoints": true
+  },
+  {
+   "idx": 5,
+   "version": "6",
+   "when": 1796677667261,
+   "tag": "0006_avatars_banners_vip_cedula_wallet_deposits",
+   "breakpoints": true
+  },
+  {
+   "idx": 6,
+   "version": "6",
+   "when": 1796678602405,
+   "tag": "0007_admin_password_setup_required",
+   "breakpoints": true
+  },
+  {
+   "idx": 7,
+   "version": "6",
+   "when": 1796680281395,
+   "tag": "0008_support_entries_sponsorships_collaborations_donations",
+   "breakpoints": true
+  },
+  {
+   "idx": 8,
+   "version": "6",
+   "when": 1796681101444,
+   "tag": "0009_refund_resolution_flow",
+   "breakpoints": true
+  },
+  {
+   "idx": 9,
+   "version": "6",
+   "when": 1796684635597,
+   "tag": "0010_provider_settlement_ledger",
+   "breakpoints": true
+  },
+  {
+   "idx": 10,
+   "version": "6",
+   "when": 1796686871970,
+   "tag": "0011_app_settings_google_oauth",
+   "breakpoints": true
+  },
+  {
+   "idx": 11,
+   "version": "6",
+   "when": 1796687118484,
+   "tag": "0012_admin_owner_only_lock_demo_accounts",
+   "breakpoints": true
+  },
+  {
+   "idx": 12,
+   "version": "6",
+   "when": 1796694022096,
+   "tag": "0013_chat_public_key_e2ee",
+   "breakpoints": true
+  },
+  {
+   "idx": 13,
+   "version": "6",
+   "when": 1796700117904,
+   "tag": "0014_tour_chat_media_key_backup",
+   "breakpoints": true
+  },
+  {
+   "idx": 14,
+   "version": "6",
+   "when": 1796701449962,
+   "tag": "0015_password_resets_support_assisted_recovery",
+   "breakpoints": true
+  },
+  {
+   "idx": 15,
+   "version": "6",
+   "when": 1796702741326,
+   "tag": "0016_escrow_skills_referrals_searches_recurring",
+   "breakpoints": true
+  },
+  {
+   "idx": 16,
+   "version": "6",
+   "when": 1796713821642,
+   "tag": "0017_success_stories_casos_de_exito",
+   "breakpoints": true
+  },
+  {
+   "idx": 17,
+   "version": "6",
+   "when": 1796713821642,
+   "tag": "0018_super_admin_ddadmin",
+   "breakpoints": true
+  },
+  {
+   "idx": 18,
+   "version": "6",
+   "when": 1796714825459,
+   "tag": "0019_contact_us_inbox_and_captcha_challenges",
+   "breakpoints": true
+  },
+  {
+   "idx": 19,
+   "version": "6",
+   "when": 1796717225608,
+   "tag": "0020_story_attached_pdf_document",
+   "breakpoints": true
+  },
+  {
+   "idx": 20,
+   "version": "6",
+   "when": 1796718376067,
+   "tag": "0021_review_photos_and_contract_service_link",
+   "breakpoints": true
+  },
+  {
+   "idx": 21,
+   "version": "6",
+   "when": 1796719459527,
+   "tag": "0022_mercado_pago_oxxo_payments_and_cfdi_invoicing",
+   "breakpoints": true
+  },
+  {
+   "idx": 22,
+   "version": "6",
+   "when": 1796720078500,
+   "tag": "0023_connect_calls_and_conferences",
+   "breakpoints": true
+  },
+  {
+   "idx": 23,
+   "version": "6",
+   "when": 1796747713598,
+   "tag": "0024_chat_voice_messages_audio_blob",
+   "breakpoints": true
+  },
+  {
+   "idx": 24,
+   "version": "6",
+   "when": 1796748964289,
+   "tag": "0025_contract_deliverables_and_delivery_date",
+   "breakpoints": true
+  },
+  {
+   "idx": 25,
+   "version": "6",
+   "when": 1796749463626,
+   "tag": "0026_push_subscriptions_pwa",
+   "breakpoints": true
+  },
+  {
+   "idx": 26,
+   "version": "6",
+   "when": 1796754057558,
+   "tag": "0027_hourly_contracts_time_tracking_weekly_logs",
+   "breakpoints": true
+  },
+  {
+   "idx": 27,
+   "version": "6",
+   "when": 1796755527439,
+   "tag": "0028_live_site_editor_super_admin_content_overrides",
+   "breakpoints": true
+  },
+  {
+   "idx": 28,
+   "version": "6",
+   "when": 1796757260400,
+   "tag": "0029_countries_office_location_subcategories_chat_location",
+   "breakpoints": true
+  },
+  {
+   "idx": 29,
+   "version": "6",
+   "when": 1796757260400,
+   "tag": "0030_booking_contract_link_and_reminder",
+   "breakpoints": true
+  },
+  {
+   "idx": 30,
+   "version": "6",
+   "when": 1796757260400,
+   "tag": "0031_provider_weekly_hours_and_booking_cancellation_fee",
+   "breakpoints": true
+  },
+  {
+   "idx": 31,
+   "version": "6",
+   "when": 1796758993956,
+   "tag": "0032_identity_and_payment_verification_antifraud",
+   "breakpoints": true
+  },
+  {
+   "idx": 32,
+   "version": "6",
+   "when": 1796769046132,
+   "tag": "0033_sessions_form_emails_admin_audit",
+   "breakpoints": true
+  },
+  {
+   "idx": 33,
+   "version": "6",
+   "when": 1796769046131,
+   "tag": "0034_deactivate_seeded_denisse_example_profile",
+   "breakpoints": true
+  },
+  {
+   "idx": 34,
+   "version": "6",
+   "when": 1796769046131,
+   "tag": "0035_dispute_prior_contract_status",
+   "breakpoints": true
+  },
+  {
+   "idx": 35,
+   "version": "6",
+   "when": 1796773219466,
+   "tag": "0036_suspension_appeals_lifetime_ban",
+   "breakpoints": true
+  },
+  {
+   "idx": 36,
+   "version": "6",
+   "when": 1796778000000,
+   "tag": "0037_dia_admin_activation_code",
+   "breakpoints": true
+  },
+  {
+   "idx": 37,
+   "version": "6",
+   "when": 1796778277000,
+   "tag": "0038_chat_message_chat_management",
+   "breakpoints": true
+  },
+  {
+   "idx": 38,
+   "version": "6",
+   "when": 1796781000000,
+   "tag": "0039_alerts_recommendations_presence_saves",
+   "breakpoints": true
+  },
+  {
+   "idx": 39,
+   "version": "6",
+   "when": 1796781000000,
+   "tag": "0040_refund_requests_super_admin",
+   "breakpoints": true
+  },
+  {
+   "idx": 40,
+   "version": "6",
+   "when": 1796783841656,
+   "tag": "0041_chat_documents",
+   "breakpoints": true
+  },
+  {
+   "idx": 41,
+   "version": "6",
+   "when": 1796788387326,
+   "tag": "0042_nda_signatures",
+   "breakpoints": true
+  },
+  {
+   "idx": 42,
+   "version": "6",
+   "when": 1796800000000,
+   "tag": "0043_request_attachments_proposal_pdf",
+   "breakpoints": true
+  },
+  {
+   "idx": 43,
+   "version": "6",
+   "when": 1796800000000,
+   "tag": "0044_service_soft_delete",
+   "breakpoints": true
+  },
+  {
+   "idx": 44,
+   "version": "6",
+   "when": 1796832932157,
+   "tag": "0045_user_emails_transparency",
+   "breakpoints": true
+  }
+ ]
 }

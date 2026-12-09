@@ -5667,6 +5667,18 @@ export function Membership({ shell }: { shell: Shell }) {
   const qc = useQueryClient();
   const payments = useQuery({ queryKey: ["myPayments", userId], queryFn: () => api.myPayments({ userId }) });
   const [notice, setNotice] = useState("");
+  // Membership expiry reminders: opening Mi membresía fires the
+  // reminder sweep, so a membership ending within 7 days (or already
+  // expired) warns the user in-app + by email exactly once per period
+  // — the server dedups on the email row, so re-opening the page
+  // never double-sends.
+  const subReminders = useMutation({
+    mutationFn: async () => await api.runSubscriptionReminders({ userId }),
+  });
+  useEffect(() => {
+    subReminders.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const cancel = useMutation({
     mutationFn: async (subscriptionId: number) => await api.cancelSubscription({ userId, subscriptionId }),
     onSuccess: () => { setNotice("Membresía cancelada. Seguirá activa hasta el fin del periodo pagado."); qc.invalidateQueries(); },
@@ -8196,6 +8208,139 @@ function AdminFormEmailsPanel({ adminId }: { adminId: number }) {
   );
 }
 
+// ---------------- KYVA ADMIN · transparency emails to users ----------------
+// Same pattern as the form-emails panel above: every event that
+// notifies a user in-app also emails them, and each email lands here
+// with its delivery state so KYVA ADMIN can re-send the queued or
+// failed ones (e.g. after verifying a domain in Resend, when the
+// user copies finally become deliverable).
+
+const USER_EMAIL_KIND_LABELS: Record<string, string> = {
+  proposal: "Propuesta",
+  contract: "Contratación",
+  payment: "Pago",
+  subscription: "Membresía",
+  subscription_expiry_7d: "Membresía por vencer",
+  subscription_expired: "Membresía vencida",
+  booking: "Cita",
+  booking_reminder: "Recordatorio de cita",
+  verification: "Verificación",
+  dispute: "Disputa (KYVA RESOLVE)",
+  review: "Reseña",
+  review_response: "Respuesta a reseña",
+  invoice: "Factura (CFDI)",
+  workspace: "Espacio de trabajo",
+  referral: "Referido",
+  search_alert: "Alerta de búsqueda",
+  security: "Seguridad",
+  account: "Cuenta",
+  suspension: "Suspensión",
+  appeal: "Apelación",
+  ban_appeal_resolved: "Apelación de veto",
+  chat_unread: "Mensajes sin leer",
+  request_published: "Solicitud publicada",
+  request_match: "Nueva solicitud",
+  report_received: "Reporte recibido",
+  report_resolved: "Reporte resuelto",
+  contact_confirmation: "Confirmación de contacto",
+  support_confirmation: "Patrocinio / colaboración / donación",
+  recommendation: "Recomendación",
+  story_tag: "Etiqueta en caso de éxito",
+  conference: "Llamada",
+  moderation: "Caso de éxito",
+};
+
+function AdminUserEmailsPanel({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const inbox = useQuery({ queryKey: ["adminUserEmails", adminId], queryFn: () => api.adminListUserEmails({ adminId }) });
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  const retry = useMutation({
+    mutationFn: async () => await api.adminRetryUserEmails({ adminId }),
+    onSuccess: (r) => {
+      setMsg(`Reenvío terminado: ${r.sent} de ${r.attempted} correos pendientes llegaron.`);
+      setErr("");
+      qc.invalidateQueries({ queryKey: ["adminUserEmails", adminId] });
+    },
+    onError: (e) => {
+      setErr(e instanceof Error ? e.message : "No se pudo reenviar.");
+      setMsg("");
+    },
+  });
+  const d = inbox.data;
+  const pendingCount = d ? d.totals.queued + d.totals.failed : 0;
+  const statusChip = (s: string) =>
+    s === "sent"
+      ? { label: "Enviado", cls: "bg-[var(--green-soft)] text-[var(--green)]" }
+      : s === "failed"
+        ? { label: "Fallido", cls: "bg-[var(--red-soft)] text-[var(--red)]" }
+        : { label: "En cola", cls: "bg-[var(--amber-soft)] text-[var(--amber)]" };
+  return (
+    <section aria-labelledby="adm-useremails-h" className="mt-9 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 id="adm-useremails-h" className="flex items-center gap-2 text-xl font-extrabold text-[var(--text)]">
+        <Mail size={20} className="text-[var(--accent)]" aria-hidden="true" /> Correos a usuarios: avisos de transparencia
+      </h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+        Cada evento que avisa a un usuario dentro de la app (propuesta, contratación, pago, membresía, cita, verificación, disputa, reseña…) también le escribe un correo con el mismo texto en lenguaje sencillo. Cada correo tiene su propio estado: con el remitente gratuito de Resend solo llega al correo del titular de la cuenta hasta que se verifique un dominio — eso no es un error, es el límite del plan gratuito, y se reenvía desde aquí cuando el dominio esté verificado. Un correo fallido nunca rompe la acción que lo originó.
+      </p>
+      {d && (
+        <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {([
+            [String(d.totals.total), "Correos registrados"],
+            [String(d.totals.sent), "Enviados"],
+            [String(d.totals.queued), "En cola"],
+            [String(d.totals.failed), "Fallidos"],
+          ] as Array<[string, string]>).map(([v, label]) => (
+            <div key={label} className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+              <p className="text-2xl font-extrabold text-[var(--text)]">{v}</p>
+              <p className="text-xs font-bold text-[var(--dim)]">{label}</p>
+            </div>
+          ))}
+        </div>
+      )}
+      {msg && <p className="mt-3 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-xs font-bold text-[var(--green)]" role="status">{msg}</p>}
+      {err && <p className="mt-3 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-xs font-bold text-[var(--red)]" role="alert">{err}</p>}
+      {d && pendingCount > 0 && (
+        <button
+          type="button"
+          disabled={retry.isPending}
+          onClick={() => retry.mutate()}
+          className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+        >
+          Reintentar {pendingCount} correo{pendingCount === 1 ? "" : "s"} en cola o fallidos
+        </button>
+      )}
+      {inbox.isPending ? (
+        <p className="mt-4 text-sm text-[var(--dim)]">Cargando correos…</p>
+      ) : inbox.error || !d ? (
+        <p className="mt-4 text-sm text-[var(--dim)]">No se pudieron cargar los correos. Inténtalo de nuevo.</p>
+      ) : d.rows.length === 0 ? (
+        <p className="mt-4 text-sm text-[var(--dim)]">Todavía no hay correos a usuarios: aparecerán aquí cuando la plataforma avise a alguien por correo.</p>
+      ) : (
+        <ul className="mt-4 divide-y divide-[var(--border)]">
+          {d.rows.map((row) => {
+            const chip = statusChip(row.status);
+            return (
+              <li key={row.id} className="flex flex-wrap items-center gap-3 py-3 text-sm">
+                <span className={`rounded-full px-2.5 py-1 text-[11px] font-extrabold ${chip.cls}`}>{chip.label}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-bold text-[var(--text)]">{USER_EMAIL_KIND_LABELS[row.kind] ?? row.kind}</span>
+                  <span className="text-[var(--dim)]"> — {row.subject}</span>
+                  <span className="block truncate text-xs text-[var(--faint)]">
+                    Para: {row.recipientEmail || "sin correo registrado"}{row.userId > 0 ? ` · usuario #${row.userId}` : " · sin cuenta"} · {row.attempts} intento{row.attempts === 1 ? "" : "s"}
+                    {row.error ? ` · ${row.error}` : ""}
+                  </span>
+                </span>
+                <span className="text-xs font-semibold text-[var(--faint)]">{fmtDateTime(row.createdAt)}</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 // ---------------- KYVA ADMIN · password recovery queue ----------------
 // Backup queue for "¿Se te olvidó la contraseña?". With automatic
 // email (Resend panel above) the code is emailed by the server and the
@@ -8845,6 +8990,7 @@ export function Admin({ shell }: { shell: Shell }) {
       <AdminContactPanel adminId={adminId} />
 
       <AdminFormEmailsPanel adminId={adminId} />
+      <AdminUserEmailsPanel adminId={adminId} />
 
       <AdminMpPacPanel adminId={adminId} />
 

@@ -1787,6 +1787,46 @@ export const formSubmissionEmails = sqliteTable("form_submission_emails", {
   updatedAt: ts("updated_at"),
 });
 
+// ---------- Transparency emails to users (KYVA 2026-12-09) ----------
+// Every event that already notifies a user in-app (proposal, contract,
+// payment, subscription, booking, verification, dispute, review, ...)
+// ALSO writes one row here and sends the same news by email through
+// Resend — the same plain-language text, so a user who never opens
+// the app still knows what happened, with amounts, dates, folios and
+// what comes next. The row is written FIRST (status "queued") and the
+// send updates it to sent/failed, so a failed send never loses the
+// notice and KYVA ADMIN can re-send it from the admin panel.
+// userId 0 = an unregistered recipient (ban-appeal decision goes to
+// the email the appellant typed in the public form; the Contáctanos
+// confirmation goes to the visitor's email). Password-recovery codes
+// are NEVER recorded here: they go only to the account holder's own
+// email through their own flow.
+export const userEmails = sqliteTable("user_emails", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // The user the email is about (0 = unregistered recipient, see above).
+  userId: integer("user_id").notNull().default(0),
+  // Machine key of the event: proposal | contract | payment |
+  // subscription | subscription_expiry_7d | subscription_expired |
+  // booking | booking_reminder | verification | dispute | review |
+  // review_response | invoice | workspace | referral | security |
+  // account | suspension | appeal | ban_appeal_resolved |
+  // chat_unread | request_published | report_resolved |
+  // contact_confirmation | support_confirmation | nda | skill_test.
+  kind: text("kind").notNull(),
+  sourceId: integer("source_id").notNull().default(0), // id of the row the event is about (contract, proposal, booking, subscription, ...)
+  recipientEmail: text("recipient_email").notNull().default(""),
+  subject: text("subject").notNull().default(""),
+  bodyText: text("body_text").notNull().default(""),
+  replyTo: text("reply_to").notNull().default(""),
+  status: text("status", { enum: ["sent", "queued", "failed"] })
+    .notNull()
+    .default("queued"),
+  error: text("error").notNull().default(""),
+  attempts: integer("attempts").notNull().default(0),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
 // ---------- Admin audit log (/ddadmin) ----------
 // Every administrative action, recorded server-side at the moment it
 // happens, with who did it, what they did, when, and on which

@@ -186,7 +186,11 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0044_service_soft_delete.sql",
     "sha256": "e79cedb45fe2133a1f1540e546bc788b7b2a6616981f52721c15de125e94d292"
+  },
+  {
+    "name": "0045_user_emails_transparency.sql",
+    "sha256": "36c1293ba969a9b94d714e5a3289cfe24359167fc3501b2a3b06a626ccc71db2"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 44;
+export const EXPECTED_MIGRATION_COUNT: number = 45;

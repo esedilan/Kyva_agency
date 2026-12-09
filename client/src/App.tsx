@@ -561,6 +561,18 @@ export function App() {
     ensureChatKeys(user.id).catch(() => { /* retried on chat open */ });
   }, [user]);
 
+  // Membership expiry reminders: once per sign-in, fire the reminder
+  // sweep (in-app + email, deduped server-side per subscription, so
+  // it never double-sends). A membership ending within 7 days — or
+  // already expired — warns the user even if they never open
+  // Mi membresía.
+  const subRemindersFor = useRef(0);
+  useEffect(() => {
+    if (!user || subRemindersFor.current === user.id) return;
+    subRemindersFor.current = user.id;
+    api.runSubscriptionReminders({ userId: user.id }).catch(() => { /* reminders only */ });
+  }, [user]);
+
   // Real presence: while signed in, stamp lastSeenAt every 45 s so
   // chats show "En línea" only for people actually active. The 120 s
   // window on the server tolerates a missed beat.

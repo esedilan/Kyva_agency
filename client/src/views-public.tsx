@@ -4382,8 +4382,8 @@ export function Login({ shell }: { shell: Shell }) {
         onSubmit={(e) => { e.preventDefault(); if (email.trim() && password) login.mutate({ email, password }); else setError(t("auth.fillError")); }}
       >
         <div>
-          <label htmlFor="login-email" className="text-sm font-bold text-[var(--text)]">{t("auth.email")}</label>
-          <input id="login-email" {...FIELDS.login.email} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+          <label htmlFor="login-email" className="text-sm font-bold text-[var(--text)]">{t("auth.emailOrUsername")}</label>
+          <input id="login-email" {...FIELDS.login.email} type="text" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
         </div>
         <div>
           <label htmlFor="login-pass" className="text-sm font-bold text-[var(--text)]">{t("auth.password")}</label>
@@ -4864,8 +4864,8 @@ export function AdminLogin({ shell }: { shell: Shell }) {
           onSubmit={(e) => { e.preventDefault(); setError(""); signIn.mutate(); }}
         >
           <div>
-            <label htmlFor="admin-username" className={labelCls}>{t("adminlogin.username")}</label>
-            <input id="admin-username" {...FIELDS.adminLogin.username} autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} className={inputCls} />
+            <label htmlFor="admin-username" className={labelCls}>{t("auth.emailOrUsername")}</label>
+            <input id="admin-username" {...FIELDS.adminLogin.username} type="text" autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} className={inputCls} />
           </div>
           <div>
             <label htmlFor="admin-password" className={labelCls}>{t("auth.password")}</label>
@@ -4958,8 +4958,8 @@ export function SuperAdminLogin({ shell }: { shell: Shell }) {
           onSubmit={(e) => { e.preventDefault(); setError(""); signIn.mutate(); }}
         >
           <div>
-            <label htmlFor="super-username" className={labelCls}>{t("superlogin.username")}</label>
-            <input id="super-username" {...FIELDS.superAdminLogin.username} autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} className={inputCls} />
+            <label htmlFor="super-username" className={labelCls}>{t("auth.emailOrUsername")}</label>
+            <input id="super-username" {...FIELDS.superAdminLogin.username} type="text" autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} className={inputCls} />
           </div>
           <div>
             <label htmlFor="super-password" className={labelCls}>{t("auth.password")}</label>
