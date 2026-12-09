@@ -5216,6 +5216,109 @@ async function invoiceShape(db: Db, inv: InvoiceRow) {
 
 // ---------- actions ----------
 
+// ---------- NDA (acuerdo de confidencialidad, migración 0042) ----------
+//
+// Hasta la Wave 1 el NDA era solo una línea de texto opcional en el
+// alcance (include_nda): nadie firmaba nada. Desde aquí TODO contrato
+// nuevo nace con NDA obligatorio (contracts.nda_required = 1) y ambas
+// partes lo firman desde el detalle del contrato. La versión del
+// acuerdo que cada parte acepta queda registrada en su firma, así
+// que si el texto cambia mañana, lo ya firmado sigue apuntando a la
+// versión que se aceptó.
+//
+// El texto es deliberadamente un acuerdo estándar entre las partes:
+// no cita leyes ni artículos, no promete inmunidad legal absoluta
+// y dice expresamente que cada parte puede consultar a un abogado.
+const NDA_VERSION = "2026-12-09-v1";
+const NDA_AGREEMENT_ES: string[] = [
+  "ACUERDO DE CONFIDENCIALIDAD (NDA)",
+  "1. Qué es información confidencial. Toda información no pública que una parte comparta con la otra para realizar este proyecto: ideas, planes de negocio, estrategias, precios y presupuestos, datos de clientes o usuarios, código, diseños, documentos, contraseñas y accesos, grabaciones y cualquier material marcado como confidencial o que por su naturaleza deba tratarse como tal.",
+  "2. Obligaciones de cada parte. Cada parte se obliga a: (a) no divulgar la información confidencial de la otra parte a ninguna persona ajena al proyecto; (b) no usarla para ningún fin distinto a realizar el proyecto contratado; (c) protegerla con al menos el mismo cuidado con el que protege su propia información confidencial; y (d) limitar el acceso a ella solo a las personas que realmente la necesiten para el proyecto y que estén sujetas a una obligación equivalente de confidencialidad.",
+  "3. Exclusiones. No es información confidencial la que: (a) ya era pública sin culpa de la parte que la recibió; (b) la parte receptora ya conocía antes de recibirla, sin obligación de confidencialidad; (c) la parte receptora recibe lícitamente de un tercero sin obligación de confidencialidad; o (d) debe divulgarse por orden de una autoridad competente, en cuyo caso la parte avisará a la otra con la mayor antelación posible y solo divulgará lo estrictamente requerido.",
+  "4. Duración. Este acuerdo aplica durante todo el proyecto y durante 2 años después de que el proyecto termine, por cualquier motivo. Terminar el proyecto no extingue la obligación de confidencialidad sobre lo ya compartido.",
+  "5. Propiedad y devolución. La información confidencial sigue siendo propiedad de la parte que la compartió. Al terminar el proyecto, o cuando la otra parte lo pida, cada parte devolverá o eliminará la información confidencial recibida y sus copias, salvo lo que deba conservarse por obligación legal o como comprobante de la contratación en KYVA.",
+  "6. Consecuencias del incumplimiento. Si una parte incumple este acuerdo, la parte afectada podrá reclamar los daños y perjuicios que correspondan conforme a la ley aplicable. Nada en este acuerdo impide a la parte afectada acudir a las vías legales que le correspondan. KYVA no es parte de este acuerdo entre cliente y profesional: KYVA solo registra las firmas y guarda el documento firmado.",
+  "7. Nota importante. Este es un acuerdo estándar entre las partes del proyecto, no es asesoría legal y no garantiza inmunidad legal absoluta ni un resultado concreto ante un juez o autoridad. Si tu proyecto maneja información especialmente sensible, consulta a un abogado antes de compartirla.",
+];
+const NDA_AGREEMENT_EN: string[] = [
+  "NON-DISCLOSURE AGREEMENT (NDA)",
+  "1. What confidential information is. All non-public information that one party shares with the other to carry out this project: ideas, business plans, strategies, prices and budgets, client or user data, code, designs, documents, passwords and credentials, recordings, and any material marked as confidential or that by its nature should be treated as such.",
+  "2. Obligations of each party. Each party agrees to: (a) not disclose the other party's confidential information to anyone outside the project; (b) not use it for any purpose other than carrying out the contracted project; (c) protect it with at least the same care it uses for its own confidential information; and (d) limit access to it to only those people who genuinely need it for the project and who are bound by an equivalent duty of confidentiality.",
+  "3. Exclusions. Information is not confidential when it: (a) was already public through no fault of the receiving party; (b) was already known to the receiving party before receipt, without a duty of confidentiality; (c) is lawfully received by the receiving party from a third party without a duty of confidentiality; or (d) must be disclosed by order of a competent authority, in which case the party will notify the other as early as possible and disclose only what is strictly required.",
+  "4. Duration. This agreement applies for the whole project and for 2 years after the project ends, for any reason. Ending the project does not extinguish the duty of confidentiality over what was already shared.",
+  "5. Ownership and return. Confidential information remains the property of the party that shared it. When the project ends, or when the other party asks, each party will return or delete the confidential information received and its copies, except what must be kept because of a legal obligation or as proof of the engagement on KYVA.",
+  "6. Consequences of breach. If a party breaches this agreement, the affected party may claim the damages that apply under applicable law. Nothing in this agreement prevents the affected party from using the legal remedies available to it. KYVA is not a party to this agreement between client and professional: KYVA only records the signatures and stores the signed document.",
+  "7. Important note. This is a standard agreement between the parties to the project; it is not legal advice and does not guarantee absolute legal immunity or any specific outcome before a court or authority. If your project involves especially sensitive information, consult a lawyer before sharing it.",
+];
+type NdaStatus = "not_applicable" | "pending" | "partial" | "signed";
+type NdaSignatureRow = typeof schema.ndaSignatures.$inferSelect;
+function ndaStatusOf(ndaRequired: boolean, sigs: NdaSignatureRow[]): NdaStatus {
+  if (!ndaRequired) return "not_applicable";
+  if (sigs.length >= 2) return "signed";
+  if (sigs.length === 1) return "partial";
+  return "pending";
+}
+// Firmas de varios contratos en una sola consulta, para que
+// listContracts no haga una consulta por contrato.
+async function ndaSignaturesByContract(db: Db, contractIds: number[]): Promise<Map<number, NdaSignatureRow[]>> {
+  const out = new Map<number, NdaSignatureRow[]>();
+  if (contractIds.length === 0) return out;
+  const rows = await db.select().from(schema.ndaSignatures).where(inArray(schema.ndaSignatures.contractId, contractIds)).orderBy(schema.ndaSignatures.signedAt);
+  for (const r of rows) {
+    const list = out.get(r.contractId) ?? [];
+    list.push(r);
+    out.set(r.contractId, list);
+  }
+  return out;
+}
+// Documento firmado, byte-consistente: el servidor genera el mismo
+// HTML a partir de los datos guardados (acuerdo + firmas + fechas),
+// y el cliente descarga exactamente esa cadena, sin reescribirla.
+function buildNdaDocumentHtml(args: {
+  contract: typeof schema.contracts.$inferSelect;
+  clientName: string;
+  professionalName: string;
+  signatures: NdaSignatureRow[];
+}): string {
+  const { contract, clientName, professionalName, signatures } = args;
+  const byRole = new Map(signatures.map((s) => [s.role, s]));
+  const clientSig = byRole.get("client");
+  const proSig = byRole.get("professional");
+  const fmt = (d: Date | null | undefined) => (d ? new Date(d).toISOString() : "");
+  const sigBlock = (label: string, name: string, sig: NdaSignatureRow | undefined) =>
+    sig
+      ? `<p><strong>${label}:</strong> ${escapeHtmlText(sig.legalName)}<br/>Firmado el ${escapeHtmlText(fmt(sig.signedAt))} (UTC) · Versión del acuerdo: ${escapeHtmlText(sig.agreementVersion)}</p>`
+      : `<p><strong>${label}:</strong> ${escapeHtmlText(name)}<br/>PENDIENTE DE FIRMA</p>`;
+  const sections = (lines: string[]) =>
+    lines.map((l, i) => (i === 0 ? `<h2>${escapeHtmlText(l)}</h2>` : `<p>${escapeHtmlText(l)}</p>`)).join("\n");
+  return [
+    "<!DOCTYPE html>",
+    "<html lang=\"es\"><head><meta charset=\"utf-8\"/>",
+    `<title>NDA — ${escapeHtmlText(contract.title)} — KYVA AGENCY</title>`,
+    "<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:32px auto;padding:0 20px;color:#111;line-height:1.6}h1{font-size:22px}h2{font-size:17px;margin-top:28px}hr{margin:28px 0}</style>",
+    "</head><body>",
+    "<h1>Acuerdo de confidencialidad (NDA) — KYVA AGENCY</h1>",
+    `<p><strong>Proyecto:</strong> ${escapeHtmlText(contract.title)}<br/>`,
+    `<strong>Contrato KYVA n.º:</strong> ${contract.id}<br/>`,
+    `<strong>Cliente:</strong> ${escapeHtmlText(clientName)}<br/>`,
+    `<strong>Profesional:</strong> ${escapeHtmlText(professionalName)}<br/>`,
+    `<strong>Importe:</strong> ${moneyFmt(contract.amount)} MXN · <strong>Versión del acuerdo:</strong> ${NDA_VERSION}</p>`,
+    sections(NDA_AGREEMENT_ES),
+    "<hr/>",
+    "<h2>Firmas</h2>",
+    sigBlock("Cliente", clientName, clientSig),
+    sigBlock("Profesional", professionalName, proSig),
+    "<hr/>",
+    sections(NDA_AGREEMENT_EN),
+    "<hr/>",
+    "<h2>Signatures</h2>",
+    sigBlock("Client", clientName, clientSig),
+    sigBlock("Professional", professionalName, proSig),
+    "<p>Documento generado por KYVA AGENCY a partir de las firmas registradas en el servidor.</p>",
+    "</body></html>",
+  ].join("\n");
+}
+
 export const Actions = {
   bootstrap: defineAction({
     description: "Loads KYVA's home data: categories with counts, featured professionals, latest open requests and popular services.",
@@ -7328,6 +7431,9 @@ export const Actions = {
           status: "pending_payment",
           includeNda: args.includeNda,
           ipTransfer: args.ipTransfer,
+          // NDA con firma de ambas partes (migración 0042): todo
+          // contrato nuevo lo exige, sin excepción por tipo.
+          ndaRequired: true,
         })
         .returning({ id: schema.contracts.id });
       const [conv] = await db
@@ -7406,6 +7512,9 @@ export const Actions = {
           status: isHourly ? "in_progress" : "pending_payment",
           includeNda: args.includeNda,
           ipTransfer: args.ipTransfer,
+          // NDA con firma de ambas partes (migración 0042): todo
+          // contrato nuevo lo exige, sin excepción por tipo.
+          ndaRequired: true,
         })
         .returning({ id: schema.contracts.id });
       const [conv] = await db
@@ -8188,6 +8297,9 @@ export const Actions = {
           deliveryDate,
           amount: args.amount,
           status: "pending_payment",
+          // NDA con firma de ambas partes (migración 0042): todo
+          // contrato nuevo lo exige, sin excepción por tipo.
+          ndaRequired: true,
         })
         .returning({ id: schema.contracts.id });
       const payload = JSON.stringify({
@@ -8329,6 +8441,11 @@ export const Actions = {
           deliveredAt: z.string(),
           includeNda: z.boolean(),
           ipTransfer: z.boolean(),
+          // NDA con firma (migración 0042): si el contrato lo exige
+          // y en qué punto están las firmas (not_applicable en
+          // contratos anteriores al NDA; pending / partial / signed).
+          ndaRequired: z.boolean(),
+          ndaStatus: z.string(),
           recurringPlanId: z.number(),
           referralDiscountMxn: z.number(),
           // Real refund state: the latest request row (pending /
@@ -8354,6 +8471,8 @@ export const Actions = {
         .from(schema.contracts)
         .where(or(eq(schema.contracts.clientId, args.userId), eq(schema.contracts.professionalId, args.userId)))
         .orderBy(desc(schema.contracts.id));
+      // Firmas NDA de todos estos contratos en una sola consulta.
+      const ndaByContract = await ndaSignaturesByContract(db, rows.map((c) => c.id));
       const out = [];
       for (const c of rows) {
         const client = await db.select().from(schema.users).where(eq(schema.users.id, c.clientId)).limit(1);
@@ -8401,6 +8520,8 @@ export const Actions = {
           deliveredAt: c.deliveredAt ? c.deliveredAt.toISOString() : "",
           includeNda: c.includeNda,
           ipTransfer: c.ipTransfer,
+          ndaRequired: c.ndaRequired,
+          ndaStatus: ndaStatusOf(c.ndaRequired, ndaByContract.get(c.id) ?? []),
           recurringPlanId: c.recurringPlanId ?? 0,
           referralDiscountMxn: pay[0]?.referralDiscountMxn ?? 0,
           refundStatus: reqRow[0]?.status ?? "",
@@ -8415,6 +8536,105 @@ export const Actions = {
         });
       }
       return { contracts: out };
+    },
+  }),
+
+  signNda: defineAction({
+    description: "Signs the contract's confidentiality agreement (NDA) as the caller themself. The server derives the signer's role (client / professional) from the contract — the client never sends a role, so one party cannot sign for the other — and rejects a second signature from the same party. The legal name, the server time and the agreement version are recorded.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      contractId: z.number().int().positive(),
+      legalName: z.string().trim().min(3).max(120),
+      accepted: z.boolean(),
+    }),
+    response: z.object({ ok: z.boolean(), role: z.string(), status: z.string(), signedAt: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      if (!args.accepted) throw new Error("Para firmar debes aceptar el acuerdo de confidencialidad.");
+      const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1);
+      const c = rows[0];
+      if (!c) throw new Error("Contratación no encontrada.");
+      // El rol lo decide el SERVIDOR a partir del contrato: lo que el
+      // cliente envíe no puede convertirlo en la otra parte.
+      const role = c.clientId === args.userId ? "client" : c.professionalId === args.userId ? "professional" : null;
+      if (!role) throw new Error("Solo el cliente y el profesional de esta contratación pueden firmar su acuerdo de confidencialidad.");
+      if (!c.ndaRequired) throw new Error("Esta contratación es anterior al acuerdo de confidencialidad de KYVA y no tiene NDA que firmar.");
+      const existing = await db
+        .select()
+        .from(schema.ndaSignatures)
+        .where(and(eq(schema.ndaSignatures.contractId, c.id), eq(schema.ndaSignatures.userId, args.userId)))
+        .limit(1);
+      if (existing.length > 0) throw new Error("Ya firmaste este acuerdo de confidencialidad.");
+      const now = new Date();
+      await db.insert(schema.ndaSignatures).values({
+        contractId: c.id,
+        userId: args.userId,
+        role,
+        legalName: args.legalName,
+        agreementVersion: NDA_VERSION,
+        signedAt: now,
+      });
+      const all = await db.select().from(schema.ndaSignatures).where(eq(schema.ndaSignatures.contractId, c.id));
+      const status = ndaStatusOf(true, all);
+      const otherId = role === "client" ? c.professionalId : c.clientId;
+      const signerName = args.legalName;
+      await notify(
+        db,
+        otherId,
+        "contract",
+        status === "signed"
+          ? `${signerName} firmó el acuerdo de confidencialidad (NDA) de “${c.title}”: ya lo firmaron ambas partes. Puedes consultarlo y descargarlo en el detalle de la contratación.`
+          : `${signerName} firmó el acuerdo de confidencialidad (NDA) de “${c.title}”: falta tu firma en el detalle de la contratación.`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true, role, status, signedAt: now.toISOString() };
+    },
+  }),
+
+  getNda: defineAction({
+    description: "Reads one contract's confidentiality agreement (NDA) for its two parties: the bilingual agreement text, the signature state (not_applicable / pending / partial / signed), every recorded signature with its legal name and server timestamp, and the signed document HTML the client downloads byte for byte as generated here.",
+    request: z.object({ userId: z.number().int().positive(), contractId: z.number().int().positive() }),
+    response: z.object({
+      contractId: z.number(),
+      title: z.string(),
+      amount: z.number(),
+      clientName: z.string(),
+      professionalName: z.string(),
+      ndaRequired: z.boolean(),
+      status: z.string(),
+      version: z.string(),
+      agreementEs: z.array(z.string()),
+      agreementEn: z.array(z.string()),
+      signatures: z.array(z.object({ role: z.string(), legalName: z.string(), signedAt: z.string(), version: z.string() })),
+      documentHtml: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1);
+      const c = rows[0];
+      if (!c || (c.clientId !== args.userId && c.professionalId !== args.userId)) throw new Error("Contratación no encontrada.");
+      const client = await db.select().from(schema.users).where(eq(schema.users.id, c.clientId)).limit(1);
+      const pro = await db.select().from(schema.users).where(eq(schema.users.id, c.professionalId)).limit(1);
+      const sigs = await db
+        .select()
+        .from(schema.ndaSignatures)
+        .where(eq(schema.ndaSignatures.contractId, c.id))
+        .orderBy(schema.ndaSignatures.signedAt);
+      return {
+        contractId: c.id,
+        title: c.title,
+        amount: c.amount,
+        clientName: client[0]?.name ?? "",
+        professionalName: pro[0]?.name ?? "",
+        ndaRequired: c.ndaRequired,
+        status: ndaStatusOf(c.ndaRequired, sigs),
+        version: NDA_VERSION,
+        agreementEs: NDA_AGREEMENT_ES,
+        agreementEn: NDA_AGREEMENT_EN,
+        signatures: sigs.map((s) => ({ role: s.role, legalName: s.legalName, signedAt: s.signedAt.toISOString(), version: s.agreementVersion })),
+        documentHtml: buildNdaDocumentHtml({ contract: c, clientName: client[0]?.name ?? "", professionalName: pro[0]?.name ?? "", signatures: sigs }),
+      };
     },
   }),
 
@@ -8701,6 +8921,9 @@ export const Actions = {
           billingType: "hourly",
           hourlyRateMxn: args.hourlyRateMxn,
           status: "in_progress",
+          // NDA con firma de ambas partes (migración 0042): todo
+          // contrato nuevo lo exige, sin excepción por tipo.
+          ndaRequired: true,
         })
         .returning({ id: schema.contracts.id });
       const [conv] = await db
@@ -14944,6 +15167,9 @@ export const Actions = {
             status: "pending_payment",
             includeNda: args.includeNda,
             ipTransfer: args.ipTransfer,
+            // NDA con firma de ambas partes (migración 0042): todo
+            // contrato nuevo lo exige, sin excepción por tipo.
+            ndaRequired: true,
             recurringPlanId: planId!,
           })
           .returning({ id: schema.contracts.id });
@@ -15012,6 +15238,9 @@ export const Actions = {
               scope: plan.detail,
               amount: plan.amountMxn,
               status: "pending_payment",
+              // NDA con firma de ambas partes (migración 0042): cada
+              // cobro mensual es un contrato nuevo y lo exige igual.
+              ndaRequired: true,
               recurringPlanId: plan.id,
             })
             .returning({ id: schema.contracts.id });

@@ -444,8 +444,38 @@ export const contracts = sqliteTable("contracts", {
   ipTransfer: integer("ip_transfer", { mode: "boolean" })
     .notNull()
     .default(false),
+  // NDA con firma de ambas partes (migración 0042): 1 en TODO contrato
+  // creado desde el lanzamiento del NDA; 0 en los preexistentes, que
+  // quedan con estado "no aplica" y siguen su flujo normal sin NDA.
+  ndaRequired: integer("nda_required", { mode: "boolean" })
+    .notNull()
+    .default(false),
   // Set when this contract is one monthly charge of a recurring plan.
   recurringPlanId: integer("recurring_plan_id"),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- NDA signatures (migración 0042) ----------
+// Una fila por firma del acuerdo de confidencialidad de un contrato:
+// el nombre legal que escribió la parte, cuándo firmó (hora del
+// servidor) y la versión del acuerdo que aceptó. El rol (client /
+// professional) lo deriva el servidor del contrato, nunca el cliente,
+// y los índices únicos impiden firmar dos veces la misma parte.
+export const ndaSignatures = sqliteTable("nda_signatures", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  contractId: integer("contract_id")
+    .notNull()
+    .references(() => contracts.id),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  role: text("role", { enum: ["client", "professional"] })
+    .notNull()
+    .default("client"),
+  legalName: text("legal_name").notNull().default(""),
+  agreementVersion: text("agreement_version").notNull().default(""),
+  signedAt: ts("signed_at"),
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });

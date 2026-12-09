@@ -174,7 +174,11 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0041_chat_documents.sql",
     "sha256": "ddf853d6c30d08aab034f21b4e7afa809f0c2afde24a72f307e00abf517b2f41"
+  },
+  {
+    "name": "0042_nda_signatures.sql",
+    "sha256": "dcab15bffdc369a3886785464f1f55e4dfd2a855dd4b5d2a78cbbd784d1aa786"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 41;
+export const EXPECTED_MIGRATION_COUNT: number = 42;

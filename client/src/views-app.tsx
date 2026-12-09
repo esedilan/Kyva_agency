@@ -19,7 +19,7 @@ passwordMeetsPolicy, proposalStatus, urgencyLabel, COUNTRIES,
 import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody, rewrapChatKeyBackup } from "./e2ee";
 import { ImageCropper } from "./cropper";
 import { CallOverlay, fmtCallDuration, type CallKind, type CallSession } from "./call";
-import { locale, t } from "./i18n";
+import { getLang, locale, t } from "./i18n";
 import { LanguageToggle, ThemeToggle } from "./appearance";
 import { AppInstallCard } from "./pwa-card";
 import { CardLogos, MercadoPagoLogo, OxxoLogo, SpeiLogo } from "./brand-logos";
@@ -1512,6 +1512,117 @@ function CreateHourlyContract({ shell, onNotice }: { shell: Shell; onNotice: (ms
   );
 }
 
+// ---------- NDA con firma de ambas partes (migración 0042) ----------
+// Panel del acuerdo de confidencialidad en el detalle del contrato:
+// muestra el estado de firmas (servidor), el texto bilingüe del
+// acuerdo, el formulario de firma de la parte que está viendo y, cuando
+// hay firmas, la vista del documento firmado y su descarga. El
+// documento descargado es exactamente el HTML que generó el servidor
+// (getNda.documentHtml): el cliente nunca reescribe su contenido.
+function NdaPanel({ shell, contract }: { shell: Shell; contract: Contract }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const nda = useQuery({ queryKey: ["nda", contract.id, userId], queryFn: () => api.getNda({ userId, contractId: contract.id }) });
+  const [showText, setShowText] = useState(false);
+  const [legalName, setLegalName] = useState(shell.user!.name ?? "");
+  const [accepted, setAccepted] = useState(false);
+  const [msg, setMsg] = useState("");
+  const sign = useMutation({
+    mutationFn: async () => await api.signNda({ userId, contractId: contract.id, legalName: legalName.trim(), accepted }),
+    onSuccess: () => {
+      setMsg(t("nda.signedOk"));
+      qc.invalidateQueries({ queryKey: ["nda", contract.id, userId] });
+      qc.invalidateQueries({ queryKey: ["contracts", userId] });
+    },
+    onError: (e) => setMsg(e instanceof Error ? e.message : "No se pudo firmar."),
+  });
+  const status = nda.data?.status ?? contract.ndaStatus;
+  const mySig = nda.data?.signatures.find((s) => s.role === contract.role);
+  const otherSig = nda.data?.signatures.find((s) => s.role !== contract.role);
+  const lines = getLang() === "en" ? (nda.data?.agreementEn ?? []) : (nda.data?.agreementEs ?? []);
+  const download = () => {
+    if (!nda.data) return;
+    const url = URL.createObjectURL(new Blob([nda.data.documentHtml], { type: "text/html;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `kyva-nda-contrato-${contract.id}.html`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+  const statusChip =
+    status === "signed" ? <Chip tone="green"><BadgeCheck size={12} aria-hidden="true" /> {t("nda.statusSigned")}</Chip>
+    : status === "partial" ? <Chip tone="amber"><Clock size={12} aria-hidden="true" /> {t("nda.statusPartial")}</Chip>
+    : status === "not_applicable" ? <Chip tone="neutral"><FileText size={12} aria-hidden="true" /> {t("nda.statusNotApplicable")}</Chip>
+    : <Chip tone="blue"><Lock size={12} aria-hidden="true" /> {t("nda.statusPending")}</Chip>;
+  const statusBody =
+    status === "signed" ? t("nda.statusSignedBody")
+    : status === "partial" ? t("nda.statusPartialBody")
+    : status === "not_applicable" ? t("nda.statusNotApplicableBody")
+    : t("nda.statusPendingBody");
+  return (
+    <section aria-labelledby={`nda-h-${contract.id}`} className="mt-4 rounded-xl border border-[var(--border)] p-4">
+      <h3 id={`nda-h-${contract.id}`} className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-[var(--text)]">
+        <Lock size={16} className="text-[var(--accent)]" aria-hidden="true" /> {t("nda.title")}
+        {statusChip}
+      </h3>
+      <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("nda.sub")}</p>
+      <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{statusBody}</p>
+      {msg && <p className="mt-2.5 rounded-lg bg-[var(--accent-soft)] px-3 py-2.5 text-xs font-semibold leading-relaxed text-[var(--accent-strong)]" role="status">{msg}</p>}
+      {nda.data && status !== "not_applicable" && (
+        <dl className="mt-3 space-y-1.5 text-sm">
+          <div className="flex flex-wrap justify-between gap-2">
+            <dt className="text-[var(--dim)]">{contract.role === "client" ? "Cliente" : "Profesional"} ({getLang() === "en" ? "you" : "tú"})</dt>
+            <dd className="font-bold text-[var(--text)]">{mySig ? `${t("nda.signedBy")}: ${mySig.legalName} · ${fmtDateTime(mySig.signedAt)}` : t("nda.pendingSignature")}</dd>
+          </div>
+          <div className="flex flex-wrap justify-between gap-2">
+            <dt className="text-[var(--dim)]">{contract.role === "client" ? "Profesional" : "Cliente"}</dt>
+            <dd className="font-bold text-[var(--text)]">{otherSig ? `${t("nda.signedBy")}: ${otherSig.legalName} · ${fmtDateTime(otherSig.signedAt)}` : t("nda.pendingSignature")}</dd>
+          </div>
+        </dl>
+      )}
+      {nda.data && status !== "not_applicable" && (
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button type="button" onClick={() => setShowText((v) => !v)} className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">
+            {showText ? t("nda.hide") : t("nda.view")}
+          </button>
+          <button type="button" onClick={download} className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-[var(--on-accent)]">
+            <Download size={15} aria-hidden="true" /> {t("nda.download")}
+          </button>
+        </div>
+      )}
+      {nda.data && status !== "not_applicable" && (
+        <p className="mt-2 text-xs leading-relaxed text-[var(--faint)]">{t("nda.downloadHint")}</p>
+      )}
+      {showText && nda.data && (
+        <div className="mt-3 max-h-96 overflow-y-auto rounded-xl bg-[var(--surface-2)] p-4 text-sm leading-relaxed text-[var(--text)]">
+          {lines.map((l, i) => (i === 0 ? <h4 key={i} className="text-sm font-extrabold">{l}</h4> : <p key={i} className="mt-2.5">{l}</p>))}
+        </div>
+      )}
+      {nda.data && status !== "not_applicable" && !mySig && (
+        <form
+          className="mt-4 grid gap-3 rounded-xl bg-[var(--surface-2)] p-4"
+          onSubmit={(e) => { e.preventDefault(); if (legalName.trim().length >= 3 && accepted) sign.mutate(); }}
+        >
+          <div>
+            <label htmlFor={`nda-name-${contract.id}`} className={labelCls}>{t("nda.legalName")}</label>
+            <input id={`nda-name-${contract.id}`} value={legalName} onChange={(e) => setLegalName(e.target.value)} className={inputCls} placeholder={t("nda.legalNamePh")} autoComplete="name" />
+          </div>
+          <label className="flex items-start gap-2.5 text-sm leading-relaxed text-[var(--text)]">
+            <input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} className="mt-0.5 h-4.5 w-4.5 shrink-0 accent-[#246bfd]" />
+            <span>{t("nda.accept")}</span>
+          </label>
+          <button type="submit" disabled={sign.isPending || legalName.trim().length < 3 || !accepted} className="justify-self-start rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-extrabold text-[var(--on-accent)] disabled:opacity-50">
+            {sign.isPending ? t("nda.signing") : t("nda.sign")}
+          </button>
+        </form>
+      )}
+      {nda.data && status !== "not_applicable" && mySig && status !== "signed" && (
+        <p className="mt-3 text-sm font-semibold leading-relaxed text-[var(--dim)]">{t("nda.youSigned")} · {t("nda.waitingOther")}</p>
+      )}
+    </section>
+  );
+}
+
 export function Contracts({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
   const qc = useQueryClient();
@@ -1678,6 +1789,7 @@ export function Contracts({ shell }: { shell: Shell }) {
                 {selected.referralDiscountMxn > 0 && <Chip tone="green">Descuento de referido aplicado: {money(selected.referralDiscountMxn)} cubiertos por KYVA</Chip>}
               </div>
             )}
+            <NdaPanel shell={shell} contract={selected} />
             {selected.status === "refund_requested" && (
               <div className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3" role="status">
                 <p className="flex items-start gap-2 text-sm font-semibold leading-relaxed text-[var(--amber)]">
