@@ -291,23 +291,30 @@ export const messages = sqliteTable("messages", {
     .references(() => users.id),
   body: text("body").notNull(),
   // Message kind: plain E2EE text, an image (blob below, body holds the
-  // encrypted caption), a service offer card, a charge card (both
-  // carry their public catalog/contract data in `payload` JSON — the
-  // body still travels E2EE-encrypted as the card's label), a call
-  // card (payload JSON carries the call id, kind, outcome and duration;
-  // the body is the encrypted call label, like the other cards) or a
-  // voice note (audio blob below; the body holds the E2EE-encrypted
-  // LIVE transcript the sender's device produced while recording —
-  // empty when the browser could not transcribe — and `payload` JSON
-  // carries the clip's duration in seconds) or a shared location
-  // (payload JSON carries the place label, its address and the
+  // encrypted caption), a document (file blob below; payload JSON
+  // carries the file name, size and MIME type, and the body holds the
+  // E2EE-encrypted file name as the card's label — the bytes themselves
+  // are stored exactly like chat images: validated by magic bytes and
+  // kept under an unguessable blob key), a service offer card, a charge
+  // card (both carry their public catalog/contract data in `payload`
+  // JSON — the body still travels E2EE-encrypted as the card's label),
+  // a call card (payload JSON carries the call id, kind, outcome and
+  // duration; the body is the encrypted call label, like the other
+  // cards) or a voice note (audio blob below; the body holds the
+  // E2EE-encrypted LIVE transcript the sender's device produced while
+  // recording — empty when the browser could not transcribe — and
+  // `payload` JSON carries the clip's duration in seconds) or a shared
+  // location (payload JSON carries the place label, its address and the
   // Google Maps URL — the provider's sucursal/despacho link or a
   // live position — while the body holds the E2EE-encrypted label).
-  kind: text("kind", { enum: ["text", "image", "service", "charge", "call", "voice", "location"] })
+  kind: text("kind", { enum: ["text", "image", "document", "service", "charge", "call", "voice", "location"] })
     .notNull()
     .default("text"),
   imageBlobKey: text("image_blob_key").notNull().default(""),
   audioBlobKey: text("audio_blob_key").notNull().default(""),
+  // Chat document attachment (migration 0041): the unguessable blob
+  // key of the uploaded file, same treatment as image_blob_key.
+  fileBlobKey: text("file_blob_key").notNull().default(""),
   payload: text("payload").notNull().default(""),
   // Set when the sender edits the message; the new body replaces the
   // old ciphertext and both sides converge on the next poll.

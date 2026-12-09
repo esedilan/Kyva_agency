@@ -883,7 +883,7 @@ export function CallOverlay({
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[15px] font-extrabold leading-tight">{session.otherName}</p>
                 <p className="flex items-center gap-1.5 text-[11px] font-bold text-white/75">
-                  <span className={`h-2 w-2 rounded-full ${phase === "live" ? "bg-[#3ddc97]" : "bg-amber-300"}`} aria-hidden="true" />
+                  <span className={`h-2 w-2 rounded-full ${phase === "live" ? "bg-[#3ddc97]" : "bg-[var(--chat-blue)]"}`} aria-hidden="true" />
                   {phase === "live" ? `${t("call.live")} · ${fmtCallDuration(elapsed)}` : t("call.connecting")}
                 </p>
               </div>

@@ -1,0 +1,13 @@
+-- 0041: KYVA CONNECT document attachments (chat documents).
+--
+-- A document message (kind "document") stores its file the same way a
+-- chat image stores its photo: an owned blob under an unguessable key
+-- (see sendChatDocument in server/src/actions.ts — the file is
+-- validated by magic bytes against its declared MIME type before it is
+-- stored, exactly like decodeImageUpload does for photos). The file
+-- name, size and MIME type ride in the message payload JSON, like the
+-- voice-note duration; the body holds the E2EE-encrypted file name as
+-- the card's label, like every other card kind. No other column is
+-- needed: `kind` is an app-level enum (no CHECK constraint in SQLite),
+-- so adding "document" needs no table rebuild.
+ALTER TABLE `messages` ADD COLUMN `file_blob_key` text DEFAULT '' NOT NULL;

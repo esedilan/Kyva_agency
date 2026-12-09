@@ -170,7 +170,11 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0040_refund_requests_super_admin.sql",
     "sha256": "d28c25efbad6c6b110d2a442b6d27120ec276345729d20d51b09250e08e1a223"
+  },
+  {
+    "name": "0041_chat_documents.sql",
+    "sha256": "ddf853d6c30d08aab034f21b4e7afa809f0c2afde24a72f307e00abf517b2f41"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 40;
+export const EXPECTED_MIGRATION_COUNT: number = 41;

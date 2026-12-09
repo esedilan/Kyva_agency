@@ -576,6 +576,7 @@ async function deleteAccountPermanently(
     for (const m of msgs) {
       if (m.imageBlobKey) blobKeys.push(m.imageBlobKey);
       if (m.audioBlobKey) blobKeys.push(m.audioBlobKey);
+      if (m.fileBlobKey) blobKeys.push(m.fileBlobKey);
     }
   }
   const myAppeals = await db.select().from(schema.suspensionAppeals).where(eq(schema.suspensionAppeals.userId, userId));
@@ -2276,6 +2277,94 @@ function decodePdfUpload(dataBase64: string, mimeType: string): Uint8Array {
   return bytes;
 }
 
+// ---------- KYVA CONNECT document attachments ----------
+// Documents travel the SAME path as chat images: the declared MIME
+// type must be on the whitelist, the file's own signature must match
+// it (magic-byte verification — the declared type is attacker-
+// controlled), the size ceiling applies, and the bytes are stored as
+// an owned blob under an unguessable key. Only the file's NAME rides
+// E2EE-encrypted in the message body (like a card label); the bytes
+// themselves are stored exactly like image bytes are — chat images are
+// not E2EE-encrypted at rest either, only their caption is. What the
+// whitelist keeps OUT is the point: executables and scripts (.exe,
+// .bat, .sh, .apk, .msi, .com, .scr, .ps1, …) and anything else not
+// listed here are rejected before a single byte is stored.
+const DOCUMENT_MIME_EXTS: Record<string, string[]> = {
+  "application/pdf": ["pdf"],
+  "application/msword": ["doc"],
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ["docx"],
+  "application/vnd.ms-excel": ["xls"],
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ["xlsx"],
+  "application/vnd.ms-powerpoint": ["ppt"],
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ["pptx"],
+  "text/plain": ["txt"],
+  "application/zip": ["zip"],
+};
+const MAX_DOCUMENT_BYTES = 10_000_000; // 10 MB per document
+const DOCUMENT_TYPE_ERROR =
+  "Ese tipo de archivo no está permitido en KYVA CONNECT. Puedes enviar PDF, Word (.doc, .docx), Excel (.xls, .xlsx), PowerPoint (.ppt, .pptx), texto (.txt) o ZIP. Los archivos ejecutables y scripts no están permitidos.";
+
+/** Strips any path from a file name and checks its extension matches the declared MIME type. */
+function sanitizeDocumentFileName(fileName: string, mimeType: string): string {
+  const exts = DOCUMENT_MIME_EXTS[mimeType];
+  if (!exts) throw new Error(DOCUMENT_TYPE_ERROR);
+  const base = fileName.split(/[\\/]/).pop()?.trim() ?? "";
+  if (!base || base.length > 120 || base === "." || base === ".." || /[\u0000-\u001f]/.test(base)) {
+    throw new Error("El nombre del archivo no es válido.");
+  }
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
+  if (!exts.includes(ext)) throw new Error(DOCUMENT_TYPE_ERROR);
+  return base;
+}
+
+function decodeDocumentUpload(
+  dataBase64: string,
+  mimeType: string,
+  fileName: string,
+): { bytes: Uint8Array; fileName: string } {
+  const cleanName = sanitizeDocumentFileName(fileName, mimeType);
+  const bytes = new Uint8Array(Buffer.from(dataBase64, "base64"));
+  if (bytes.length < 1) throw new Error("El documento está vacío o dañado.");
+  if (bytes.length > MAX_DOCUMENT_BYTES) throw new Error("El documento es demasiado grande (máximo 10 MB).");
+  // Magic-byte verification, per type. Office Open XML (.docx/.xlsx/
+  // .pptx) and ZIP are all ZIP containers ("PK"), so they share the
+  // ZIP signature; the legacy Office formats (.doc/.xls/.ppt) are OLE
+  // compound files. A .txt has no signature, so it must decode as
+  // UTF-8 text with no NUL byte — a binary blob renamed .txt fails.
+  const isPdf = bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46; // "%PDF"
+  const isOle =
+    bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0 &&
+    bytes[4] === 0xa1 && bytes[5] === 0xb1 && bytes[6] === 0x1a && bytes[7] === 0xe1;
+  const isZip =
+    (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) || // "PK\x03\x04"
+    (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x05 && bytes[3] === 0x06) || // empty archive
+    (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x07 && bytes[3] === 0x08); // spanned archive
+  let isText = false;
+  if (mimeType === "text/plain") {
+    try {
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      isText = !bytes.includes(0);
+    } catch {
+      isText = false;
+    }
+  }
+  const matches =
+    (mimeType === "application/pdf" && isPdf) ||
+    (mimeType === "application/msword" && isOle) ||
+    (mimeType === "application/vnd.ms-excel" && isOle) ||
+    (mimeType === "application/vnd.ms-powerpoint" && isOle) ||
+    (mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" && isZip) ||
+    (mimeType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" && isZip) ||
+    (mimeType === "application/vnd.openxmlformats-officedocument.presentationml.presentation" && isZip) ||
+    (mimeType === "application/zip" && isZip) ||
+    (mimeType === "text/plain" && isText);
+  if (!matches) {
+    throw new Error("El archivo no es un documento válido del formato indicado. Revisa el archivo e inténtalo de nuevo.");
+  }
+  return { bytes, fileName: cleanName };
+}
+
 // ----- Automatic moderation gate (KYVA STORIES) -----
 // Three layers run on EVERY success case before it can be published:
 //  1. File layer: signature + size checks above (a disguised payload
@@ -3273,7 +3362,7 @@ async function chatHasPendingObligations(db: Db, conv: ConvRow): Promise<boolean
 // only record is the message itself. Charge / offer / call cards
 // carry the contract and call record both parties rely on, so they
 // can only ever be hidden "for me".
-const DELETE_FOR_EVERYONE_KINDS = new Set(["text", "image", "voice", "location"]);
+const DELETE_FOR_EVERYONE_KINDS = new Set(["text", "image", "document", "voice", "location"]);
 
 async function activeSub(db: Db, userId: number, plan: "client" | "professional") {
   const rows = await db
@@ -7453,6 +7542,13 @@ export const Actions = {
           // stays the E2EE-encrypted live transcript.
           audioUrl: z.string(),
           voiceDurationSec: z.number(),
+          // Document media (kind "document"): the download URL and the
+          // file name, size and MIME type from the payload; the body
+          // stays the E2EE-encrypted file name.
+          fileUrl: z.string(),
+          fileName: z.string(),
+          fileSize: z.number(),
+          fileMime: z.string(),
           edited: z.boolean(),
           // True when the sender deleted this message for everyone:
           // the row survives only as a tombstone ("Mensaje eliminado")
@@ -7605,6 +7701,10 @@ export const Actions = {
           kind: m.kind,
           imageUrl: m.kind === "image" ? await blobUrl(ctx, m.imageBlobKey) : "",
           audioUrl: m.kind === "voice" ? await blobUrl(ctx, m.audioBlobKey) : "",
+          fileUrl: m.kind === "document" ? await blobUrl(ctx, m.fileBlobKey) : "",
+          fileName: typeof payload.fileName === "string" ? payload.fileName : "",
+          fileSize: typeof payload.fileSize === "number" ? payload.fileSize : 0,
+          fileMime: typeof payload.mimeType === "string" ? payload.mimeType : "",
           voiceDurationSec: typeof payload.durationSec === "number" ? payload.durationSec : 0,
           edited: m.editedAt !== null,
           deletedForAll: m.deletedForAllAt !== null,
@@ -7651,7 +7751,7 @@ export const Actions = {
   }),
 
   deleteMessage: defineAction({
-    description: "Deletes a KYVA CONNECT message. Scope 'me': the message disappears from this user's view only — the other participant keeps it. Scope 'everyone': only the sender, only for text / image / voice / location messages — the server clears the E2EE ciphertext body, the payload and the image/audio blob keys and stamps the row as a tombstone, so both sides see 'Mensaje eliminado' and the content is gone. Charge / offer / call cards can never be deleted for everyone: they are the contract and call record both parties rely on. The server never reads message content to delete it.",
+    description: "Deletes a KYVA CONNECT message. Scope 'me': the message disappears from this user's view only — the other participant keeps it. Scope 'everyone': only the sender, only for text / image / document / voice / location messages — the server clears the E2EE ciphertext body, the payload and the image/audio/document blob keys and stamps the row as a tombstone, so both sides see 'Mensaje eliminado' and the content is gone. Charge / offer / call cards can never be deleted for everyone: they are the contract and call record both parties rely on. The server never reads message content to delete it.",
     request: z.object({
       messageId: z.number().int().positive(),
       userId: z.number().int().positive(),
@@ -7686,9 +7786,12 @@ export const Actions = {
         if (m.audioBlobKey) {
           try { await ctx.blobs.delete(m.audioBlobKey); } catch { /* best-effort */ }
         }
+        if (m.fileBlobKey) {
+          try { await ctx.blobs.delete(m.fileBlobKey); } catch { /* best-effort */ }
+        }
         await db
           .update(schema.messages)
-          .set({ body: "", payload: "", imageBlobKey: "", audioBlobKey: "", deletedForAllAt: new Date() })
+          .set({ body: "", payload: "", imageBlobKey: "", audioBlobKey: "", fileBlobKey: "", deletedForAllAt: new Date() })
           .where(eq(schema.messages.id, m.id));
       } else {
         const ids = parseDeletedFor(m.deletedForUserIds);
@@ -7834,6 +7937,7 @@ export const Actions = {
       if (!m || m.senderId !== args.userId) throw new Error("Mensaje no encontrado.");
       if (m.deletedForAllAt !== null) throw new Error("Este mensaje fue eliminado para todos y ya no se puede editar.");
       if (m.kind === "image") throw new Error("Las fotos no se pueden editar; envía una nueva si quieres cambiarla.");
+      if (m.kind === "document") throw new Error("Los documentos no se pueden editar; envía uno nuevo si quieres cambiarlo.");
       if (m.kind === "location") throw new Error("Las ubicaciones no se pueden editar; comparte una nueva si quieres corregirla.");
       await assertAccountActive(db, args.userId);
       // Editing is writing: a read-only conversation (e.g. a direct
@@ -7879,6 +7983,37 @@ export const Actions = {
       await notify(db, otherId, "message", "Te enviaron una foto en KYVA CONNECT.");
       ctx.invalidateQueries();
       return { id: m!.id, imageUrl: await blobUrl(ctx, key) };
+    },
+  }),
+
+  sendChatDocument: defineAction({
+    description: "Sends a document inside a KYVA CONNECT conversation: the file is validated by magic bytes against its declared type (PDF, Word, Excel, PowerPoint, TXT or ZIP only — executables and scripts are rejected) and stored as an owned blob under an unguessable key, exactly like a chat photo. The file name, size and MIME type ride in the payload JSON; the body holds the E2EE-encrypted file name as the card's label, like every other card kind.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      senderId: z.number().int().positive(),
+      body: z.string().max(4000).default(""),
+      dataBase64: z.string().min(1).max(13_500_000),
+      mimeType: z.string().max(100),
+      fileName: z.string().trim().min(1).max(120),
+    }),
+    response: z.object({ id: z.number(), fileUrl: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = await assertCanSendMessage(db, args.conversationId, args.senderId);
+      const { bytes, fileName } = decodeDocumentUpload(args.dataBase64, args.mimeType, args.fileName);
+      const key = unguessableBlobKey("chat-doc", args.senderId, `conversation-${conv.id}`);
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      const payload = JSON.stringify({ fileName, fileSize: bytes.length, mimeType: args.mimeType });
+      const [m] = await db
+        .insert(schema.messages)
+        .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "document", fileBlobKey: key, payload })
+        .returning({ id: schema.messages.id });
+      // A new message reopens an archived or deleted chat for both sides.
+      await reopenConversation(db, conv.id);
+      const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
+      await notify(db, otherId, "message", "Te enviaron un documento en KYVA CONNECT.");
+      ctx.invalidateQueries();
+      return { id: m!.id, fileUrl: await blobUrl(ctx, key) };
     },
   }),
 

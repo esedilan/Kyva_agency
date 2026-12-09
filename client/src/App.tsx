@@ -837,7 +837,10 @@ export function App() {
       aimatch: t("nav.aimatch"),
       stories: t("nav.stories"),
       story: t("stories.title"),
-      superadmin: t("superlogin.title"),
+      // /ddadmin tab title follows the account: the CEO sees "CEO",
+      // DÍA sees "Súper Admin". Logged out (the shared gate) keeps the
+      // area name from superlogin.title.
+      superadmin: !user ? t("superlogin.title") : user.email === "ceo@kyva.agency" ? "CEO" : "Súper Admin",
       plans: t("nav.plans"),
       support: t("nav.support"),
       contact: t("nav.contact"),
@@ -862,7 +865,7 @@ export function App() {
         ? t("nav.professionals")
         : titles[route.name];
     document.title = label ? `${label} | KYVA AGENCY` : brand;
-  }, [route, lang]);
+  }, [route, lang, user?.email]);
   const isAdmin = user?.accountType === "admin";
   // Immersive detail routes carry their own bottom action bar, so the app
   // navigation slides away instead of covering it (Fever-style detail).
@@ -1099,7 +1102,7 @@ export function App() {
                               { label: t("menu.account"), Icon: Settings, r: { name: "account" } as Route },
                               { label: t("nav.stories"), Icon: Play, r: { name: "stories" } as Route },
                               ...(isAdmin ? [{ label: t("menu.admin"), Icon: ShieldCheck, r: { name: "admin" } as Route }] : []),
-                              ...(user.isSuperAdmin ? [{ label: "Súper Admin · CEO (/ddadmin)", Icon: ShieldCheck, r: { name: "superadmin" } as Route }] : []),
+                              ...(user.isSuperAdmin ? [{ label: user.email === "ceo@kyva.agency" ? "CEO (/ddadmin)" : "Súper Admin (/ddadmin)", Icon: ShieldCheck, r: { name: "superadmin" } as Route }] : []),
                             ].map(({ label, Icon, r }) => (
                               <button key={label} type="button" role="menuitem" onClick={() => go(r)} className="flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left text-sm font-semibold text-[var(--text)] transition hover:bg-[var(--surface-2)] active:scale-[0.99]">
                                 <Icon size={17} className="shrink-0 text-[var(--dim)]" aria-hidden="true" /> {label}

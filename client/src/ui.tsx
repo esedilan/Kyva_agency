@@ -205,7 +205,11 @@ export function PasswordField({
   );
 }
 
-const AVATAR_HUES = ["#2878b9", "#163b5c", "#20a47a", "#7a4b9e", "#b95a28", "#28786e", "#9e2f4f", "#4a5db0"];
+// Fallback avatar hues (contacts without a photo). The old terracotta
+// brown is gone: that slot is now the vivid chat blue, theme-aware
+// (var(--chat-blue) = #007AFF light / #0A84FF dark), so no chat avatar
+// ever shows brown again.
+const AVATAR_HUES = ["#2878b9", "#163b5c", "#20a47a", "#7a4b9e", "var(--chat-blue)", "#28786e", "#9e2f4f", "#4a5db0"];
 
 export function Avatar({ name, size = 44, src = "" }: { name: string; size?: number; src?: string }) {
   if (src) {

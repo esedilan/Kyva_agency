@@ -44,6 +44,12 @@
   --on-accent: #ffffff;
   --accent-strong: #163b5c;
   --accent-soft: #e8effe;
+  /* Chat blue: the vivid messaging blue of the chat app where Dilan
+     writes (iOS system blue, ~#007AFF). Only the brown accents that
+     used to live in KYVA CONNECT use this — the rest of the platform
+     keeps KYVA blue (--accent). */
+  --chat-blue: #007aff;
+  --chat-blue-soft: #e5f1ff;
   --navy: #101820;
   --navy-2: #163b5c;
   --green: #20a47a;
@@ -79,6 +85,10 @@
   --on-accent: #0a1428;
   --accent-strong: #a9c6ff;
   --accent-soft: #16294d;
+  /* Dark-mode twin of the chat blue (iOS dark system blue, ~#0A84FF),
+     so the vivid messaging blue stays vivid on dark surfaces. */
+  --chat-blue: #0a84ff;
+  --chat-blue-soft: #12283d;
   --green-soft: #12362a;
   --amber-soft: #3a2c12;
   --red-soft: #3d1a16;

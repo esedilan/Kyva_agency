@@ -758,6 +758,7 @@ const CALLER_FIELD: Record<string, string> = {
   reportTarget: "reporterId",
   sendMessage: "senderId",
   sendChatImage: "senderId",
+  sendChatDocument: "senderId",
   sendChatVoice: "senderId",
   sendChatOffer: "senderId",
   sendChatCharge: "senderId",

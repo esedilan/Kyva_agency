@@ -5,8 +5,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, Archive, BadgeCheck, Barcode, Bell, Bookmark, Briefcase, CalendarClock, Camera, Check, CheckCircle2, ChevronDown, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Eye, EyeOff, FileCheck2,
-GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MapPin, MessageCircle, Mic, MoreHorizontal, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
+ArrowLeft, ArrowLeftRight, ArrowRight, Archive, BadgeCheck, Barcode, Bell, Bookmark, Briefcase, CalendarClock, Camera, Check, CheckCircle2, ChevronDown, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Download, Eye, EyeOff, FileArchive, FileCheck2, FileSpreadsheet, FileText,
+GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MapPin, MessageCircle, Mic, MoreHorizontal, Paperclip, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -1995,6 +1995,34 @@ function fmtVoiceTime(sec: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
+// ---- Chat documents: human size, type label and per-type icon ----
+function fmtFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function docTypeLabel(mime: string): string {
+  if (mime === "application/pdf") return "PDF";
+  if (mime === "application/msword" || mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") return "Word";
+  if (mime === "application/vnd.ms-excel" || mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") return "Excel";
+  if (mime === "application/vnd.ms-powerpoint" || mime === "application/vnd.openxmlformats-officedocument.presentationml.presentation") return "PowerPoint";
+  if (mime === "text/plain") return "TXT";
+  if (mime === "application/zip") return "ZIP";
+  return "";
+}
+
+function DocTypeIcon({ mime }: { mime: string }) {
+  if (mime === "application/vnd.ms-excel" || mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") {
+    return <FileSpreadsheet size={22} aria-hidden="true" />;
+  }
+  if (mime === "application/zip") {
+    return <FileArchive size={22} aria-hidden="true" />;
+  }
+  return <FileText size={22} aria-hidden="true" />;
+}
+
 function VoiceBubble({
   id, url, durationSec, transcript, undecryptable, timeLabel,
 }: {
@@ -2326,7 +2354,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
             ...prev.messages,
             {
               id: -Date.now(), senderId: userId, body, mine: true, read: false,
-              createdAt: new Date().toISOString(), kind: "text", imageUrl: "", audioUrl: "", voiceDurationSec: 0, edited: false, deletedForAll: false,
+              createdAt: new Date().toISOString(), kind: "text", imageUrl: "", audioUrl: "", voiceDurationSec: 0, fileUrl: "", fileName: "", fileSize: 0, fileMime: "", edited: false, deletedForAll: false,
               serviceId: 0, serviceTitle: "", servicePrice: 0, contractId: 0, chargeAmount: 0, chargeStatus: "",
               chargeScope: "", chargeDeliverables: "", chargeDeliveryDate: "",
               callId: 0, callKind: "", callOutcome: "", callDurationSec: 0, conferenceId: 0,
@@ -2370,7 +2398,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
 
   // ---- Delete / archive / delete-chat (server-enforced, 0038) ----
   // Delete a message: own messages offer "for everyone" (text /
-  // image / voice / location only — charge / offer / call cards are
+  // image / document / voice / location only — charge / offer / call cards are
   // the contract record and can only be hidden for self) and "for
   // me"; the other's messages only "for me". Archive moves the chat
   // to "Archivados" without deleting anything; delete removes it for
@@ -2453,6 +2481,42 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
       setChatCrop(null);
       setNotice(e instanceof Error ? e.message : t("chat.sendError"));
     },
+  });
+
+  // ---- Documents: pick → validate (type + 10 MB) → send ----
+  // The MIME type is derived from the file EXTENSION, not the
+  // browser's guess (browsers report application/octet-stream for
+  // .doc/.xls and friends): the server re-checks the extension AND
+  // the file's magic bytes, so a renamed .exe is rejected twice.
+  // The file NAME travels E2EE-encrypted in the body, like a card
+  // label; the bytes go to the same owned-blob storage as photos.
+  const DOC_MIME_BY_EXT: Record<string, string> = {
+    pdf: "application/pdf",
+    doc: "application/msword",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xls: "application/vnd.ms-excel",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ppt: "application/vnd.ms-powerpoint",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    txt: "text/plain",
+    zip: "application/zip",
+  };
+  const MAX_DOC_BYTES = 10_000_000;
+  const docRef = useRef<HTMLInputElement>(null);
+  const docMut = useMutation({
+    mutationFn: async (file: File) => {
+      const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+      const mimeType = DOC_MIME_BY_EXT[ext];
+      if (!mimeType) throw new Error(t("chat.documentBadType"));
+      if (file.size > MAX_DOC_BYTES) throw new Error(t("chat.documentTooBig"));
+      const encoded = await fileToBase64(file);
+      const label = convKey ? await encryptBody(convKey, file.name) : "";
+      return await api.sendChatDocument({ conversationId: active!, senderId: userId, body: label, dataBase64: encoded.dataBase64, mimeType, fileName: file.name });
+    },
+    onSuccess: () => {
+      invalidateThread();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
   });
 
   // ---- Voice notes: record → live transcript → send ----
@@ -2953,6 +3017,8 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                 <span className="inline-flex items-center gap-1"><Mic size={11} aria-hidden="true" /> {t("chat.voiceNote")}</span>
               ) : c.lastKind === "location" ? (
                 <span className="inline-flex items-center gap-1"><MapPin size={11} aria-hidden="true" /> {t("chat.locationShared")}</span>
+              ) : c.lastKind === "document" ? (
+                <span className="inline-flex items-center gap-1"><Paperclip size={11} aria-hidden="true" /> {t("chat.document")}</span>
               ) : c.lastKind === "image" && !c.lastMessage ? (
                 <span className="inline-flex items-center gap-1"><Camera size={11} aria-hidden="true" /> {t("chat.photoPreview")}</span>
               ) : c.lastEncrypted ? (
@@ -3139,7 +3205,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       className={`max-w-[82%] shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
                         m.deletedForAll
                           ? "rounded-[20px] border border-dashed border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-[var(--dim)]"
-                          : m.kind === "image" || m.kind === "service" || m.kind === "charge" || m.kind === "call" || m.kind === "voice" || m.kind === "location"
+                          : m.kind === "image" || m.kind === "document" || m.kind === "service" || m.kind === "charge" || m.kind === "call" || m.kind === "voice" || m.kind === "location"
                           ? "overflow-hidden rounded-[20px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
                           : m.mine
                             ? "rounded-[20px] rounded-br-md bg-[var(--accent)] px-3.5 py-2.5 text-white"
@@ -3199,6 +3265,34 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                             </span>
                           </figcaption>
                         </figure>
+                      ) : m.kind === "document" ? (
+                        <div className="w-[min(72vw,320px)] px-3.5 py-3">
+                          <div className="flex items-center gap-2.5">
+                            <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                              <DocTypeIcon mime={m.fileMime} />
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-sm font-extrabold leading-snug text-[var(--text)]" title={m.fileName || t("chat.document")}>{m.fileName || t("chat.document")}</span>
+                              <span className="block text-[11px] font-semibold text-[var(--faint)]">
+                                {[fmtFileSize(m.fileSize), docTypeLabel(m.fileMime)].filter(Boolean).join(" · ") || t("chat.document")}
+                              </span>
+                            </span>
+                          </div>
+                          {m.fileUrl ? (
+                            <a
+                              href={m.fileUrl}
+                              download={m.fileName || undefined}
+                              className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98]"
+                            >
+                              <Download size={14} aria-hidden="true" /> {t("chat.documentDownload")}
+                            </a>
+                          ) : (
+                            <p className="mt-2.5 text-center text-xs font-semibold text-[var(--faint)]">{t("chat.document")}</p>
+                          )}
+                          <p className="mt-1.5 text-right text-[10px] font-semibold text-[var(--faint)]">
+                            {timeOf(m.createdAt)}{m.mine && (m.read ? " · Leído" : " · Enviado")}
+                          </p>
+                        </div>
                       ) : m.kind === "service" ? (
                         <div className="w-[min(72vw,320px)]">
                           <div className="flex items-center gap-2 bg-[var(--accent-soft)] px-3.5 py-2 text-[11px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">
@@ -3253,7 +3347,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                               </dl>
                             )}
                             <p className="mt-1 flex items-center justify-between gap-2">
-                              <span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-extrabold ${m.chargeStatus === "pending_payment" ? "bg-[var(--amber-soft)] text-[var(--amber)]" : "bg-[var(--green-soft)] text-[var(--green)]"}`}>
+                              <span className={`inline-flex rounded-full px-2.5 py-1 text-[10px] font-extrabold ${m.chargeStatus === "pending_payment" ? "bg-[var(--chat-blue-soft)] text-[var(--chat-blue)]" : "bg-[var(--green-soft)] text-[var(--green)]"}`}>
                                 {m.chargeStatus === "pending_payment" ? t("chat.pendingPay") : m.chargeStatus ? contractStatus(m.chargeStatus).label : ""}
                               </span>
                               <span className="text-[10px] font-semibold text-[var(--faint)]">{timeOf(m.createdAt)}</span>
@@ -3361,7 +3455,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         </>
                       )}
                     </div>
-                    {m.mine && editingId !== m.id && m.kind !== "image" && m.kind !== "call" && m.kind !== "voice" && m.kind !== "location" && m.id > 0 && (
+                    {m.mine && editingId !== m.id && m.kind !== "image" && m.kind !== "document" && m.kind !== "call" && m.kind !== "voice" && m.kind !== "location" && m.id > 0 && (
                       <button
                         type="button"
                         onClick={() => { setEditingId(m.id); setEditDraft(m.plain); setNotice(""); }}
@@ -3778,8 +3872,8 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   )}
                   <form onSubmit={submit} aria-disabled={composerBlocked || undefined} className={`${recPhase !== "idle" || voiceAsk ? "hidden" : ""} rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition ${composerBlocked ? "" : "focus-within:border-[var(--accent)]"}`}>
                     {composerBlocked && (
-                      <div className={`mb-1.5 flex items-start gap-2.5 rounded-[20px] px-3.5 py-3 ${planBlocked || purchaseBlocked ? "bg-[var(--amber-soft)]" : suspendedBlocked ? "bg-[var(--red-soft)]" : "bg-[var(--accent-soft)]"}`} role="status">
-                        <Lock size={16} className={`mt-0.5 shrink-0 ${planBlocked || purchaseBlocked ? "text-[var(--amber)]" : suspendedBlocked ? "text-[var(--red)]" : "text-[var(--accent)]"}`} aria-hidden="true" />
+                      <div className={`mb-1.5 flex items-start gap-2.5 rounded-[20px] px-3.5 py-3 ${planBlocked || purchaseBlocked ? "bg-[var(--chat-blue-soft)]" : suspendedBlocked ? "bg-[var(--red-soft)]" : "bg-[var(--accent-soft)]"}`} role="status">
+                        <Lock size={16} className={`mt-0.5 shrink-0 ${planBlocked || purchaseBlocked ? "text-[var(--chat-blue)]" : suspendedBlocked ? "text-[var(--red)]" : "text-[var(--accent)]"}`} aria-hidden="true" />
                         <div className="min-w-0 flex-1">
                           {suspendedBlocked ? (
                             <>
@@ -3850,6 +3944,28 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         className="grid h-10 w-10 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--accent)] active:scale-90 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-[var(--dim)]"
                       >
                         <ImagePlus size={19} aria-hidden="true" />
+                      </button>
+                      <input
+                        ref={docRef}
+                        type="file"
+                        accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip"
+                        disabled={composerBlocked}
+                        className="sr-only"
+                        aria-label={t("chat.attachDocument")}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = "";
+                          if (f && !docMut.isPending) docMut.mutate(f);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => docRef.current?.click()}
+                        disabled={composerBlocked || docMut.isPending}
+                        aria-label={t("chat.attachDocument")}
+                        className="grid h-10 w-10 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface-2)] hover:text-[var(--accent)] active:scale-90 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-[var(--dim)]"
+                      >
+                        <Paperclip size={19} aria-hidden="true" />
                       </button>
                       <button
                         type="button"
@@ -4053,7 +4169,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
             <p className="flex items-center gap-2 text-[17px] font-extrabold text-[var(--text)]">
               <Trash2 size={18} className="shrink-0 text-[var(--red)]" aria-hidden="true" /> {t("chat.deleteMessageTitle")}
             </p>
-            {deleteMsg.mine && ["text", "image", "voice", "location"].includes(deleteMsg.kind) ? (
+            {deleteMsg.mine && ["text", "image", "document", "voice", "location"].includes(deleteMsg.kind) ? (
               <>
                 <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("chat.deleteMessageForAllBody")}</p>
                 <div className="mt-4 space-y-2">
@@ -9005,10 +9121,16 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
   if (data.error || !data.data) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-10">
-        <EmptyState title="Acceso restringido al súper admin" body="/ddadmin es solo para el CEO de KYVA: las cuentas de administración normales no pueden entrar aquí. Todo lo demás de KYVA ADMIN sigue disponible en /admin." />
+        <EmptyState title="Acceso restringido al súper admin" body="/ddadmin es solo para el súper admin de KYVA: las cuentas de administración normales no pueden entrar aquí. Todo lo demás de KYVA ADMIN sigue disponible en /admin." />
       </div>
     );
   }
+  // Role label: the CEO is "CEO", DÍA is "Súper Admin" — never the
+  // shared "Súper Admin · CEO" for both. The CEO account is dilan.ceo;
+  // any other super admin (today: dia.admin) is "Súper Admin".
+  const me = data.data.accounts.find((a) => a.id === superAdminId);
+  const isCeo = me?.username === "dilan.ceo";
+  const roleLabel = isCeo ? "CEO" : "Súper Admin";
   const actionLabel = (a: string) => (a === "activated" ? "Activación" : a === "deactivated" ? "Desactivación" : "Eliminación");
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
@@ -9017,8 +9139,8 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
           <Crown size={22} aria-hidden="true" />
         </span>
         <div>
-          <h1 className="text-3xl font-extrabold text-[var(--text)]">Súper Admin · CEO</h1>
-          <p className="text-sm text-[var(--dim)]">Tienes todo KYVA ADMIN y, solo tú, el control de las cuentas de administración.</p>
+          <h1 className="text-3xl font-extrabold text-[var(--text)]">{roleLabel}</h1>
+          <p className="text-sm text-[var(--dim)]">Tienes todo KYVA ADMIN y el control exclusivo de las cuentas de administración.</p>
         </div>
         <button type="button" onClick={() => shell.go({ name: "admin" })} className="ml-auto rounded-xl bg-[var(--surface-2)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition active:scale-95">
           Ir a KYVA ADMIN
@@ -9049,7 +9171,7 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
                   {a.name}
                   {a.isSuperAdmin && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-[var(--navy)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">
-                      <Crown size={10} aria-hidden="true" /> Súper admin · CEO
+                      <Crown size={10} aria-hidden="true" /> {a.username === "dilan.ceo" ? "CEO" : "Súper Admin"}
                     </span>
                   )}
                 </span>
