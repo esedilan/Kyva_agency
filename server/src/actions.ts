@@ -334,6 +334,405 @@ async function assertAccountActive(db: Db, userId: number) {
     await db.insert(schema.abuseEvents).values({ actorKey: `user:${userId}`, kind: "suspended_write", blocked: true });
     throw new Error("Esta cuenta está suspendida. Contacta a soporte KYVA.");
   }
+  if (u.status === "deleted") {
+    throw new Error("Esta cuenta fue eliminada de forma permanente.");
+  }
+}
+
+// ---------- suspension helpers (status-gating, NEVER deletion) ----------
+// A suspended account keeps every row: chats, services, requests,
+// proposals, contracts, agenda and files are only hidden/inactive
+// while status === "suspended", so an approved appeal restores the
+// account exactly as it was. Every money or visibility decision below
+// reads status at the moment it runs; nothing here deletes a row.
+const SUSPENDED_MSG = "Esta cuenta está suspendida. Contacta a soporte KYVA.";
+const SUSPENDED_PEER_MSG =
+  "La cuenta de la otra parte está suspendida: esta acción no se puede realizar mientras su cuenta siga suspendida. Si su apelación sale a su favor, todo se restablece como estaba.";
+const APPEAL_WINDOW_MS = 30 * 24 * 3600_000;
+
+async function isSuspended(db: Db, userId: number): Promise<boolean> {
+  const rows = await db.select().from(schema.users).where(eq(schema.users.id, userId)).limit(1);
+  return rows[0]?.status === "suspended";
+}
+
+async function assertCounterpartyActive(db: Db, userId: number): Promise<void> {
+  if (await isSuspended(db, userId)) throw new Error(SUSPENDED_PEER_MSG);
+}
+
+/** Stops every running timer of one contract (server-side duration), used when a contract is cancelled so no orphan time accrues. */
+async function stopRunningTimers(db: Db, contractId: number): Promise<void> {
+  const entries = await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.contractId, contractId));
+  const now = new Date();
+  for (const e of entries) {
+    if (e.endedAt === null) {
+      const durationSec = Math.max(0, Math.floor((now.getTime() - e.startedAt.getTime()) / 1000));
+      await db
+        .update(schema.timeEntries)
+        .set({ endedAt: now, durationSec, updatedAt: now })
+        .where(eq(schema.timeEntries.id, e.id));
+    }
+  }
+}
+
+/**
+ * Releases held cancellation-fee shares ($80 each) to a reactivated
+ * user: bookings where they were the counterparty at cancel time and
+ * the share was held instead of credited while they were suspended.
+ */
+async function releaseHeldCancelFees(db: Db, userId: number): Promise<number> {
+  const held = await db.select().from(schema.bookings);
+  let released = 0;
+  for (const b of held) {
+    if ((b.cancelFeeOtherHeld ?? 0) <= 0) continue;
+    const recipientId = b.cancelledBy === b.clientId ? b.professionalId : b.clientId;
+    if (recipientId !== userId) continue;
+    await creditWallet(db, userId, b.cancelFeeOtherHeld);
+    await db.update(schema.bookings).set({ cancelFeeOtherHeld: 0 }).where(eq(schema.bookings.id, b.id));
+    released += b.cancelFeeOtherHeld;
+  }
+  return released;
+}
+
+// ---------- suspension appeals + lifetime ban (owner rule, 2026-12-08) ----------
+// MODEL DECISION (documented): ONE appeals table — suspension_appeals
+// with kind "suspension" | "ban" — feeds ONE queue that KYVA ADMIN and
+// the súper admin both see and resolve.
+//   - Suspension appeal: user_id set (the account still exists),
+//     banned_identity_id null, contact fields empty. The user appeals
+//     from their (restricted) session within 30 days of suspension.
+//   - Ban appeal: user_id null (the account was deleted permanently),
+//     banned_identity_id links the banned_identities row when the
+//     appellant's email hash matches one, and contact_* carry what the
+//     person typed in the PUBLIC form (no session). Approving a ban
+//     appeal lifts the veto so the person can register again; the
+//     deleted account itself is NEVER restored.
+// The ban list stores SHA-256 hashes ONLY — never plaintext identifiers.
+function normalizeBanIdentifier(v: string): string {
+  return v.trim().toLowerCase();
+}
+
+async function hashBanIdentifier(v: string): Promise<string> {
+  return sha256Hex(normalizeBanIdentifier(v));
+}
+
+async function findBannedIdentity(
+  db: Db,
+  ids: { email?: string; phone?: string; docNumber?: string },
+): Promise<typeof schema.bannedIdentities.$inferSelect | undefined> {
+  const rows = await db.select().from(schema.bannedIdentities);
+  if (rows.length === 0) return undefined;
+  const emailHash = ids.email ? await hashBanIdentifier(ids.email) : "";
+  const phoneHash = ids.phone ? await hashBanIdentifier(ids.phone) : "";
+  const docHash = ids.docNumber ? await hashBanIdentifier(ids.docNumber) : "";
+  return rows.find(
+    (r) =>
+      (emailHash !== "" && r.emailHash === emailHash) ||
+      (phoneHash !== "" && r.phoneHash === phoneHash) ||
+      (docHash !== "" && r.identityDocHash === docHash),
+  );
+}
+
+async function isBannedIdentity(
+  db: Db,
+  ids: { email?: string; phone?: string; docNumber?: string },
+): Promise<boolean> {
+  return (await findBannedIdentity(db, ids)) !== undefined;
+}
+
+/** Inserts the SHA-256 hashes of the account's identifiers into the lifetime ban list (hashes only, never plaintext). */
+async function banUserIdentity(db: Db, u: UserRow, reason: string): Promise<void> {
+  const idv = await getIdentity(db, u.id);
+  const docNumber = idv?.docNumber || idv?.curp || "";
+  await db.insert(schema.bannedIdentities).values({
+    emailHash: u.email ? await hashBanIdentifier(u.email) : "",
+    phoneHash: u.phone ? await hashBanIdentifier(u.phone) : "",
+    identityDocHash: docNumber ? await hashBanIdentifier(docNumber) : "",
+    reason,
+  });
+}
+
+/** Contracts with money still HELD in KYVA ESCROW involving this user (either side). */
+async function pendingEscrowContracts(db: Db, userId: number): Promise<ContractRow[]> {
+  const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.escrowStatus, "held"));
+  return rows.filter((c) => c.clientId === userId || c.professionalId === userId);
+}
+
+/**
+ * Refunds ONE held-escrow contract in full (100% back to the client,
+ * 5% commission and 95% professional net reversed — the same reversal
+ * KYVA ADMIN's refund approval performs). Returns false when there is
+ * no confirmed payment to reverse, so the caller can refuse instead
+ * of deleting money that cannot be returned.
+ */
+async function refundHeldEscrowContract(db: Db, c: ContractRow): Promise<boolean> {
+  const pay = (
+    await db
+      .select()
+      .from(schema.payments)
+      .where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.kind, "service"), eq(schema.payments.status, "confirmed_test")))
+      .limit(1)
+  )[0];
+  if (!pay) return false;
+  await db.batch([
+    db.update(schema.payments).set({ status: "refunded_test" }).where(eq(schema.payments.id, pay.id)),
+    db.update(schema.contracts).set({ status: "refunded", refundFromStatus: "", escrowStatus: "none", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id)),
+    db.update(schema.payouts).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.payouts.paymentId, pay.id)),
+  ]);
+  await notify(db, c.clientId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% del cargo, ${moneyFmt(pay.amount)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.`);
+  return true;
+}
+
+/**
+ * PERMANENT deletion (rejected appeal or 30 days without an appeal).
+ * Order matters and is enforced by the callers, never skipped:
+ *   1. Held escrow is refunded to the client FIRST (100%, both shares
+ *      reversed). If any held contract cannot be refunded, this throws
+ *      BEFORE anything is deleted and the caller refuses.
+ *   2. Held cancellation-fee shares ($80) owed to this user go back to
+ *      the canceller who paid them.
+ *   3. The identifiers are banned for life (hashes only).
+ *   4. Personal content is deleted (profile, services, requests,
+ *      proposals, messages, files/blobs incl. INE/cédula, identity
+ *      data). Financial/audit rows are PRESERVED as platform records:
+ *      payments, payouts, contracts (financial rows), weekly logs,
+ *      invoices, admin_audit_log, form_submission_emails and the
+ *      appeals themselves stay, with free-text personal content
+ *      blanked (contract scope/deliverables, CFDI receptor data).
+ *   5. The account row itself is ANONYMIZED IN PLACE (see step 5):
+ *      erasing the row is impossible without breaking every foreign
+ *      key the preserved records point at (contracts, payments,
+ *      payouts, subscriptions, sessions… — all REFERENCES users(id)
+ *      with FK enforcement on, and setting them to 0 violates it).
+ *      No name, email, phone, location, avatar or password survives;
+ *      the status becomes "deleted" and the account can never sign in
+ *      or be reactivated. From the person's side the account is gone
+ *      for good; the row is only a key for the preserved money trail.
+ */
+async function deleteAccountPermanently(
+  db: Db,
+  ctx: Ctx,
+  userId: number,
+  reason: string,
+): Promise<{ refundedContracts: number[] }> {
+  const u = (await db.select().from(schema.users).where(eq(schema.users.id, userId)).limit(1))[0];
+  if (!u) return { refundedContracts: [] };
+  // 1. Escrow guard: resolve FIRST, or refuse by throwing.
+  const held = await pendingEscrowContracts(db, userId);
+  const refundedContracts: number[] = [];
+  for (const c of held) {
+    const ok = await refundHeldEscrowContract(db, c);
+    if (!ok) {
+      throw new Error(
+        `No se puede eliminar esta cuenta: la contratación “${c.title}” tiene un pago retenido en KYVA ESCROW sin un pago confirmado que reembolsar. Resuelve el escrow manualmente en KYVA ADMIN antes de eliminar la cuenta.`,
+      );
+    }
+    refundedContracts.push(c.id);
+  }
+  // 2. Held $80 cancel-fee shares owed to this user return to whoever paid them.
+  const allBookings = await db.select().from(schema.bookings);
+  for (const b of allBookings) {
+    if ((b.cancelFeeOtherHeld ?? 0) <= 0) continue;
+    const recipientId = b.cancelledBy === b.clientId ? b.professionalId : b.clientId;
+    if (recipientId !== userId || !b.cancelledBy) continue;
+    await creditWallet(db, b.cancelledBy, b.cancelFeeOtherHeld);
+    await db.update(schema.bookings).set({ cancelFeeOtherHeld: 0 }).where(eq(schema.bookings.id, b.id));
+  }
+  // 3. Lifetime ban (hashes only).
+  await banUserIdentity(db, u, reason);
+  // Collect every owned blob key before the rows go away.
+  const blobKeys: string[] = [];
+  if (u.avatarBlobKey) blobKeys.push(u.avatarBlobKey);
+  const profRows = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, userId));
+  for (const p of profRows) if (p.bannerBlobKey) blobKeys.push(p.bannerBlobKey);
+  const verRows = await db.select().from(schema.verifications).where(eq(schema.verifications.userId, userId));
+  for (const v of verRows) if (v.cedulaBlobKey) blobKeys.push(v.cedulaBlobKey);
+  const idv = await getIdentity(db, userId);
+  if (idv?.frontBlobKey) blobKeys.push(idv.frontBlobKey);
+  if (idv?.backBlobKey) blobKeys.push(idv.backBlobKey);
+  const proofRows = await db.select().from(schema.paymentVerifications).where(eq(schema.paymentVerifications.userId, userId));
+  for (const v of proofRows) if (v.proofBlobKey) blobKeys.push(v.proofBlobKey);
+  const myStories = await db.select().from(schema.successStories).where(eq(schema.successStories.userId, userId));
+  for (const st of myStories) if (st.mediaBlobKey) blobKeys.push(st.mediaBlobKey);
+  const myReviews = await db.select().from(schema.reviews).where(or(eq(schema.reviews.clientId, userId), eq(schema.reviews.professionalId, userId)));
+  for (const r of myReviews) {
+    try {
+      const keys = JSON.parse(r.imageKeys || "[]") as unknown;
+      if (Array.isArray(keys)) for (const k of keys) if (typeof k === "string" && k) blobKeys.push(k);
+    } catch { /* corrupt keys degrade to none */ }
+  }
+  const myConvs = await db.select().from(schema.conversations).where(or(eq(schema.conversations.clientId, userId), eq(schema.conversations.professionalId, userId)));
+  if (myConvs.length > 0) {
+    const msgs = await db.select().from(schema.messages).where(inArray(schema.messages.conversationId, myConvs.map((c) => c.id)));
+    for (const m of msgs) {
+      if (m.imageBlobKey) blobKeys.push(m.imageBlobKey);
+      if (m.audioBlobKey) blobKeys.push(m.audioBlobKey);
+    }
+  }
+  const myAppeals = await db.select().from(schema.suspensionAppeals).where(eq(schema.suspensionAppeals.userId, userId));
+  for (const a of myAppeals) {
+    try {
+      const keys = JSON.parse(a.evidenceBlobKeys || "[]") as unknown;
+      if (Array.isArray(keys)) for (const k of keys) if (typeof k === "string" && k) blobKeys.push(k);
+    } catch { /* corrupt keys degrade to none */ }
+  }
+  // 4a. Financial/audit rows are PRESERVED as platform records and
+  // keep pointing at this account's row (step 5 anonymizes it in
+  // place): every one of them REFERENCES users(id) with FK enforcement
+  // on, so blanking the reference to 0 would throw
+  // SQLITE_CONSTRAINT_FOREIGNKEY and abort the deletion halfway (the
+  // exact failure the sandbox caught: ban inserted, account alive).
+  // Only free-text personal content is blanked here.
+  const myContracts = await db.select().from(schema.contracts).where(or(eq(schema.contracts.clientId, userId), eq(schema.contracts.professionalId, userId)));
+  for (const c of myContracts) {
+    await db
+      .update(schema.contracts)
+      .set({ scope: "", deliverables: "" })
+      .where(eq(schema.contracts.id, c.id));
+  }
+  await db.update(schema.invoices).set({ receptorRfc: "", receptorRazonSocial: "", receptorRegimen: "", receptorCp: "" }).where(or(eq(schema.invoices.clientId, userId), eq(schema.invoices.professionalId, userId)));
+  // 4b. Delete personal content — in DEPENDENCY order. SQLite
+  // enforces foreign keys on every connection, so a child row must go
+  // before its parent; the sandbox caught this twice (first the
+  // contracts → 0 update, then profiles blocked by bookings/stories
+  // still referencing them). Preserved contracts keep their money
+  // rows but lose the link to content that is about to be deleted
+  // (proposalId/serviceId are nullable on contracts).
+  // 4b-1. Unlink preserved contracts from this user's proposals/services.
+  await db.update(schema.contracts).set({ proposalId: null }).where(eq(schema.contracts.professionalId, userId));
+  await db.update(schema.contracts).set({ serviceId: null }).where(eq(schema.contracts.professionalId, userId));
+  // 4b-2. Conversations: signals + conference summaries reference
+  // calls, conferences reference conversations too — all of them go
+  // before messages/calls, and conversations go before requests
+  // (conversations.request_id references requests).
+  for (const c of myConvs) {
+    const callRows = await db.select({ id: schema.calls.id }).from(schema.calls).where(eq(schema.calls.conversationId, c.id));
+    for (const cl of callRows) {
+      await db.delete(schema.callSignals).where(eq(schema.callSignals.callId, cl.id));
+      await db.delete(schema.conferences).where(eq(schema.conferences.callId, cl.id));
+    }
+    await db.delete(schema.conferences).where(eq(schema.conferences.conversationId, c.id));
+    await db.delete(schema.messages).where(eq(schema.messages.conversationId, c.id));
+    await db.delete(schema.calls).where(eq(schema.calls.conversationId, c.id));
+    await db.delete(schema.conversations).where(eq(schema.conversations.id, c.id));
+  }
+  // Sweep for call rows not tied to a conversation of this user.
+  const sweptCalls = await db.select({ id: schema.calls.id }).from(schema.calls).where(or(eq(schema.calls.callerId, userId), eq(schema.calls.calleeId, userId)));
+  for (const cl of sweptCalls) {
+    await db.delete(schema.callSignals).where(eq(schema.callSignals.callId, cl.id));
+    await db.delete(schema.conferences).where(eq(schema.conferences.callId, cl.id));
+  }
+  await db.delete(schema.callSignals).where(eq(schema.callSignals.senderId, userId));
+  await db.delete(schema.conferences).where(or(eq(schema.conferences.createdById, userId), eq(schema.conferences.otherId, userId)));
+  await db.delete(schema.calls).where(or(eq(schema.calls.callerId, userId), eq(schema.calls.calleeId, userId)));
+  // 4b-3. Bookings (agenda) go before profiles/services: they
+  // reference both. Held $80 shares were already returned in step 2.
+  await db.delete(schema.bookings).where(or(eq(schema.bookings.clientId, userId), eq(schema.bookings.professionalId, userId)));
+  // 4b-4. Requests + proposals (proposals first; the contract link to
+  // this user's proposals was already nulled in 4b-1).
+  const myRequests = await db.select().from(schema.requests).where(eq(schema.requests.clientId, userId));
+  for (const r of myRequests) {
+    await db.delete(schema.proposals).where(eq(schema.proposals.requestId, r.id));
+    await db.delete(schema.requests).where(eq(schema.requests.id, r.id));
+  }
+  await db.delete(schema.proposals).where(eq(schema.proposals.professionalId, userId));
+  // 4b-5. Stories (likes first — stories reference profiles).
+  for (const st of myStories) {
+    await db.delete(schema.successStoryLikes).where(eq(schema.successStoryLikes.storyId, st.id));
+  }
+  await db.delete(schema.successStories).where(eq(schema.successStories.userId, userId));
+  await db.delete(schema.successStoryLikes).where(eq(schema.successStoryLikes.userId, userId));
+  // 4b-6. Profiles last among the public content: services, views and
+  // favorites reference them (bookings already gone in 4b-3).
+  for (const p of profRows) {
+    await db.delete(schema.services).where(eq(schema.services.profileId, p.id));
+    await db.delete(schema.profileViews).where(eq(schema.profileViews.profileId, p.id));
+    await db.delete(schema.favorites).where(eq(schema.favorites.profileId, p.id));
+    await db.delete(schema.profiles).where(eq(schema.profiles.id, p.id));
+  }
+  // 4b-7. Everything else (no inbound foreign keys).
+  await db.delete(schema.favorites).where(eq(schema.favorites.userId, userId));
+  await db.delete(schema.reviews).where(or(eq(schema.reviews.clientId, userId), eq(schema.reviews.professionalId, userId)));
+  await db.delete(schema.notifications).where(eq(schema.notifications.userId, userId));
+  await db.delete(schema.passwordResets).where(eq(schema.passwordResets.userId, userId));
+  await db.delete(schema.verifications).where(eq(schema.verifications.userId, userId));
+  await db.delete(schema.identityVerifications).where(eq(schema.identityVerifications.userId, userId));
+  await db.delete(schema.fiscalProfiles).where(eq(schema.fiscalProfiles.userId, userId));
+  await db.delete(schema.savedSearches).where(eq(schema.savedSearches.userId, userId));
+  await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, userId));
+  await db.delete(schema.skillTests).where(eq(schema.skillTests.userId, userId));
+  await db.delete(schema.recurringPlans).where(or(eq(schema.recurringPlans.clientId, userId), eq(schema.recurringPlans.professionalId, userId)));
+  await revokeSessions(db, userId);
+  // 5. Anonymize the account row in place (see the doc comment above):
+  // the person is gone for good — no name, email, phone, location,
+  // avatar or password survives, status "deleted" can never sign in
+  // (resolveSession requires "active", assertAccountActive rejects
+  // "deleted") and can never be reactivated — but the row stays so
+  // the preserved financial/audit records keep valid foreign keys.
+  await db
+    .update(schema.users)
+    .set({
+      name: "Cuenta eliminada",
+      email: `eliminada-${userId}@kyva.internal`,
+      username: "",
+      phone: "",
+      location: "",
+      passwordHash: LOCKED_PASSWORD_HASH,
+      status: "deleted",
+      suspendedAt: null,
+      suspensionReason: "",
+      appealDeadlineAt: null,
+      avatarBlobKey: "",
+      emailVerified: false,
+      phoneVerified: false,
+      mustChangePassword: true,
+    })
+    .where(eq(schema.users.id, userId));
+  // 6. Delete owned blobs (best-effort: a missing blob never blocks the deletion).
+  for (const key of blobKeys) {
+    try { await ctx.blobs.delete(key); } catch { /* best-effort */ }
+  }
+  return { refundedContracts };
+}
+
+/**
+ * Lazy expiry pass: accounts suspended 30+ days ago with NO appeal
+ * filed are deleted permanently + banned for life — the same outcome
+ * as a rejected appeal (owner-confirmed interpretation: the deadline
+ * is to APPEAL; decision time after a timely appeal is not capped, so
+ * a pending appeal never expires). Runs on bootstrap and on
+ * appeals-queue reads; one blocked account (unresolvable escrow) is
+ * skipped and left for KYVA ADMIN instead of failing the pass.
+ */
+async function processExpiredSuspensions(db: Db, ctx: Ctx): Promise<number> {
+  const rows = await db.select().from(schema.users).where(eq(schema.users.status, "suspended"));
+  let deleted = 0;
+  for (const u of rows) {
+    if (!u.appealDeadlineAt || u.appealDeadlineAt.getTime() > Date.now()) continue;
+    const pending = await db
+      .select()
+      .from(schema.suspensionAppeals)
+      .where(and(eq(schema.suspensionAppeals.userId, u.id), eq(schema.suspensionAppeals.kind, "suspension"), eq(schema.suspensionAppeals.status, "pending")));
+    if (pending.length > 0) continue;
+    try {
+      await deleteAccountPermanently(db, ctx, u.id, "expired");
+      await logAdminAction(db, {
+        actorId: 0,
+        actorName: "KYVA (sistema)",
+        actorRole: "admin",
+        action: "appeal_expired",
+        targetType: "user",
+        targetId: u.id,
+        targetName: u.name,
+        detail: "30 días sin apelar: cuenta eliminada de forma permanente y vetada de por vida.",
+      });
+      deleted++;
+    } catch {
+      // Unresolvable escrow (or any other blocker) leaves the account
+      // suspended for KYVA ADMIN to resolve by hand.
+      continue;
+    }
+  }
+  return deleted;
 }
 
 // ---------- KYVA PAY provider (Stripe Connect) ----------
@@ -429,6 +828,14 @@ async function settleContractPayment(
   payerId: number,
   method: PayMethod,
 ): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutId: number; payoutReference: string; mode: "immediate" | "escrow"; discountApplied: number }> {
+  // THE settlement funnel: every contract charge (KYVA PAY card,
+  // Mercado Pago confirmation, SPEI/OXXO admin approval, recurring
+  // charges) flows through here. A suspended professional is never
+  // paid — not even a held payout — and a suspended payer never pays.
+  if (await isSuspended(db, contract.professionalId)) {
+    throw new Error("El profesional de esta contratación está suspendido: el pago no se puede liquidar mientras su cuenta siga suspendida. Si su apelación sale a su favor, podrás pagar de nuevo.");
+  }
+  if (await isSuspended(db, payerId)) throw new Error(SUSPENDED_MSG);
   const immediate = await isImmediateTrack(db, contract.clientId, contract.professionalId);
   const mode: "immediate" | "escrow" = immediate ? "immediate" : "escrow";
   const { commission, proNet } = splitServicePayment(contract.amount);
@@ -499,6 +906,9 @@ async function settleContractPayment(
 /** Releases a held escrow settlement to the professional (idempotent). */
 async function releaseEscrow(db: Db, contract: ContractRow, auto: boolean): Promise<boolean> {
   if (contract.escrowStatus !== "held") return false;
+  // A suspended professional's escrow stays held: the lazy auto-release
+  // pass skips it and releases it only after reactivation.
+  if (await isSuspended(db, contract.professionalId)) return false;
   const pay = (
     await db
       .select()
@@ -534,10 +944,10 @@ async function processEscrowAutoReleases(db: Db): Promise<void> {
   const held = await db
     .select()
     .from(schema.contracts)
-    .where(and(eq(schema.contracts.escrowStatus, "held"), eq(schema.contracts.status, "delivered")));
+    .where(and(eq(schema.contracts.escrowStatus, "held"), inArray(schema.contracts.status, ["delivered", "completed"])));
   const now = Date.now();
   for (const c of held) {
-    if (c.deliveredAt && now - c.deliveredAt.getTime() >= ESCROW_AUTO_RELEASE_MS) {
+    if (c.status === "completed" || (c.deliveredAt && now - c.deliveredAt.getTime() >= ESCROW_AUTO_RELEASE_MS)) {
       await releaseEscrow(db, c, true);
     }
   }
@@ -557,6 +967,10 @@ async function maybeRewardReferral(db: Db, clientId: number): Promise<void> {
     .from(schema.contracts)
     .where(and(eq(schema.contracts.clientId, clientId), eq(schema.contracts.status, "completed")));
   if (completed.length === 0) return;
+  // Both sides must be active to be credited: a suspended side is
+  // NOT marked rewarded, so the reward is retried after reactivation
+  // instead of silently vanishing.
+  if ((await isSuspended(db, r.referrerId)) || (await isSuspended(db, clientId))) return;
   await db
     .update(schema.referrals)
     .set({ status: "rewarded", rewardMxn: REFERRAL_REWARD_MXN, rewardedAt: new Date() })
@@ -603,6 +1017,7 @@ async function notifyDemandSearches(db: Db, request: typeof schema.requests.$inf
   const notified = new Set<number>();
   for (const s of searches) {
     if (s.userId === request.clientId || notified.has(s.userId)) continue;
+    if (await isSuspended(db, s.userId)) continue;
     if (savedSearchMatchesRequest(s, request)) {
       notified.add(s.userId);
       await notify(db, s.userId, "search_alert", `Alerta de demanda: nueva solicitud que coincide con tu búsqueda guardada — “${request.title}” (${request.category}${request.location ? `, ${request.location}` : ""}).`);
@@ -1690,7 +2105,7 @@ async function recentSecurityEvents(db: Db, email: string, kind: "login_fail" | 
   return rows.filter((r) => r.createdAt >= since).length;
 }
 
-async function logSecurityEvent(db: Db, email: string, kind: "login_fail" | "login_ok" | "register" | "honeypot") {
+async function logSecurityEvent(db: Db, email: string, kind: "login_fail" | "login_ok" | "register" | "honeypot" | "banned_register") {
   await db.insert(schema.securityEvents).values({ email, kind });
 }
 
@@ -1897,7 +2312,12 @@ async function sendPushToUser(db: Db, userId: number, kind: string, text: string
 }
 
 async function notify(db: Db, userId: number, kind: string, text: string) {
+  // The in-app row is history and must survive (an approved appeal
+  // restores the account with its notifications intact), but a
+  // suspended user gets NO push — except the suspension / reactivation
+  // notice itself (kind "suspension"), which must keep reaching them.
   await db.insert(schema.notifications).values({ userId, kind, text });
+  if (kind !== "suspension" && (await isSuspended(db, userId))) return;
   // Web Push fan-out: the same event reaches the user's phone as an
   // app notification even with KYVA closed. Fire-and-forget — a push
   // failure must never fail the action that raised the notification.
@@ -2126,7 +2546,7 @@ async function assertBookingSlot(db: Db, professionalId: number, date: string, t
   }
 }
 
-type ChatAccessReason = "contract" | "proposal" | "purchase" | "membership" | "purchase_required" | "plan_required";
+type ChatAccessReason = "contract" | "proposal" | "purchase" | "membership" | "purchase_required" | "plan_required" | "suspended";
 type ChatAccess = { canSend: boolean; reason: ChatAccessReason; needsPlan: string };
 
 /**
@@ -2149,6 +2569,13 @@ type ChatAccess = { canSend: boolean; reason: ChatAccessReason; needsPlan: strin
  *    as the fallback.
  */
 async function conversationAccess(db: Db, conv: ConvRow, senderId: number): Promise<ChatAccess> {
+  // Suspension is enforced on the COUNTERPARTY too, not just the
+  // caller: when either participant is suspended the conversation is
+  // read-only for both sides until reactivation.
+  const otherId = conv.clientId === senderId ? conv.professionalId : conv.clientId;
+  if ((await isSuspended(db, senderId)) || (await isSuspended(db, otherId))) {
+    return { canSend: false, reason: "suspended", needsPlan: "" };
+  }
   if (conv.contractId) {
     const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, conv.contractId)).limit(1);
     const c = rows[0];
@@ -2184,6 +2611,9 @@ async function conversationAccess(db: Db, conv: ConvRow, senderId: number): Prom
 
 /** The user-facing rejection for a locked conversation, by side. */
 function chatLockedError(conv: ConvRow, senderId: number, access: ChatAccess): Error {
+  if (access.reason === "suspended") {
+    return new Error(SUSPENDED_PEER_MSG);
+  }
   if (access.reason === "purchase_required") {
     return new Error(
       conv.clientId === senderId
@@ -2315,10 +2745,16 @@ function textMatches(haystack: string, query: string): boolean {
 }
 
 async function ratingFor(db: Db, professionalUserId: number) {
-  const rows = await db
-    .select()
-    .from(schema.reviews)
-    .where(eq(schema.reviews.professionalId, professionalUserId));
+  // Reviews authored by suspended clients are hidden (suspended =
+  // invisible), never counted toward the rating.
+  const allUsers = await db.select().from(schema.users);
+  const suspendedIds = new Set(allUsers.filter((u) => u.status === "suspended").map((u) => u.id));
+  const rows = (
+    await db
+      .select()
+      .from(schema.reviews)
+      .where(eq(schema.reviews.professionalId, professionalUserId))
+  ).filter((r) => !suspendedIds.has(r.clientId));
   if (rows.length === 0) return { rating: null as number | null, reviewCount: 0 };
   const avg =
     rows.reduce(
@@ -2351,10 +2787,14 @@ async function reviewImageUrls(ctx: Ctx, raw: string): Promise<string[]> {
  * service link (proposal-based or pre-link hires) count only toward
  * the professional's overall rating, never invented per service. */
 async function serviceReviewStats(db: Db, professionalUserId: number) {
-  const revs = await db
-    .select()
-    .from(schema.reviews)
-    .where(eq(schema.reviews.professionalId, professionalUserId));
+  const allUsers = await db.select().from(schema.users);
+  const suspendedIds = new Set(allUsers.filter((u) => u.status === "suspended").map((u) => u.id));
+  const revs = (
+    await db
+      .select()
+      .from(schema.reviews)
+      .where(eq(schema.reviews.professionalId, professionalUserId))
+  ).filter((r) => !suspendedIds.has(r.clientId));
   const byService = new Map<number, { sum: number; count: number }>();
   for (const r of revs) {
     const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, r.contractId)).limit(1))[0];
@@ -2472,10 +2912,15 @@ type ProfileRow = typeof schema.profiles.$inferSelect;
 /** Real completed contracts of a professional (status completed only). */
 async function completedContractsCount(db: Db, professionalUserId: number): Promise<number> {
   const rows = await db
-    .select({ id: schema.contracts.id })
+    .select({ id: schema.contracts.id, clientId: schema.contracts.clientId })
     .from(schema.contracts)
     .where(and(eq(schema.contracts.professionalId, professionalUserId), eq(schema.contracts.status, "completed")));
-  return rows.length;
+  if (rows.length === 0) return 0;
+  const clients = await db.select().from(schema.users).where(inArray(schema.users.id, rows.map((r) => r.clientId)));
+  const suspendedIds = new Set(clients.filter((u) => u.status === "suspended").map((u) => u.id));
+  const pro = (await db.select().from(schema.users).where(eq(schema.users.id, professionalUserId)).limit(1))[0];
+  if (pro?.status === "suspended") return 0;
+  return rows.filter((r) => !suspendedIds.has(r.clientId)).length;
 }
 
 /** Latest skill-test attempt of a user in a category (null if none). */
@@ -3357,6 +3802,9 @@ const requestShape = z.object({
   desiredDate: z.string(),
   status: z.string(),
   proposalCount: z.number(),
+  // True when the requesting client is suspended (their request is
+  // hidden from everyone but the owner and KYVA ADMIN).
+  clientSuspended: z.boolean(),
   createdAt: z.string(),
 });
 
@@ -3365,6 +3813,13 @@ type RequestRow = typeof schema.requests.$inferSelect;
 async function toRequest(db: Db, r: RequestRow) {
   const client = await db.select().from(schema.users).where(eq(schema.users.id, r.clientId)).limit(1);
   const props = await db.select().from(schema.proposals).where(eq(schema.proposals.requestId, r.id));
+  // proposalCount counts LIVE proposals only: a suspended
+  // professional's proposal is still listed (flagged) for the owner,
+  // but it never counts as an available offer.
+  const propUsers = props.length > 0
+    ? await db.select().from(schema.users).where(inArray(schema.users.id, props.map((p) => p.professionalId)))
+    : [];
+  const suspendedPros = new Set(propUsers.filter((u) => u.status === "suspended").map((u) => u.id));
   return {
     id: r.id,
     clientId: r.clientId,
@@ -3380,7 +3835,8 @@ async function toRequest(db: Db, r: RequestRow) {
     urgency: r.urgency,
     desiredDate: r.desiredDate,
     status: r.status,
-    proposalCount: props.length,
+    proposalCount: props.filter((p) => !suspendedPros.has(p.professionalId)).length,
+    clientSuspended: client[0]?.status === "suspended",
     createdAt: r.createdAt.toISOString(),
   };
 }
@@ -3398,6 +3854,9 @@ const proposalShape = z.object({
   deliverables: z.string(),
   terms: z.string(),
   status: z.string(),
+  // True when the proposing professional is suspended: the proposal
+  // can be rejected but never accepted or changed.
+  professionalSuspended: z.boolean(),
   createdAt: z.string(),
 });
 
@@ -3418,6 +3877,7 @@ async function toProposal(db: Db, p: ProposalRow) {
     deliverables: p.deliverables,
     terms: p.terms,
     status: p.status,
+    professionalSuspended: pro[0]?.status === "suspended",
     createdAt: p.createdAt.toISOString(),
   };
 }
@@ -3511,10 +3971,13 @@ const SCHEMA_TABLES: string[] = [
   "mp_payments", "fiscal_profiles", "invoices",
   "time_entries", "weekly_logs", "sessions",
   "form_submission_emails", "admin_audit_log",
+  "suspension_appeals", "banned_identities",
 ];
 
 const SCHEMA_COLUMNS: Array<[string, string]> = [
   ["users", "username"], ["users", "theme_pref"], ["users", "lang_pref"],
+  ["users", "suspended_at"], ["users", "suspension_reason"], ["users", "appeal_deadline_at"],
+  ["bookings", "cancel_fee_other_held"],
   ["users", "chat_public_key"], ["users", "chat_key_backup"],
   ["users", "tour_completed_at"], ["users", "avatar_blob_key"],
   ["users", "wallet_balance_mxn"], ["users", "referral_code"],
@@ -3646,11 +4109,15 @@ async function applyWalletDepositMp(db: Db, userId: number, gross: number, metho
  */
 async function applyMpEffects(db: Db, mp: MpRow): Promise<void> {
   const ledgerMethod: PayMethod = mp.mpMethod === "oxxo" ? "oxxo" : "mercadopago";
+  // A suspended payer or payee blocks the whole effect: the MP row
+  // stays unconfirmed and the admin queue keeps it pending.
+  if (await isSuspended(db, mp.userId)) throw new Error(SUSPENDED_MSG);
   if (mp.purpose === "contract") {
     if (!mp.contractId) throw new Error("Este pago no está ligado a una contratación.");
     const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, mp.contractId)).limit(1);
     const c = rows[0];
     if (!c || c.clientId !== mp.userId) throw new Error("Contratación no encontrada para este pago.");
+    if (await isSuspended(db, c.professionalId)) throw new Error(SUSPENDED_PEER_MSG);
     if (c.status !== "pending_payment") throw new Error("Esta contratación ya no está pendiente de pago: el pago de OXXO llegó después de otro pago o de una cancelación. KYVA ADMIN debe revisar la devolución.");
     const existing = await db
       .select()
@@ -3728,6 +4195,10 @@ async function hasPendingVerification(db: Db, userId: number, kind: PaymentVerif
 async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number, method: PayMethod): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutReference: string }> {
   const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, log.contractId)).limit(1))[0];
   if (!c) throw new Error("Contratación no encontrada.");
+  if (await isSuspended(db, c.professionalId)) {
+    throw new Error("El profesional de esta contratación está suspendido: el registro semanal no se puede pagar mientras su cuenta siga suspendida.");
+  }
+  if (await isSuspended(db, payerId)) throw new Error(SUSPENDED_MSG);
   const { commission, proNet } = splitServicePayment(log.totalAmountMxn);
   const reference = ref("KYVA-PAY");
   const [pay] = await db
@@ -3772,6 +4243,15 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
  * is still applicable, so a late approval can never double-settle.
  */
 async function applyPaymentVerification(db: Db, v: PaymentVerificationRow): Promise<void> {
+  // Throws BEFORE any write, so the verification row stays pendiente
+  // in the admin queue instead of settling money to/from a suspended
+  // account. Admin sees the exact conflict and can retry after
+  // reactivation (or refund manually).
+  if (await isSuspended(db, v.userId)) throw new Error(SUSPENDED_MSG);
+  if (v.contractId) {
+    const cc = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, v.contractId)).limit(1))[0];
+    if (cc && (await isSuspended(db, cc.professionalId))) throw new Error(SUSPENDED_PEER_MSG);
+  }
   if (v.channel === "oxxo" && v.mpPaymentId) {
     const mp = (await db.select().from(schema.mpPayments).where(eq(schema.mpPayments.id, v.mpPaymentId)).limit(1))[0];
     if (!mp) throw new Error("La ficha de Mercado Pago ligada a esta verificación ya no existe.");
@@ -3948,6 +4428,9 @@ export const Actions = {
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
+      // Lazy expiry: suspensions whose 30 days passed with NO appeal
+      // filed are deleted + banned here (see processExpiredSuspensions).
+      await processExpiredSuspensions(db, ctx);
       await ensureShowcaseProfiles(db);
       const cats = await db.select().from(schema.categories);
       const allProfiles = await db.select().from(schema.profiles);
@@ -4006,10 +4489,13 @@ export const Actions = {
           };
         }),
       );
-      const completed = await db
-        .select({ id: schema.contracts.id })
+      const completedRows = await db
+        .select({ id: schema.contracts.id, clientId: schema.contracts.clientId, professionalId: schema.contracts.professionalId })
         .from(schema.contracts)
         .where(eq(schema.contracts.status, "completed"));
+      const completed = completedRows.filter(
+        (c) => !suspendedIds.has(c.clientId) && !suspendedIds.has(c.professionalId),
+      );
       return {
         categories,
         featured,
@@ -4071,6 +4557,13 @@ export const Actions = {
       await logSecurityEvent(db, email, "register");
       const dup = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
       if (dup.length > 0) throw new Error("Ya existe una cuenta con este correo. Inicia sesión.");
+      // Lifetime ban: a vetado de por vida cannot register again with
+      // the same email or phone. The message is deliberately generic —
+      // it never reveals the ban list or which identifier matched.
+      if (await isBannedIdentity(db, { email, phone: args.phone })) {
+        await logSecurityEvent(db, email, "banned_register");
+        throw new Error("No se pudo crear la cuenta. Inténtalo de nuevo.");
+      }
       assertPasswordStrength(args.password, email);
       // Resolve the inviter (if any) BEFORE inserting, so a self-code
       // or an unknown code simply means "no referral".
@@ -4131,7 +4624,17 @@ export const Actions = {
       email: z.string().trim().email().max(120),
       password: z.string().min(1).max(72),
     }),
-    response: z.object({ user: userShape, sessionToken: z.string() }),
+    response: z.object({
+      user: userShape,
+      sessionToken: z.string(),
+      // True only for a suspended account: the token is RESTRICTED —
+      // it opens only getSuspensionStatus / submitAppeal / getMyAppeal
+      // (whitelist in api/_lib/runtime.ts), so the user can see their
+      // 30-day deadline and file their one appeal while suspended.
+      suspended: z.boolean().default(false),
+      suspensionReason: z.string().default(""),
+      appealDeadlineAt: z.string().default(""),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -4184,14 +4687,26 @@ export const Actions = {
         await logSecurityEvent(db, email, "login_fail");
         throw new Error(ADMIN_SETUP_REQUIRED_MSG);
       }
-      if (u.status === "suspended") throw new Error("Esta cuenta está suspendida. Contacta a soporte KYVA.");
+      if (u.status === "suspended") {
+        // Restricted session: the user can ONLY see their suspension
+        // status and file their appeal (see the authorize whitelist).
+        // Every other call still returns the suspended 401.
+        await logSecurityEvent(db, email, "login_ok");
+        return {
+          user: toUser(u),
+          sessionToken: await issueSession(db, u.id),
+          suspended: true,
+          suspensionReason: u.suspensionReason,
+          appealDeadlineAt: u.appealDeadlineAt ? u.appealDeadlineAt.toISOString() : "",
+        };
+      }
       await logSecurityEvent(db, email, "login_ok");
       // Transparent upgrade: v2 and legacy hashes are re-stored as v3
       // (PBKDF2-HMAC-SHA-256) on the next successful sign-in.
       if (matched === "legacy" || matched === "v2") {
         await db.update(schema.users).set({ passwordHash: await hashPassword(args.password) }).where(eq(schema.users.id, u.id));
       }
-      return { user: toUser(u), sessionToken: await issueSession(db, u.id) };
+      return { user: toUser(u), sessionToken: await issueSession(db, u.id), suspended: false, suspensionReason: "", appealDeadlineAt: "" };
     },
   }),
 
@@ -4762,6 +5277,19 @@ export const Actions = {
       // Company accounts publish under their business name: a company
       // profile without it would show in the marketplace as a person.
       const ownerRows = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
+      // A lifetime-banned identity cannot create another profile — even
+      // under a different email — when the phone or identity document
+      // matches the ban list. Generic message, as in register.
+      if (ownerRows[0]) {
+        const ownerIdv = await getIdentity(db, args.userId);
+        if (await isBannedIdentity(db, {
+          email: ownerRows[0].email,
+          phone: ownerRows[0].phone,
+          docNumber: ownerIdv?.docNumber || ownerIdv?.curp || "",
+        })) {
+          throw new Error("No se pudo guardar el perfil. Inténtalo de nuevo.");
+        }
+      }
       if (ownerRows[0]?.accountType === "company" && !args.businessName.trim()) {
         throw new Error("Las cuentas de empresa deben indicar el nombre de la empresa: es el nombre que verán los clientes en el marketplace.");
       }
@@ -4921,7 +5449,13 @@ export const Actions = {
       state: z.string().trim().min(10).max(200),
       redirectUri: z.string().trim().url().max(500),
     }),
-    response: z.object({ user: userShape, sessionToken: z.string() }),
+    response: z.object({
+      user: userShape,
+      sessionToken: z.string(),
+      suspended: z.boolean().default(false),
+      suspensionReason: z.string().default(""),
+      appealDeadlineAt: z.string().default(""),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -4973,19 +5507,34 @@ export const Actions = {
       const rows = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
       let u = rows[0];
       if (u) {
-        // Google sign-in never bypasses the admin forced-setup lock or
-        // a suspension — the same doors as password sign-in.
+        // Google sign-in never bypasses the admin forced-setup lock.
+        // A suspended account gets the same RESTRICTED session as
+        // password sign-in (appeal only) instead of a generic refusal.
         if (u.mustChangePassword) throw new Error(ADMIN_SETUP_REQUIRED_MSG);
-        if (u.status === "suspended") throw new Error("Esta cuenta está suspendida. Contacta a soporte KYVA.");
+        if (u.status === "suspended") {
+          return {
+            user: toUser(u),
+            sessionToken: await issueSession(db, u.id),
+            suspended: true,
+            suspensionReason: u.suspensionReason,
+            appealDeadlineAt: u.appealDeadlineAt ? u.appealDeadlineAt.toISOString() : "",
+          };
+        }
         if (!u.emailVerified) {
           await db.update(schema.users).set({ emailVerified: true }).where(eq(schema.users.id, u.id));
           u = { ...u, emailVerified: true };
         }
       } else {
-        // First Google sign-in creates the account. Its password is a
-        // random secret nobody knows (hashed like any other), so the
-        // account is reachable through Google or a future password set
-        // by its owner — never through a guessable default.
+        // First Google sign-in creates the account — unless the email
+        // belongs to a lifetime ban (generic message, as in register).
+        if (await isBannedIdentity(db, { email })) {
+          await logSecurityEvent(db, email, "banned_register");
+          throw new Error("No se pudo crear la cuenta. Inténtalo de nuevo.");
+        }
+        // Its password is a random secret nobody knows (hashed like
+        // any other), so the account is reachable through Google or a
+        // future password set by its owner — never through a guessable
+        // default.
         const [created] = await db
           .insert(schema.users)
           .values({
@@ -5001,7 +5550,7 @@ export const Actions = {
       }
       await logSecurityEvent(db, email, "login_ok");
       ctx.invalidateQueries();
-      return { user: toUser(u), sessionToken: await issueSession(db, u.id) };
+      return { user: toUser(u), sessionToken: await issueSession(db, u.id), suspended: false, suspensionReason: "", appealDeadlineAt: "" };
     },
   }),
 
@@ -5257,11 +5806,17 @@ export const Actions = {
         .from(schema.services)
         .where(and(eq(schema.services.profileId, p.id), eq(schema.services.active, true)))
         .orderBy(desc(schema.services.id));
-      const revRows = await db
+      const revRowsAll = await db
         .select()
         .from(schema.reviews)
         .where(eq(schema.reviews.professionalId, p.userId))
         .orderBy(desc(schema.reviews.id));
+      // Reviews by suspended clients are hidden, like their ratings.
+      const revClients = revRowsAll.length > 0
+        ? await db.select().from(schema.users).where(inArray(schema.users.id, revRowsAll.map((r) => r.clientId)))
+        : [];
+      const suspendedRevClients = new Set(revClients.filter((u) => u.status === "suspended").map((u) => u.id));
+      const revRows = revRowsAll.filter((r) => !suspendedRevClients.has(r.clientId));
       const reviews = await Promise.all(
         revRows.map(async (r) => {
           const c = await db.select().from(schema.users).where(eq(schema.users.id, r.clientId)).limit(1);
@@ -5328,6 +5883,11 @@ export const Actions = {
         ctx.invalidateQueries();
         return { isFavorite: false };
       }
+      const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.id, args.profileId)).limit(1))[0];
+      if (!prof) throw new Error("Perfil no encontrado.");
+      if (await isSuspended(db, prof.userId)) {
+        throw new Error("Este profesional está suspendido: no se puede guardar en favoritos mientras su cuenta siga suspendida.");
+      }
       await db.insert(schema.favorites).values({ userId: args.userId, profileId: args.profileId });
       ctx.invalidateQueries();
       return { isFavorite: true };
@@ -5337,20 +5897,23 @@ export const Actions = {
   listFavorites: defineAction({
     description: "Lists the user's saved favorite professionals.",
     request: z.object({ userId: z.number().int().positive() }),
-    response: z.object({ professionals: z.array(profileShape) }),
+    response: z.object({ professionals: z.array(profileShape), hiddenCount: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const favs = await db.select().from(schema.favorites).where(eq(schema.favorites.userId, args.userId)).orderBy(desc(schema.favorites.id));
       const userRows = await db.select().from(schema.users);
       const suspendedIds = new Set(userRows.filter((u) => u.status === "suspended").map((u) => u.id));
       const out = [];
+      let hiddenCount = 0;
       for (const f of favs) {
         const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, f.profileId)).limit(1);
         // A suspended professional's profile is unavailable everywhere,
         // favorites included — it comes back if the account is reactivated.
-        if (rows[0] && !suspendedIds.has(rows[0].userId)) out.push(await toProfile(db, rows[0], ctx));
+        if (!rows[0]) continue;
+        if (suspendedIds.has(rows[0].userId)) { hiddenCount++; continue; }
+        out.push(await toProfile(db, rows[0], ctx));
       }
-      return { professionals: out };
+      return { professionals: out, hiddenCount };
     },
   }),
 
@@ -5489,8 +6052,14 @@ export const Actions = {
           desiredDate: args.desiredDate,
         })
         .returning({ id: schema.requests.id });
-      // Smart matching: notify professionals in the same category.
-      const matches = await db.select().from(schema.profiles).where(eq(schema.profiles.category, args.category));
+      // Smart matching: notify professionals in the same category —
+      // suspended professionals are never matched or notified.
+      const allMatches = await db.select().from(schema.profiles).where(eq(schema.profiles.category, args.category));
+      const matchUsers = allMatches.length > 0
+        ? await db.select().from(schema.users).where(inArray(schema.users.id, allMatches.map((m) => m.userId)))
+        : [];
+      const suspendedMatch = new Set(matchUsers.filter((u) => u.status === "suspended").map((u) => u.id));
+      const matches = allMatches.filter((m) => !suspendedMatch.has(m.userId));
       for (const m of matches) {
         if (m.userId !== args.clientId) {
           await notify(db, m.userId, "request_match", `Nueva solicitud en ${args.category}: “${args.title}”.`);
@@ -5657,6 +6226,16 @@ export const Actions = {
       const rows = await db.select().from(schema.requests).where(eq(schema.requests.id, args.requestId)).limit(1);
       if (!rows[0]) throw new Error("Esta solicitud ya no está disponible.");
       const request = await toRequest(db, rows[0]);
+      // A suspended client's request is invisible by direct URL to
+      // everyone except its owner and KYVA ADMIN.
+      if (request.clientSuspended && args.viewerId !== request.clientId) {
+        const viewer = args.viewerId > 0
+          ? (await db.select().from(schema.users).where(eq(schema.users.id, args.viewerId)).limit(1))[0]
+          : undefined;
+        if (!viewer || viewer.accountType !== "admin") {
+          throw new Error("Esta solicitud ya no está disponible.");
+        }
+      }
       const propRows = await db
         .select()
         .from(schema.proposals)
@@ -5699,6 +6278,9 @@ export const Actions = {
       const reqRows = await db.select().from(schema.requests).where(eq(schema.requests.id, args.requestId)).limit(1);
       const req = reqRows[0];
       if (!req || req.status !== "open") throw new Error("Esta solicitud ya no acepta propuestas.");
+      if (await isSuspended(db, req.clientId)) {
+        throw new Error("El cliente de esta solicitud está suspendido: no se pueden enviar propuestas mientras su cuenta siga suspendida.");
+      }
       if (req.clientId === args.professionalId) throw new Error("No puedes enviar una propuesta a tu propia solicitud.");
       const dup = await db
         .select()
@@ -5793,6 +6375,12 @@ export const Actions = {
       const req = reqRows[0];
       if (!req || req.clientId !== args.userId) throw new Error("Solo el cliente dueño de la solicitud puede responder.");
       if (prop.status !== "sent" && prop.status !== "changes_requested") throw new Error("Esta propuesta ya fue respondida.");
+      // Accepting or requesting changes on a suspended professional's
+      // proposal would hire/pay someone who cannot work right now.
+      // Rejecting stays allowed: it closes the loop cleanly.
+      if (args.action !== "reject" && (await isSuspended(db, prop.professionalId))) {
+        throw new Error("El profesional de esta propuesta está suspendido: no se puede aceptar ni pedir cambios mientras su cuenta siga suspendida. Puedes rechazarla si ya no te interesa.");
+      }
       // One request, one hire: once a proposal was accepted the
       // request left the board (in_progress) and its terms became a
       // contract. Accepting a second proposal in silence would spawn
@@ -5936,6 +6524,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       if (args.clientId === args.professionalId) throw new Error("No puedes iniciar una conversación contigo mismo.");
       await assertAccountActive(db, args.clientId);
+      await assertCounterpartyActive(db, args.professionalId);
       await enforceRateLimit(db, `user:${args.clientId}`, "start_conversation", 30, 60);
       const existing = await db
         .select()
@@ -6007,6 +6596,7 @@ export const Actions = {
           lastAt: z.string(),
           unread: z.number(),
           contractId: z.number().nullable(),
+          otherSuspended: z.boolean(),
         }),
       ),
     }),
@@ -6044,6 +6634,7 @@ export const Actions = {
           lastAt: (last?.createdAt ?? c.createdAt).toISOString(),
           unread: msgs.filter((m) => m.senderId !== args.userId && m.readAt === null).length,
           contractId: c.contractId ?? null,
+          otherSuspended: other[0]?.status === "suspended",
         });
       }
       out.sort((a, b) => b.lastAt.localeCompare(a.lastAt));
@@ -6133,6 +6724,9 @@ export const Actions = {
         }),
       ),
       contractId: z.number().nullable(),
+      // True when the other participant is suspended: the thread is
+      // read-only (banner + disabled composer) until reactivation.
+      otherSuspended: z.boolean(),
       // The viewer's side of this conversation: only the professional
       // side may send KYVA PAY charges from inside the chat.
       myRole: z.enum(["client", "professional"]),
@@ -6239,6 +6833,7 @@ export const Actions = {
         shopProfileId,
         shopServices,
         contractId: conv.contractId ?? null,
+        otherSuspended: other[0]?.status === "suspended",
         myRole: conv.clientId === args.userId ? ("client" as const) : ("professional" as const),
       };
     },
@@ -6567,6 +7162,9 @@ export const Actions = {
           ipTransfer: z.boolean(),
           recurringPlanId: z.number(),
           referralDiscountMxn: z.number(),
+          // True when the OTHER party of this contract is suspended:
+          // money buttons stay disabled, Dispute stays enabled.
+          counterpartySuspended: z.boolean(),
           createdAt: z.string(),
           updatedAt: z.string(),
         }),
@@ -6625,6 +7223,9 @@ export const Actions = {
           ipTransfer: c.ipTransfer,
           recurringPlanId: c.recurringPlanId ?? 0,
           referralDiscountMxn: pay[0]?.referralDiscountMxn ?? 0,
+          counterpartySuspended: c.clientId === args.userId
+            ? pro[0]?.status === "suspended"
+            : client[0]?.status === "suspended",
           createdAt: c.createdAt.toISOString(),
           updatedAt: c.updatedAt.toISOString(),
         });
@@ -6660,6 +7261,7 @@ export const Actions = {
       if (!c || c.clientId !== args.userId) throw new Error("Contratación no encontrada.");
       if (c.billingType === "hourly") throw new Error("Este contrato es POR HORA: se paga semana a semana, solo por el registro semanal que apruebes (acción Pagar registro semanal).");
       if (c.status !== "pending_payment") throw new Error("Esta contratación ya no está pendiente de pago.");
+      await assertCounterpartyActive(db, c.professionalId);
       const existing = await db
         .select()
         .from(schema.payments)
@@ -6822,12 +7424,25 @@ export const Actions = {
       }
       const otherId = isClient ? c.professionalId : c.clientId;
       await notify(db, otherId, "contract", `${t.note} (“${c.title}”)`);
+      if (args.action === "cancel") {
+        // Hourly cancel auto-stops any running timer: no orphan time
+        // can accrue (or be billed) after the contract is closed.
+        await stopRunningTimers(db, c.id);
+      }
       if (args.action === "complete") {
         // Confirming receipt IS the delivery approval: a held escrow
-        // settlement is released to the professional in the same step.
+        // settlement is released to the professional in the same step —
+        // UNLESS the professional is suspended, in which case the
+        // contract still completes but the money stays held and the
+        // client is told the release waits for reactivation.
         if (c.escrowStatus === "held") {
           const fresh = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, c.id)).limit(1))[0];
-          if (fresh) await releaseEscrow(db, fresh, false);
+          if (fresh) {
+            const released = await releaseEscrow(db, fresh, false);
+            if (!released && (await isSuspended(db, c.professionalId))) {
+              await notify(db, c.clientId, "payment", `Confirmaste la recepción de “${c.title}”: la contratación quedó completada, pero la liquidación retenida en KYVA ESCROW seguirá en espera porque la cuenta del profesional está suspendida. Se liberará en cuanto su cuenta se reactive; si su apelación no procede, KYVA te devolverá el dinero.`);
+            }
+          }
         }
         // The client's first completed hire pays the referral reward
         // to both sides when the client arrived invited.
@@ -7067,6 +7682,7 @@ export const Actions = {
       const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
       if (!c || c.professionalId !== args.userId) throw new Error("Solo el profesional de este contrato puede enviar el registro semanal.");
       if (c.billingType !== "hourly") throw new Error("Este contrato no es por hora.");
+      if (["cancelled", "completed", "refunded"].includes(c.status)) throw new Error("Este contrato por hora ya está cerrado: no se pueden enviar más registros semanales.");
       await assertAccountActive(db, args.userId);
       await enforceRateLimit(db, `user:${args.userId}`, "submit_weekly_log", 30, 60);
       const logs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
@@ -7119,6 +7735,7 @@ export const Actions = {
       if (log.status !== "submitted") throw new Error("Este registro ya fue revisado.");
       await assertAccountActive(db, args.userId);
       const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, log.contractId)).limit(1))[0];
+      if (c && ["cancelled", "completed", "refunded"].includes(c.status)) throw new Error("Este contrato por hora ya está cerrado: su registro semanal ya no se puede revisar.");
       const now = new Date();
       if (args.action === "approve") {
         await db.update(schema.weeklyLogs).set({ status: "approved", clientNote: args.note, reviewedAt: now, updatedAt: now }).where(eq(schema.weeklyLogs.id, log.id));
@@ -7158,6 +7775,9 @@ export const Actions = {
       if (!log || log.clientId !== args.userId) throw new Error("Solo el cliente de este contrato puede pagar el registro semanal.");
       if (log.status !== "approved") throw new Error("Este registro no está aprobado y listo para pagar.");
       await assertAccountActive(db, args.userId);
+      const wc = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, log.contractId)).limit(1))[0];
+      if (wc && ["cancelled", "completed", "refunded"].includes(wc.status)) throw new Error("Este contrato por hora ya está cerrado: su registro semanal ya no se puede pagar.");
+      await assertCounterpartyActive(db, wc ? wc.professionalId : 0);
       await enforceRateLimit(db, `user:${args.userId}`, "pay_weekly_log", 10, 60);
       if (await hasPendingVerification(db, args.userId, "contract", null, null, log.id)) {
         throw new Error("Ya tienes un pago SPEI en verificación para este registro semanal. Espera la revisión de KYVA antes de intentar otro pago.");
@@ -7764,6 +8384,7 @@ export const Actions = {
         const c = rows[0];
         if (!c || c.clientId !== args.userId) throw new Error("Contratación no encontrada.");
         if (c.status !== "pending_payment") throw new Error("Esta contratación ya no está pendiente de pago.");
+        await assertCounterpartyActive(db, c.professionalId);
         const existing = await db
           .select()
           .from(schema.payments)
@@ -8203,6 +8824,11 @@ export const Actions = {
           reviewNote: z.string(),
           identityStatus: z.string(),
           identityLegalName: z.string(),
+          // Suspension state of the payer and of the payee (the
+          // professional on a contract payment): a suspended side
+          // blocks approval — the row must stay pending.
+          userStatus: z.string(),
+          counterpartyStatus: z.string(),
           createdAt: z.string(),
         }),
       ),
@@ -8217,9 +8843,14 @@ export const Actions = {
         const u = (await db.select().from(schema.users).where(eq(schema.users.id, v.userId)).limit(1))[0];
         const idv = await getIdentity(db, v.userId);
         let contractTitle = "";
+        let counterpartyStatus = "";
         if (v.contractId) {
           const c = await db.select().from(schema.contracts).where(eq(schema.contracts.id, v.contractId)).limit(1);
           contractTitle = c[0]?.title ?? "";
+          if (c[0]) {
+            const cp = (await db.select().from(schema.users).where(eq(schema.users.id, c[0].professionalId)).limit(1))[0];
+            counterpartyStatus = cp?.status ?? "";
+          }
         }
         out.push({
           id: v.id,
@@ -8239,6 +8870,8 @@ export const Actions = {
           reviewNote: v.reviewNote,
           identityStatus: idv?.status ?? "sin_documento",
           identityLegalName: idv?.legalName ?? "",
+          userStatus: u?.status ?? "",
+          counterpartyStatus,
           createdAt: v.createdAt.toISOString(),
         });
       }
@@ -9375,7 +10008,9 @@ export const Actions = {
           .select()
           .from(schema.requests)
           .where(and(eq(schema.requests.category, profRows[0].category), eq(schema.requests.status, "open")));
-        requestsReceived = reqs.filter((r) => r.clientId !== args.userId).length;
+        const reqClients = await db.select().from(schema.users).where(inArray(schema.users.id, reqs.map((r) => r.clientId)));
+        const suspendedReqClients = new Set(reqClients.filter((u) => u.status === "suspended").map((u) => u.id));
+        requestsReceived = reqs.filter((r) => r.clientId !== args.userId && !suspendedReqClients.has(r.clientId)).length;
       }
       const accepted = props.filter((p) => p.status === "accepted").length;
       // Monthly performance for the last 6 calendar months, from real payments/contracts.
@@ -9582,7 +10217,9 @@ export const Actions = {
           companies: allUsers.filter((u) => u.accountType === "company").length,
           activeSubscriptions: subs.length,
           mrr: subs.reduce((a, s) => a + s.priceMxn, 0),
-          requests: allRequests.length,
+          // Requests from suspended clients never count in the
+          // admin totals: suspended = invisible, everywhere.
+          requests: allRequests.filter((r) => !allUsers.some((u) => u.id === r.clientId && u.status === "suspended")).length,
           contracts: allContracts.length,
           paymentsTotal: allPayments.filter((p) => p.status === "confirmed_test").reduce((a, p) => a + p.amount, 0),
           // KYVA's own revenue (Stripe Connect model): 5% commission on
@@ -9800,8 +10437,8 @@ export const Actions = {
           profiles: allProfiles.length,
           categories: allCats.length,
           services: allServices.length,
-          openRequests: allRequests.filter((r) => r.status === "open").length,
-          totalRequests: allRequests.length,
+          openRequests: allRequests.filter((r) => r.status === "open" && !allUsers.some((u) => u.id === r.clientId && u.status === "suspended")).length,
+          totalRequests: allRequests.filter((r) => !allUsers.some((u) => u.id === r.clientId && u.status === "suspended")).length,
           contracts: allContracts.length,
           activeSubscriptions: activeSubs.length,
         },
@@ -9901,11 +10538,14 @@ export const Actions = {
   }),
 
   adminSetUserStatus: defineAction({
-    description: "Admin suspends or reactivates a user account.",
+    description: "Admin suspends or reactivates a user account. Suspending starts the 30-day appeal clock (reason + deadline are recorded and shown to the user); reactivating clears them and releases any held cancellation-fee shares.",
     request: z.object({
       adminId: z.number().int().positive(),
       userId: z.number().int().positive(),
       status: z.enum(["active", "suspended"]),
+      // Why the account is suspended (shown to the user on their
+      // appeal screen). Optional when reactivating.
+      reason: z.string().trim().max(300).default(""),
     }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
@@ -9919,18 +10559,60 @@ export const Actions = {
       // suspend or otherwise lock out the super admin.
       const target = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
       if (!target[0]) throw new Error("Usuario no encontrado.");
+      if (target[0].status === "deleted") {
+        throw new Error("Esta cuenta fue eliminada de forma permanente y no se puede reactivar.");
+      }
       if (target[0].accountType === "admin") {
         throw new Error("Las cuentas de administración solo las gestiona el súper admin (CEO) desde /ddadmin.");
       }
-      await db.update(schema.users).set({ status: args.status }).where(eq(schema.users.id, args.userId));
-      // Reactivation restores access IMMEDIATELY: getSession and the
-      // write guard read `status` on every call, so flipping the row
-      // back to "active" is all it takes — the account can sign in and
-      // use the platform again on its very next request. The user is
-      // notified either way so the change is never silent.
-      await notify(db, args.userId, "account", args.status === "active"
+      if (args.status === "suspended") {
+        // Suspending STARTS the 30-day appeal clock: reason + deadline
+        // are recorded now and shown to the user. Nothing is deleted —
+        // everything is only hidden/inactive by status gating.
+        const now = new Date();
+        const deadline = new Date(now.getTime() + APPEAL_WINDOW_MS);
+        await db
+          .update(schema.users)
+          .set({ status: "suspended", suspendedAt: now, suspensionReason: args.reason.trim(), appealDeadlineAt: deadline })
+          .where(eq(schema.users.id, args.userId));
+        // Deliberately NO revokeSessions here: the user's live sessions
+        // become RESTRICTED (appeal actions only — see the authorize
+        // whitelist), so they can still reach their suspension screen
+        // and file their appeal, and every other call answers with the
+        // specific suspended message instead of a generic sign-in error.
+      } else {
+        // Reactivation restores access IMMEDIATELY: getSession and the
+        // write guard read `status` on every call, so flipping the row
+        // back to "active" is all it takes — the account can sign in and
+        // use the platform again on its very next request. Held
+        // cancellation-fee shares ($80) are released to them now.
+        await db
+          .update(schema.users)
+          .set({ status: "active", suspendedAt: null, suspensionReason: "", appealDeadlineAt: null })
+          .where(eq(schema.users.id, args.userId));
+        const released = await releaseHeldCancelFees(db, args.userId);
+        if (released > 0) {
+          await notify(db, args.userId, "payment", `Tu cuenta fue reactivada y se te acreditaron ${moneyFmt(released)} en tu KYVA WALLET: eran tarifas de cancelación retenidas mientras tu cuenta estaba suspendida.`);
+        }
+        // A pending suspension appeal is closed as approved: the admin
+        // reactivated the account directly, which IS the appeal outcome.
+        const pendingAppeals = await db
+          .select()
+          .from(schema.suspensionAppeals)
+          .where(and(eq(schema.suspensionAppeals.userId, args.userId), eq(schema.suspensionAppeals.kind, "suspension"), eq(schema.suspensionAppeals.status, "pending")));
+        for (const a of pendingAppeals) {
+          await db
+            .update(schema.suspensionAppeals)
+            .set({ status: "approved", decidedBy: args.adminId, decidedAt: new Date(), decisionNote: "Cuenta reactivada directamente por KYVA ADMIN." })
+            .where(eq(schema.suspensionAppeals.id, a.id));
+        }
+      }
+      // The user is notified either way so the change is never silent.
+      // Kind "suspension" is the ONE notification kind whose push is
+      // delivered to a suspended account (see notify()).
+      await notify(db, args.userId, "suspension", args.status === "active"
         ? "Tu cuenta fue reactivada por KYVA ADMIN: ya puedes iniciar sesión y usar la plataforma de nuevo con normalidad."
-        : "Tu cuenta fue suspendida por KYVA ADMIN. Si crees que es un error, contacta a soporte KYVA.");
+        : `Tu cuenta fue suspendida por KYVA ADMIN${args.reason.trim() ? `: ${args.reason.trim()}` : ""}. Tienes 30 días para apelar desde tu cuenta: si tu apelación sale a tu favor, tus chats y todo lo que tenías se restablecerán como los dejaste; si no apelas en 30 días o tu apelación no procede, tu cuenta se eliminará de forma permanente y quedarás vetado de por vida.`);
       await logAdminAction(db, {
         actorId: admin[0].id,
         actorName: admin[0].name,
@@ -9939,10 +10621,446 @@ export const Actions = {
         targetType: "user",
         targetId: args.userId,
         targetName: target[0].name,
-        detail: args.status === "active" ? "Cuenta reactivada: acceso restaurado de inmediato." : "Cuenta suspendida.",
+        detail: args.status === "active" ? "Cuenta reactivada: acceso restaurado de inmediato." : `Cuenta suspendida.${args.reason.trim() ? ` Motivo: ${args.reason.trim()}` : ""} Plazo de apelación: 30 días.`,
       });
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // ---------- Suspension appeals (30-day rule) + ban appeals ----------
+  // The suspended user appeals from their restricted session; a
+  // lifetime-banned person appeals from the PUBLIC form (no session,
+  // CAPTCHA + anti-spam, see submitBanAppeal). Both kinds land in the
+  // SAME queue, which KYVA ADMIN and the súper admin both see and
+  // resolve — every decision is logged with WHO took it.
+
+  getSuspensionStatus: defineAction({
+    description: "Suspension status for the (restricted) suspended session: reason, 30-day deadline, what happens if they do not appeal, and whether they already have a pending appeal. Only callable with the suspended user's own restricted session.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      status: z.string(),
+      suspendedAt: z.string(),
+      suspensionReason: z.string(),
+      appealDeadlineAt: z.string(),
+      hasPendingAppeal: z.boolean(),
+      appealStatus: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const u = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      if (!u) throw new Error("La cuenta ya no existe. Inicia sesión de nuevo.");
+      const pending = await db
+        .select()
+        .from(schema.suspensionAppeals)
+        .where(and(eq(schema.suspensionAppeals.userId, args.userId), eq(schema.suspensionAppeals.kind, "suspension")))
+        .orderBy(desc(schema.suspensionAppeals.id))
+        .limit(1);
+      return {
+        status: u.status,
+        suspendedAt: u.suspendedAt ? u.suspendedAt.toISOString() : "",
+        suspensionReason: u.suspensionReason,
+        appealDeadlineAt: u.appealDeadlineAt ? u.appealDeadlineAt.toISOString() : "",
+        hasPendingAppeal: pending[0]?.status === "pending",
+        appealStatus: pending[0]?.status ?? "",
+      };
+    },
+  }),
+
+  submitAppeal: defineAction({
+    description: "Files the suspended user's ONE appeal (their version + up to 3 evidence images, same JPG/PNG/WebP magic-byte validation as the rest of the platform, stored under unguessable 128-bit blob keys). A second appeal while one is pending is rejected.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      appealText: z.string().trim().min(10).max(3000),
+      evidence: z.array(z.object({
+        dataBase64: z.string().min(100).max(8_000_000),
+        mimeType: z.string().max(40),
+      })).max(3).default([]),
+    }),
+    response: z.object({ appealId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const u = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      if (!u) throw new Error("La cuenta ya no existe. Inicia sesión de nuevo.");
+      if (u.status !== "suspended") throw new Error("Tu cuenta no está suspendida: no hay nada que apelar.");
+      if (u.appealDeadlineAt && u.appealDeadlineAt.getTime() <= Date.now()) {
+        throw new Error("El plazo de 30 días para apelar ya venció.");
+      }
+      const existing = await db
+        .select()
+        .from(schema.suspensionAppeals)
+        .where(and(eq(schema.suspensionAppeals.userId, args.userId), eq(schema.suspensionAppeals.kind, "suspension"), eq(schema.suspensionAppeals.status, "pending")));
+      if (existing.length > 0) throw new Error("Ya tienes una apelación en revisión: KYVA ADMIN la está revisando y te avisará con la decisión.");
+      const keys: string[] = [];
+      for (const ev of args.evidence) {
+        const bytes = decodeImageUpload(ev.dataBase64, ev.mimeType);
+        const key = unguessableBlobKey("appeal-evidence", args.userId, "evidence");
+        await ctx.blobs.put(key, bytes, { contentType: ev.mimeType });
+        keys.push(key);
+      }
+      const [a] = await db
+        .insert(schema.suspensionAppeals)
+        .values({
+          userId: args.userId,
+          kind: "suspension",
+          suspendedAt: u.suspendedAt ?? undefined,
+          appealDeadlineAt: u.appealDeadlineAt ?? undefined,
+          status: "pending",
+          appealText: args.appealText.trim(),
+          evidenceBlobKeys: JSON.stringify(keys),
+        })
+        .returning({ id: schema.suspensionAppeals.id });
+      const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+      for (const ad of admins) {
+        await notify(db, ad.id, "appeal", `Nueva apelación de suspensión de ${u.name} (${u.email}). Revísala en KYVA ADMIN → Apelaciones.`);
+      }
+      ctx.invalidateQueries();
+      return { appealId: a!.id };
+    },
+  }),
+
+  getMyAppeal: defineAction({
+    description: "Returns the suspended user's own latest suspension appeal with its status and the admin's decision note.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      appeal: z.object({
+        id: z.number(),
+        kind: z.string(),
+        status: z.string(),
+        appealText: z.string(),
+        evidenceUrls: z.array(z.string()),
+        decisionNote: z.string(),
+        decidedAt: z.string(),
+        createdAt: z.string(),
+      }).nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.suspensionAppeals)
+        .where(and(eq(schema.suspensionAppeals.userId, args.userId), eq(schema.suspensionAppeals.kind, "suspension")))
+        .orderBy(desc(schema.suspensionAppeals.id))
+        .limit(1);
+      const a = rows[0];
+      if (!a) return { appeal: null };
+      let keys: string[] = [];
+      try {
+        const parsed = JSON.parse(a.evidenceBlobKeys || "[]") as unknown;
+        if (Array.isArray(parsed)) keys = parsed.filter((k): k is string => typeof k === "string");
+      } catch { keys = []; }
+      return {
+        appeal: {
+          id: a.id,
+          kind: a.kind,
+          status: a.status,
+          appealText: a.appealText,
+          evidenceUrls: await Promise.all(keys.map((k) => blobUrl(ctx, k))),
+          decisionNote: a.decisionNote,
+          decidedAt: a.decidedAt ? a.decidedAt.toISOString() : "",
+          createdAt: a.createdAt.toISOString(),
+        },
+      };
+    },
+  }),
+
+  listAppeals: defineAction({
+    description: "KYVA ADMIN + súper admin queue: every suspension appeal and every ban (veto) appeal, pending first, with kind, deadline, status, who decided it and the evidence. The lazy 30-day expiry pass runs first, so expired suspensions never linger in the queue.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      appeals: z.array(z.object({
+        id: z.number(),
+        kind: z.string(),
+        userId: z.number(),
+        userName: z.string(),
+        userEmail: z.string(),
+        contactName: z.string(),
+        contactEmail: z.string(),
+        contactUsername: z.string(),
+        bannedIdentityId: z.number(),
+        status: z.string(),
+        appealText: z.string(),
+        evidenceUrls: z.array(z.string()),
+        suspendedAt: z.string(),
+        appealDeadlineAt: z.string(),
+        decidedBy: z.number(),
+        decidedByName: z.string(),
+        decidedAt: z.string(),
+        decisionNote: z.string(),
+        createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      await processExpiredSuspensions(db, ctx);
+      const rows = await db.select().from(schema.suspensionAppeals).orderBy(desc(schema.suspensionAppeals.id));
+      const out = [];
+      for (const a of rows) {
+        const u = a.userId ? (await db.select().from(schema.users).where(eq(schema.users.id, a.userId)).limit(1))[0] : undefined;
+        const decider = a.decidedBy ? (await db.select().from(schema.users).where(eq(schema.users.id, a.decidedBy)).limit(1))[0] : undefined;
+        let keys: string[] = [];
+        try {
+          const parsed = JSON.parse(a.evidenceBlobKeys || "[]") as unknown;
+          if (Array.isArray(parsed)) keys = parsed.filter((k): k is string => typeof k === "string");
+        } catch { keys = []; }
+        out.push({
+          id: a.id,
+          kind: a.kind,
+          userId: a.userId ?? 0,
+          userName: u?.name ?? "",
+          userEmail: u?.email ?? "",
+          contactName: a.contactName,
+          contactEmail: a.contactEmail,
+          contactUsername: a.contactUsername,
+          bannedIdentityId: a.bannedIdentityId ?? 0,
+          status: a.status,
+          appealText: a.appealText,
+          evidenceUrls: await Promise.all(keys.map((k) => blobUrl(ctx, k))),
+          suspendedAt: a.suspendedAt ? a.suspendedAt.toISOString() : "",
+          appealDeadlineAt: a.appealDeadlineAt ? a.appealDeadlineAt.toISOString() : "",
+          decidedBy: a.decidedBy ?? 0,
+          decidedByName: decider?.name ?? "",
+          decidedAt: a.decidedAt ? a.decidedAt.toISOString() : "",
+          decisionNote: a.decisionNote,
+          createdAt: a.createdAt.toISOString(),
+        });
+      }
+      // Pending first, then newest.
+      out.sort((x, y) => (x.status === "pending" ? 0 : 1) - (y.status === "pending" ? 0 : 1) || y.createdAt.localeCompare(x.createdAt));
+      return { appeals: out };
+    },
+  }),
+
+  getAppealDetail: defineAction({
+    description: "One appeal in full for KYVA ADMIN / súper admin: the appeal + evidence + the account's history (contracts, payments, prior admin actions from admin_audit_log) or, for a ban appeal, its linked banned record.",
+    request: z.object({ adminId: z.number().int().positive(), appealId: z.number().int().positive() }),
+    response: z.object({
+      appeal: z.object({
+        id: z.number(),
+        kind: z.string(),
+        userId: z.number(),
+        userName: z.string(),
+        userEmail: z.string(),
+        contactName: z.string(),
+        contactEmail: z.string(),
+        contactUsername: z.string(),
+        bannedIdentityId: z.number(),
+        status: z.string(),
+        appealText: z.string(),
+        evidenceUrls: z.array(z.string()),
+        suspendedAt: z.string(),
+        appealDeadlineAt: z.string(),
+        decidedBy: z.number(),
+        decidedByName: z.string(),
+        decidedAt: z.string(),
+        decisionNote: z.string(),
+        createdAt: z.string(),
+      }),
+      banned: z.object({ id: z.number(), bannedAt: z.string(), reason: z.string() }).nullable(),
+      history: z.object({
+        contracts: z.array(z.object({ id: z.number(), title: z.string(), amount: z.number(), status: z.string(), otherName: z.string(), createdAt: z.string() })),
+        payments: z.array(z.object({ id: z.number(), amount: z.number(), method: z.string(), status: z.string(), reference: z.string(), createdAt: z.string() })),
+        adminActions: z.array(z.object({ id: z.number(), actorName: z.string(), action: z.string(), detail: z.string(), createdAt: z.string() })),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const a = (await db.select().from(schema.suspensionAppeals).where(eq(schema.suspensionAppeals.id, args.appealId)).limit(1))[0];
+      if (!a) throw new Error("Apelación no encontrada.");
+      const u = a.userId ? (await db.select().from(schema.users).where(eq(schema.users.id, a.userId)).limit(1))[0] : undefined;
+      const decider = a.decidedBy ? (await db.select().from(schema.users).where(eq(schema.users.id, a.decidedBy)).limit(1))[0] : undefined;
+      let keys: string[] = [];
+      try {
+        const parsed = JSON.parse(a.evidenceBlobKeys || "[]") as unknown;
+        if (Array.isArray(parsed)) keys = parsed.filter((k): k is string => typeof k === "string");
+      } catch { keys = []; }
+      const appeal = {
+        id: a.id,
+        kind: a.kind,
+        userId: a.userId ?? 0,
+        userName: u?.name ?? "",
+        userEmail: u?.email ?? "",
+        contactName: a.contactName,
+        contactEmail: a.contactEmail,
+        contactUsername: a.contactUsername,
+        bannedIdentityId: a.bannedIdentityId ?? 0,
+        status: a.status,
+        appealText: a.appealText,
+        evidenceUrls: await Promise.all(keys.map((k) => blobUrl(ctx, k))),
+        suspendedAt: a.suspendedAt ? a.suspendedAt.toISOString() : "",
+        appealDeadlineAt: a.appealDeadlineAt ? a.appealDeadlineAt.toISOString() : "",
+        decidedBy: a.decidedBy ?? 0,
+        decidedByName: decider?.name ?? "",
+        decidedAt: a.decidedAt ? a.decidedAt.toISOString() : "",
+        decisionNote: a.decisionNote,
+        createdAt: a.createdAt.toISOString(),
+      };
+      const bannedRow = a.bannedIdentityId
+        ? (await db.select().from(schema.bannedIdentities).where(eq(schema.bannedIdentities.id, a.bannedIdentityId)).limit(1))[0]
+        : undefined;
+      const contracts = a.userId
+        ? await db.select().from(schema.contracts).where(or(eq(schema.contracts.clientId, a.userId), eq(schema.contracts.professionalId, a.userId))).orderBy(desc(schema.contracts.id))
+        : [];
+      const contractOut = [];
+      for (const c of contracts.slice(0, 30)) {
+        const otherId = c.clientId === a.userId ? c.professionalId : c.clientId;
+        const other = otherId > 0 ? (await db.select().from(schema.users).where(eq(schema.users.id, otherId)).limit(1))[0] : undefined;
+        contractOut.push({ id: c.id, title: c.title, amount: c.amount, status: c.status, otherName: other?.name ?? "", createdAt: c.createdAt.toISOString() });
+      }
+      const pays = a.userId
+        ? await db.select().from(schema.payments).where(or(eq(schema.payments.userId, a.userId), eq(schema.payments.counterpartyId, a.userId))).orderBy(desc(schema.payments.id))
+        : [];
+      const audit = a.userId
+        ? await db.select().from(schema.adminAuditLog).where(eq(schema.adminAuditLog.targetId, a.userId)).orderBy(desc(schema.adminAuditLog.id))
+        : [];
+      return {
+        appeal,
+        banned: bannedRow ? { id: bannedRow.id, bannedAt: bannedRow.bannedAt.toISOString(), reason: bannedRow.reason } : null,
+        history: {
+          contracts: contractOut,
+          payments: pays.slice(0, 30).map((p) => ({ id: p.id, amount: p.amount, method: p.method, status: p.status, reference: p.reference, createdAt: p.createdAt.toISOString() })),
+          adminActions: audit.slice(0, 30).map((r) => ({ id: r.id, actorName: r.actorName, action: r.action, detail: r.detail, createdAt: r.createdAt.toISOString() })),
+        },
+      };
+    },
+  }),
+
+  resolveAppeal: defineAction({
+    description: "KYVA ADMIN / súper admin resolves an appeal. Suspension APPROVED: the account reactivates and everything restores exactly (held cancel fees released). Suspension REJECTED: permanent deletion + lifetime ban (held escrow is refunded to the client first; if it cannot be resolved the rejection is refused with the pending escrow listed). Ban APPROVED: the lifetime veto is lifted so the person can register again (the deleted account is NOT restored). Ban REJECTED: the veto stays. Every decision is logged in admin_audit_log with WHO decided it, when and why.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      appealId: z.number().int().positive(),
+      decision: z.enum(["approved", "rejected"]),
+      note: z.string().trim().max(600).default(""),
+    }),
+    response: z.object({ ok: z.literal(true), action: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; action: string }> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const a = (await db.select().from(schema.suspensionAppeals).where(eq(schema.suspensionAppeals.id, args.appealId)).limit(1))[0];
+      if (!a) throw new Error("Apelación no encontrada.");
+      if (a.status !== "pending") throw new Error("Esta apelación ya fue resuelta.");
+      if (args.decision === "rejected" && args.note.trim().length < 3) {
+        throw new Error("Escribe el motivo de la decisión: la persona necesita saber por qué no procedió.");
+      }
+      const now = new Date();
+      const note = args.note.trim();
+      let action = "";
+      if (a.kind === "ban") {
+        if (args.decision === "approved") {
+          // Lift the veto so the person can register again. The
+          // deleted account is NOT restored (it was deleted
+          // permanently); only the ban row goes away.
+          if (a.bannedIdentityId) {
+            await db.delete(schema.bannedIdentities).where(eq(schema.bannedIdentities.id, a.bannedIdentityId));
+          } else {
+            // No linked ban row (email hash matched nothing): still
+            // clear any ban rows matching the appeal's email hash, so
+            // the approval actually lets them register again.
+            const h = a.emailHash;
+            if (h) await db.delete(schema.bannedIdentities).where(eq(schema.bannedIdentities.emailHash, h));
+          }
+          action = "ban_appeal_approved";
+        } else {
+          action = "ban_appeal_rejected";
+        }
+        await db
+          .update(schema.suspensionAppeals)
+          .set({ status: args.decision === "approved" ? "approved" : "rejected", decidedBy: args.adminId, decidedAt: now, decisionNote: note })
+          .where(eq(schema.suspensionAppeals.id, a.id));
+      } else {
+        // Suspension appeal.
+        const u = a.userId ? (await db.select().from(schema.users).where(eq(schema.users.id, a.userId)).limit(1))[0] : undefined;
+        if (!u) throw new Error("La cuenta apelada ya no existe.");
+        if (args.decision === "approved") {
+          await db
+            .update(schema.users)
+            .set({ status: "active", suspendedAt: null, suspensionReason: "", appealDeadlineAt: null })
+            .where(eq(schema.users.id, u.id));
+          const released = await releaseHeldCancelFees(db, u.id);
+          if (released > 0) {
+            await notify(db, u.id, "payment", `Tu apelación salió a tu favor y se te acreditaron ${moneyFmt(released)} en tu KYVA WALLET: eran tarifas de cancelación retenidas mientras tu cuenta estaba suspendida.`);
+          }
+          await notify(db, u.id, "suspension", `Tu apelación salió A TU FAVOR: tu cuenta fue reactivada y tus chats y todo lo que tenías se restablecieron como los dejaste. Bienvenido de vuelta a KYVA.${note ? ` Nota de KYVA ADMIN: ${note}` : ""}`);
+          action = "appeal_approved";
+        } else {
+          // Rejection = permanent deletion + lifetime ban. Held escrow
+          // is refunded to the client FIRST; deleteAccountPermanently
+          // throws (and nothing is deleted) when it cannot be resolved.
+          const { refundedContracts } = await deleteAccountPermanently(db, ctx, u.id, "appeal_rejected");
+          action = "appeal_rejected";
+          await logAdminAction(db, {
+            actorId: admin[0].id,
+            actorName: admin[0].name,
+            actorRole: admin[0].isSuperAdmin ? "super_admin" : "admin",
+            action: "account_deleted",
+            targetType: "user",
+            targetId: u.id,
+            targetName: u.name,
+            detail: `Cuenta eliminada de forma permanente tras apelación rechazada (veto de por vida).${refundedContracts.length > 0 ? ` Escrow reembolsado en contrataciones: ${refundedContracts.join(", ")}.` : ""}`,
+          });
+        }
+        await db
+          .update(schema.suspensionAppeals)
+          .set({ status: args.decision === "approved" ? "approved" : "rejected", decidedBy: args.adminId, decidedAt: now, decisionNote: note })
+          .where(eq(schema.suspensionAppeals.id, a.id));
+      }
+      await logAdminAction(db, {
+        actorId: admin[0].id,
+        actorName: admin[0].name,
+        actorRole: admin[0].isSuperAdmin ? "super_admin" : "admin",
+        action,
+        targetType: "appeal",
+        targetId: a.id,
+        targetName: a.kind === "ban" ? `Apelación de veto — ${a.contactName || a.contactEmail}` : `Apelación de suspensión — usuario #${a.userId ?? 0}`,
+        detail: args.decision === "approved"
+          ? `Apelación ${a.kind === "ban" ? "de veto" : "de suspensión"} APROBADA.${note ? ` Motivo: ${note}` : ""}`
+          : `Apelación ${a.kind === "ban" ? "de veto" : "de suspensión"} RECHAZADA. Motivo: ${note}`,
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const, action };
+    },
+  }),
+
+  listBannedIdentities: defineAction({
+    description: "KYVA ADMIN + súper admin list of lifetime-banned identities: banned date, reason and linked appeal state. Hashes and plaintext identifiers are NEVER returned — the list identifies a row only by its linked appeal's contact data (when the person appealed) and its dates.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      banned: z.array(z.object({
+        id: z.number(),
+        bannedAt: z.string(),
+        reason: z.string(),
+        appealStatus: z.string(),
+        appealContactName: z.string(),
+        appealContactEmail: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.bannedIdentities).orderBy(desc(schema.bannedIdentities.id));
+      const appeals = await db.select().from(schema.suspensionAppeals).where(eq(schema.suspensionAppeals.kind, "ban"));
+      return {
+        banned: rows.map((b) => {
+          const linked = appeals
+            .filter((x) => x.bannedIdentityId === b.id || (x.emailHash !== "" && x.emailHash === b.emailHash))
+            .sort((x, y) => y.id - x.id)[0];
+          return {
+            id: b.id,
+            bannedAt: b.bannedAt.toISOString(),
+            reason: b.reason,
+            appealStatus: linked?.status ?? "",
+            appealContactName: linked?.contactName ?? "",
+            appealContactEmail: linked?.contactEmail ?? "",
+          };
+        }),
+      };
     },
   }),
 
@@ -10408,6 +11526,9 @@ export const Actions = {
         if (start - now > 24 * 3600_000 || end <= now) continue;
         const client = (await db.select().from(schema.users).where(eq(schema.users.id, b.clientId)).limit(1))[0];
         const pro = (await db.select().from(schema.users).where(eq(schema.users.id, b.professionalId)).limit(1))[0];
+        // If either party is suspended, nobody is reminded and the
+        // stamp is NOT set: the reminder fires after reactivation.
+        if (client?.status === "suspended" || pro?.status === "suspended") continue;
         const when = `${b.date} a las ${b.time}`;
         await notify(db, b.clientId, "booking", `Recordatorio de tu cita con ${pro?.name ?? "tu profesional"}: ${when} (${b.durationMin} min, ${b.modality === "remoto" ? "virtual" : "presencial"}).`);
         await notify(db, b.professionalId, "booking", `Recordatorio de tu cita con ${client?.name ?? "tu cliente"}: ${when} (${b.durationMin} min, ${b.modality === "remoto" ? "virtual" : "presencial"}).`);
@@ -10525,22 +11646,34 @@ export const Actions = {
         // same operation: $100 leave the canceller's wallet, $80
         // land in the other party's wallet, $20 stay with KYVA —
         // and the booking row keeps the auditable split forever.
+        // EXCEPTION: when the other party is suspended, their $80 is
+        // HELD on the booking (cancelFeeOtherHeld) instead of credited:
+        // it is released to them on reactivation, never paid to a
+        // suspended account.
+        const otherSuspended = await isSuspended(db, otherId);
         await creditWallet(db, args.userId, -BOOKING_CANCEL_FEE_MXN);
-        await creditWallet(db, otherId, BOOKING_CANCEL_FEE_OTHER_MXN);
+        if (!otherSuspended) {
+          await creditWallet(db, otherId, BOOKING_CANCEL_FEE_OTHER_MXN);
+        }
         await db
           .update(schema.bookings)
           .set({
             status: "cancelled",
             cancelledBy: args.userId,
             cancelFeeMxn: BOOKING_CANCEL_FEE_MXN,
-            cancelFeeOtherMxn: BOOKING_CANCEL_FEE_OTHER_MXN,
+            cancelFeeOtherMxn: otherSuspended ? 0 : BOOKING_CANCEL_FEE_OTHER_MXN,
+            cancelFeeOtherHeld: otherSuspended ? BOOKING_CANCEL_FEE_OTHER_MXN : 0,
             cancelFeePlatformMxn: BOOKING_CANCEL_FEE_PLATFORM_MXN,
             updatedAt: new Date(),
           })
           .where(eq(schema.bookings.id, b.id));
         const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
-        await notify(db, otherId, "booking", `${me?.name ?? "La otra parte"} canceló la cita del ${b.date} a las ${b.time}. Por la cancelación se te acreditaron ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} en tu KYVA WALLET (el 80% de la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)}; el 20% restante es de KYVA).`);
-        await notify(db, args.userId, "booking", `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET — ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} para la otra parte y ${moneyFmt(BOOKING_CANCEL_FEE_PLATFORM_MXN)} para KYVA.`);
+        await notify(db, otherId, "booking", otherSuspended
+          ? `${me?.name ?? "La otra parte"} canceló la cita del ${b.date} a las ${b.time}.`
+          : `${me?.name ?? "La otra parte"} canceló la cita del ${b.date} a las ${b.time}. Por la cancelación se te acreditaron ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} en tu KYVA WALLET (el 80% de la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)}; el 20% restante es de KYVA).`);
+        await notify(db, args.userId, "booking", otherSuspended
+          ? `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET. Los ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} de la otra parte quedaron RETENIDOS porque su cuenta está suspendida: se le acreditarán si su cuenta se reactiva.`
+          : `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET — ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} para la otra parte y ${moneyFmt(BOOKING_CANCEL_FEE_PLATFORM_MXN)} para KYVA.`);
       } else {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(args.date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(args.time)) {
           throw new Error("Para reprogramar indica la nueva fecha y hora.");
@@ -10966,6 +12099,95 @@ export const Actions = {
           ).length,
         },
       };
+    },
+  }),
+
+  submitBanAppeal: defineAction({
+    description: "PUBLIC ban (veto) appeal — no session: the account was deleted permanently, so the person appeals from this public form with the same anti-spam wall as Contáctanos (honeypot, form timing trap, one-time arithmetic CAPTCHA consumed by the attempt, per-email + global rate limits) and up to 3 evidence images (same JPG/PNG/WebP magic-byte validation, unguessable 128-bit blob keys). The appeal is linked to its banned_identities row by the email hash when one matches, and lands in the SAME queue KYVA ADMIN and the súper admin resolve. Approving lifts the veto so the person can register again; the deleted account is never restored.",
+    request: z.object({
+      username: z.string().trim().max(80).default(""),
+      email: z.string().trim().max(160).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "Correo electrónico no válido."),
+      fullName: z.string().trim().min(2).max(120),
+      reason: z.string().trim().min(10).max(3000),
+      evidence: z.array(z.object({
+        dataBase64: z.string().min(100).max(8_000_000),
+        mimeType: z.string().max(40),
+      })).max(3).default([]),
+      challengeToken: z.string().trim().min(10).max(200),
+      challengeAnswer: z.string().trim().min(1).max(8),
+      website: z.string().max(200).default(""),
+      formElapsedMs: z.number().int().min(0).max(3_600_000).optional().default(0),
+    }),
+    response: z.object({ appealId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const genericFail = "No pudimos enviar tu apelación. Recarga la página e inténtalo de nuevo.";
+      const email = args.email.toLowerCase();
+      if (args.website.trim() !== "") {
+        await logSecurityEvent(db, email, "honeypot");
+        throw new Error(genericFail);
+      }
+      if (args.formElapsedMs > 0 && args.formElapsedMs < 1500) {
+        await logSecurityEvent(db, email, "honeypot");
+        throw new Error(genericFail);
+      }
+      const tokenHash = await sha256Hex(args.challengeToken);
+      const found = await db
+        .select()
+        .from(schema.contactChallenges)
+        .where(eq(schema.contactChallenges.tokenHash, tokenHash))
+        .limit(1);
+      const challenge = found[0];
+      if (!challenge || challenge.usedAt || challenge.expiresAt.getTime() < Date.now()) {
+        throw new Error("La verificación anti-spam venció. Pide un reto nuevo e inténtalo de nuevo.");
+      }
+      await db
+        .update(schema.contactChallenges)
+        .set({ usedAt: new Date() })
+        .where(eq(schema.contactChallenges.id, challenge.id));
+      const presented = await sha256Hex(args.challengeAnswer.replace(/\s+/g, ""));
+      if (!safeEqual(presented, challenge.answerHash)) {
+        throw new Error("La respuesta de la verificación anti-spam no es correcta. Pide un reto nuevo e inténtalo de nuevo.");
+      }
+      await enforceRateLimit(db, `email:${email}`, "ban_appeal_submit", 5, 60);
+      await enforceRateLimit(db, "global:ban_appeal", "ban_appeal_submit", 60, 60);
+      const emailHash = await hashBanIdentifier(email);
+      const existingPending = await db
+        .select()
+        .from(schema.suspensionAppeals)
+        .where(and(eq(schema.suspensionAppeals.kind, "ban"), eq(schema.suspensionAppeals.emailHash, emailHash), eq(schema.suspensionAppeals.status, "pending")));
+      if (existingPending.length > 0) {
+        throw new Error("Ya tienes una apelación de veto en revisión: KYVA ADMIN la está revisando y te avisará con la decisión.");
+      }
+      const keys: string[] = [];
+      for (const ev of args.evidence) {
+        const bytes = decodeImageUpload(ev.dataBase64, ev.mimeType);
+        const key = unguessableBlobKey("ban-appeal-evidence", 0, "evidence");
+        await ctx.blobs.put(key, bytes, { contentType: ev.mimeType });
+        keys.push(key);
+      }
+      const banned = await findBannedIdentity(db, { email });
+      const [a] = await db
+        .insert(schema.suspensionAppeals)
+        .values({
+          userId: null,
+          kind: "ban",
+          bannedIdentityId: banned?.id ?? undefined,
+          contactUsername: args.username.trim(),
+          contactName: args.fullName.trim(),
+          contactEmail: email,
+          emailHash,
+          status: "pending",
+          appealText: args.reason.trim(),
+          evidenceBlobKeys: JSON.stringify(keys),
+        })
+        .returning({ id: schema.suspensionAppeals.id });
+      const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+      for (const ad of admins) {
+        await notify(db, ad.id, "appeal", `Nueva apelación de VETO de ${args.fullName.trim()} (${email}). Revísala en KYVA ADMIN → Apelaciones.`);
+      }
+      ctx.invalidateQueries();
+      return { appealId: a!.id };
     },
   }),
 
@@ -11992,6 +13214,7 @@ export const Actions = {
         })
         .returning({ id: schema.contracts.id });
       const contract = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, contractIdRow!.id)).limit(1))[0];
+      if (await isSuspended(db, args.professionalId)) throw new Error(SUSPENDED_PEER_MSG);
       const settled = await settleContractPayment(db, contract!, args.clientId, args.method);
       await notify(db, args.professionalId, "contract", `Nuevo plan recurrente: “${args.title}” por ${moneyFmt(args.amountMxn)} al mes${args.detail ? ` (${args.detail})` : ""}. El primer mes ya quedó cobrado con KYVA PAY.`);
       ctx.invalidateQueries();
@@ -12020,6 +13243,10 @@ export const Actions = {
       const now = Date.now();
       for (const plan of due) {
         if (plan.nextChargeAt.getTime() <= now) {
+          // A suspended professional is never charged: the plan is
+          // left due (nextChargeAt untouched) so it charges after
+          // reactivation instead of creating an orphan contract.
+          if (await isSuspended(db, plan.professionalId)) continue;
           const monthLabel = new Date().toLocaleDateString("es-MX", { month: "long", year: "numeric" });
           const [contractIdRow] = await db
             .insert(schema.contracts)
@@ -13219,6 +14446,7 @@ export const Actions = {
       await assertAccountActive(db, args.userId);
       const story = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.storyId)).limit(1))[0];
       if (!story || story.status !== "published") throw new Error("Caso no encontrado.");
+      if (await isSuspended(db, story.userId)) throw new Error("El autor de este caso está suspendido: no se puede interactuar con su contenido mientras su cuenta siga suspendida.");
       const mine = await db.select().from(schema.successStoryLikes).where(and(eq(schema.successStoryLikes.storyId, args.storyId), eq(schema.successStoryLikes.userId, args.userId)));
       let liked: boolean;
       if (mine.length > 0) {
@@ -13242,6 +14470,9 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const story = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.storyId)).limit(1))[0];
       if (story && story.status === "published") {
+        // A suspended author's story never counts views: the counter
+        // must not move while the account is invisible.
+        if (await isSuspended(db, story.userId)) throw new Error("El autor de este caso está suspendido.");
         await db.update(schema.successStories).set({ viewsCount: story.viewsCount + 1 }).where(eq(schema.successStories.id, story.id));
       }
       return { ok: true as const };

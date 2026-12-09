@@ -32,9 +32,18 @@ export const users = sqliteTable("users", {
     .notNull()
     .default("client"),
   location: text("location").notNull().default(""),
-  status: text("status", { enum: ["active", "suspended"] })
+  status: text("status", { enum: ["active", "suspended", "deleted"] })
     .notNull()
     .default("active"),
+  // Suspension + 30-day appeal (owner rule, 2026-12-08): when an
+  // account is suspended, suspendedAt starts the clock and
+  // appealDeadlineAt is suspendedAt + 30 days. Nothing is deleted
+  // during those 30 days — everything is only hidden/inactive by
+  // status gating — so an approved appeal restores the account
+  // exactly as it was. suspensionReason is shown to the user.
+  suspendedAt: integer("suspended_at", { mode: "timestamp_ms" }),
+  suspensionReason: text("suspension_reason").notNull().default(""),
+  appealDeadlineAt: integer("appeal_deadline_at", { mode: "timestamp_ms" }),
   emailVerified: integer("email_verified", { mode: "boolean" })
     .notNull()
     .default(false),
@@ -480,7 +489,7 @@ export const securityEvents = sqliteTable("security_events", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   email: text("email").notNull(),
   kind: text("kind", {
-    enum: ["login_fail", "login_ok", "register", "honeypot"],
+    enum: ["login_fail", "login_ok", "register", "honeypot", "banned_register"],
   }).notNull(),
   createdAt: ts("created_at"),
 });
@@ -633,6 +642,12 @@ export const bookings = sqliteTable("bookings", {
   cancelFeeMxn: integer("cancel_fee_mxn").notNull().default(0),
   cancelFeeOtherMxn: integer("cancel_fee_other_mxn").notNull().default(0),
   cancelFeePlatformMxn: integer("cancel_fee_platform_mxn").notNull().default(0),
+  // Held share of the cancellation fee: when the counterparty was
+  // suspended at cancel time, the $80 that would have been credited
+  // to them is NOT credited — it is held here and released to them
+  // on reactivation (or refunded to the canceller if the account is
+  // deleted after a rejected/expired appeal).
+  cancelFeeOtherHeld: integer("cancel_fee_other_held").notNull().default(0),
   date: text("date").notNull().default(""), // YYYY-MM-DD, event-local
   time: text("time").notNull().default(""), // HH:MM, event-local
   durationMin: integer("duration_min").notNull().default(60),
@@ -1451,6 +1466,48 @@ export const siteContentEvents = sqliteTable("site_content_events", {
   }).notNull(),
   detail: text("detail").notNull().default(""),
   createdAt: ts("created_at"),
+});
+
+// ---------- Suspension appeals (30-day rule) + lifetime ban ----------
+// Owner rule (2026-12-08): a suspended account has 30 days to appeal.
+// A successful appeal restores everything exactly (nothing was
+// deleted); a rejected appeal — or no appeal in 30 days — deletes the
+// account permanently and bans its identifiers for life. The ban list
+// stores SHA-256 hashes ONLY, never plaintext identifiers.
+export const suspensionAppeals = sqliteTable("suspension_appeals", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // Suspension appeal: the still-existing account. Ban appeal: null
+  // (the account was deleted permanently) — the appeal then links to
+  // its banned_identities row instead (bannedIdentityId) and carries
+  // the contact data the person typed in the public form.
+  userId: integer("user_id"),
+  kind: text("kind", { enum: ["suspension", "ban"] }).notNull().default("suspension"),
+  bannedIdentityId: integer("banned_identity_id"),
+  contactUsername: text("contact_username").notNull().default(""),
+  contactName: text("contact_name").notNull().default(""),
+  contactEmail: text("contact_email").notNull().default(""),
+  emailHash: text("email_hash").notNull().default(""),
+  suspendedAt: integer("suspended_at", { mode: "timestamp_ms" }),
+  appealDeadlineAt: integer("appeal_deadline_at", { mode: "timestamp_ms" }),
+  status: text("status", { enum: ["pending", "approved", "rejected", "expired"] })
+    .notNull()
+    .default("pending"),
+  appealText: text("appeal_text").notNull().default(""),
+  evidenceBlobKeys: text("evidence_blob_keys").notNull().default("[]"),
+  decidedBy: integer("decided_by"),
+  decidedAt: integer("decided_at", { mode: "timestamp_ms" }),
+  decisionNote: text("decision_note").notNull().default(""),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+export const bannedIdentities = sqliteTable("banned_identities", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  emailHash: text("email_hash").notNull().default(""),
+  phoneHash: text("phone_hash").notNull().default(""),
+  identityDocHash: text("identity_doc_hash").notNull().default(""),
+  bannedAt: ts("banned_at"),
+  reason: text("reason").notNull().default(""),
 });
 
 export const weeklyLogs = sqliteTable("weekly_logs", {

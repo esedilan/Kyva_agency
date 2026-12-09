@@ -801,7 +801,7 @@ function fmtTimer(sec: number): string {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-function HourlyPanel({ contractId, userId, role, hourlyRateMxn, shell }: { contractId: number; userId: number; role: "client" | "professional"; hourlyRateMxn: number; shell: Shell }) {
+function HourlyPanel({ contractId, userId, role, hourlyRateMxn, shell, counterpartySuspended }: { contractId: number; userId: number; role: "client" | "professional"; hourlyRateMxn: number; shell: Shell; counterpartySuspended?: boolean }) {
   const qc = useQueryClient();
   const tt = useQuery({
     queryKey: ["timeTracking", contractId, userId],
@@ -1046,7 +1046,7 @@ function HourlyPanel({ contractId, userId, role, hourlyRateMxn, shell }: { contr
                   </span>
                   <button
                     type="button"
-                    disabled={pay.isPending}
+                    disabled={pay.isPending || counterpartySuspended}
                     onClick={() => {
                       if (payMethod === "spei") {
                         if (wlPayerName.trim().length < 5) { setNotice("Para pagar por SPEI escribe el nombre completo de quien transfirió, como aparece en su cuenta bancaria."); return; }
@@ -1058,6 +1058,7 @@ function HourlyPanel({ contractId, userId, role, hourlyRateMxn, shell }: { contr
                   >
                     {payMethod === "spei" ? `Enviar comprobante SPEI de ${money(l.totalAmountMxn)}` : `Pagar ${money(l.totalAmountMxn)} con KYVA PAY`}
                   </button>
+                  {counterpartySuspended && <p className="text-xs font-bold text-[var(--red)]">{t("contract.counterpartySuspendedBody")}</p>}
                   <span className="text-xs font-semibold text-[var(--faint)]">{payMethod === "spei" ? "La semana se marca pagada cuando KYVA verifica tu transferencia." : "Entorno de pruebas: ningún cargo real."}</span>
                 </div>
                 {payMethod === "spei" && (
@@ -1646,7 +1647,7 @@ export function Contracts({ shell }: { shell: Shell }) {
                     : "Tu liquidación del 95% está retenida con folio propio: se libera en cuanto el cliente apruebe la entrega, o automáticamente 48 horas después de que la marques entregada. En cuanto se libere quedará garantizada en tu KYVA WALLET."}
                 </p>
                 {selected.role === "client" && (
-                  <button type="button" disabled={release.isPending} onClick={() => release.mutate(selected.id)} className="mt-3 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-[var(--on-accent)] disabled:opacity-50">
+                  <button type="button" disabled={release.isPending || selected.counterpartySuspended} onClick={() => release.mutate(selected.id)} className="mt-3 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-[var(--on-accent)] disabled:opacity-50">
                     Liberar el pago ahora
                   </button>
                 )}
@@ -1705,10 +1706,16 @@ export function Contracts({ shell }: { shell: Shell }) {
             )}
             <ConferencesPanel userId={userId} contractId={selected.id} />
             {selected.billingType === "hourly" && (
-              <HourlyPanel contractId={selected.id} userId={userId} role={selected.role === "client" ? "client" : "professional"} hourlyRateMxn={selected.hourlyRateMxn} shell={shell} />
+              <HourlyPanel contractId={selected.id} userId={userId} role={selected.role === "client" ? "client" : "professional"} hourlyRateMxn={selected.hourlyRateMxn} shell={shell} counterpartySuspended={selected.counterpartySuspended} />
+            )}
+            {selected.counterpartySuspended && (
+              <div className="mt-4 rounded-[var(--radius)] border border-[var(--red)]/30 bg-[var(--red-soft)] px-4 py-3" role="alert">
+                <p className="text-sm font-extrabold text-[var(--red)]">{t("contract.counterpartySuspended")}</p>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{t("contract.counterpartySuspendedBody")}</p>
+              </div>
             )}
             <div className="mt-6 flex flex-wrap gap-2">
-              {selected.status === "pending_payment" && selected.role === "client" && (
+              {selected.status === "pending_payment" && selected.role === "client" && !selected.counterpartySuspended && (
                 <button type="button" onClick={() => shell.go({ name: "checkout", kind: "contract", contractId: selected.id, title: selected.title, amount: selected.amount })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">
                   Pagar con KYVA PAY
                 </button>
@@ -1720,7 +1727,7 @@ export function Contracts({ shell }: { shell: Shell }) {
                 <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "deliver" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Marcar como entregado</button>
               )}
               {selected.status === "delivered" && selected.role === "client" && (
-                <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "complete" })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">Confirmar recepción y completar</button>
+                <button type="button" disabled={act.isPending || selected.counterpartySuspended} onClick={() => act.mutate({ contractId: selected.id, action: "complete" })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">Confirmar recepción y completar</button>
               )}
               <button type="button" onClick={() => shell.go({ name: "chat" })} className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">
                 <MessageCircle size={15} aria-hidden="true" /> Abrir conversación
@@ -2778,10 +2785,14 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   // closed contract/proposal channels).
   // `e2ee`: the other person has not opened KYVA CONNECT yet, so
   // their encryption key does not exist and nothing may be sent.
-  const purchaseBlocked = !!thread.data && !thread.data.canSend && thread.data.needsPurchase;
-  const planBlocked = !!thread.data && !thread.data.canSend && !thread.data.needsPurchase;
-  const e2eeBlocked = !planBlocked && !purchaseBlocked && !!thread.data && keyReady && !convKey;
-  const composerBlocked = planBlocked || purchaseBlocked || e2eeBlocked;
+  // `suspended`: the other party's account is suspended — the thread
+  // is read-only (carved out of plan/purchase so it never shows the
+  // membership upsell instead of the suspension message).
+  const suspendedBlocked = !!thread.data?.otherSuspended;
+  const purchaseBlocked = !!thread.data && !thread.data.canSend && thread.data.needsPurchase && !suspendedBlocked;
+  const planBlocked = !!thread.data && !thread.data.canSend && !thread.data.needsPurchase && !suspendedBlocked;
+  const e2eeBlocked = !suspendedBlocked && !planBlocked && !purchaseBlocked && !!thread.data && keyReady && !convKey;
+  const composerBlocked = suspendedBlocked || planBlocked || purchaseBlocked || e2eeBlocked;
 
   const timeOf = (iso: string) => new Date(iso).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" });
 
@@ -2816,7 +2827,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="flex items-baseline justify-between gap-2">
-                      <span className="truncate text-sm font-extrabold text-[var(--text)]">{c.otherName}</span>
+                      <span className="flex min-w-0 items-center gap-1.5 truncate text-sm font-extrabold text-[var(--text)]"><span className="truncate">{c.otherName}</span>{c.otherSuspended && <span className="shrink-0 rounded-full bg-[var(--red-soft)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--red)]">{t("chat.suspendedChip")}</span>}</span>
                       <span className="shrink-0 text-[10px] font-semibold text-[var(--faint)]">{new Date(c.lastAt).toLocaleDateString("es-MX", { day: "numeric", month: "short" })}</span>
                     </span>
                     <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>
@@ -2889,6 +2900,12 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                 <button type="button" onClick={() => shell.go({ name: "contracts" })} className="hidden shrink-0 rounded-full bg-white/15 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-white/25 sm:block">Ver contratación</button>
               )}
             </div>
+            {suspendedBlocked && (
+              <div className="border-b border-[var(--border)] bg-[var(--red-soft)] px-4 py-2.5" role="alert">
+                <p className="text-[13px] font-extrabold text-[var(--red)]">{t("chat.suspendedBanner")}</p>
+                <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">{t("chat.suspendedBody")}</p>
+              </div>
+            )}
 
             <div className="relative flex-1 overflow-hidden">
               <div
@@ -3530,10 +3547,15 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   )}
                   <form onSubmit={submit} aria-disabled={composerBlocked || undefined} className={`${recPhase !== "idle" || voiceAsk ? "hidden" : ""} rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition ${composerBlocked ? "" : "focus-within:border-[var(--accent)]"}`}>
                     {composerBlocked && (
-                      <div className={`mb-1.5 flex items-start gap-2.5 rounded-[20px] px-3.5 py-3 ${planBlocked || purchaseBlocked ? "bg-[var(--amber-soft)]" : "bg-[var(--accent-soft)]"}`} role="status">
-                        <Lock size={16} className={`mt-0.5 shrink-0 ${planBlocked || purchaseBlocked ? "text-[var(--amber)]" : "text-[var(--accent)]"}`} aria-hidden="true" />
+                      <div className={`mb-1.5 flex items-start gap-2.5 rounded-[20px] px-3.5 py-3 ${planBlocked || purchaseBlocked ? "bg-[var(--amber-soft)]" : suspendedBlocked ? "bg-[var(--red-soft)]" : "bg-[var(--accent-soft)]"}`} role="status">
+                        <Lock size={16} className={`mt-0.5 shrink-0 ${planBlocked || purchaseBlocked ? "text-[var(--amber)]" : suspendedBlocked ? "text-[var(--red)]" : "text-[var(--accent)]"}`} aria-hidden="true" />
                         <div className="min-w-0 flex-1">
-                          {purchaseBlocked ? (
+                          {suspendedBlocked ? (
+                            <>
+                              <p className="text-[13px] font-extrabold leading-snug text-[var(--text)]">{t("chat.suspendedBanner")}</p>
+                              <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">{t("chat.suspendedBody")}</p>
+                            </>
+                          ) : purchaseBlocked ? (
                             <>
                               <p className="text-[13px] font-extrabold leading-snug text-[var(--text)]">{t("gate.chatTitle")}</p>
                               <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">
@@ -4477,6 +4499,11 @@ export function Favorites({ shell }: { shell: Shell }) {
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
       <PageTitle title="Favoritos" sub="Profesionales que guardaste para contratarlos cuando los necesites." />
+      {favs.data && favs.data.hiddenCount > 0 && (
+        <p className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-sm font-semibold text-[var(--amber)]" role="status">
+          {favs.data.hiddenCount} {t("fav.hiddenNote")}
+        </p>
+      )}
       {favs.data && favs.data.professionals.length === 0 && (
         <div className="mt-6"><EmptyState title="Sin favoritos todavía" body="Toca «Guardar favorito» en cualquier perfil profesional y aparecerá aquí.">
           <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Explorar profesionales</button>
@@ -7348,18 +7375,139 @@ export function AdminAntifraudQueues({ adminId }: { adminId: number }) {
   );
 }
 
+/**
+ * Appeals queue + lifetime-ban list, shared by Admin (/admin) and
+ * SuperAdmin (/ddadmin): BOTH roles see both queues (suspension and
+ * veto) and can resolve appeals; every decision is logged in
+ * admin_audit_log with WHO decided it, when and why.
+ */
+export function AdminAppeals({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const appeals = useQuery({ queryKey: ["appeals", adminId], queryFn: () => api.listAppeals({ adminId }) });
+  const banned = useQuery({ queryKey: ["banned", adminId], queryFn: () => api.listBannedIdentities({ adminId }) });
+  const [selectedId, setSelectedId] = useState(0);
+  const [note, setNote] = useState("");
+  const [notice, setNotice] = useState("");
+  const detail = useQuery({
+    queryKey: ["appealDetail", adminId, selectedId],
+    queryFn: () => api.getAppealDetail({ adminId, appealId: selectedId }),
+    enabled: selectedId > 0,
+  });
+  const resolve = useMutation({
+    mutationFn: async (args: { appealId: number; decision: "approved" | "rejected" }) => await api.resolveAppeal({ adminId, appealId: args.appealId, decision: args.decision, note: note.trim() }),
+    onSuccess: (r) => {
+      setNotice(r.action === "ban_appeal_approved" ? t("appeal.banLifted") : r.action === "ban_appeal_rejected" ? t("appeal.banKept") : r.action === "appeal_approved" ? t("appeal.approved") : t("appeal.rejected"));
+      setNote("");
+      setSelectedId(0);
+      qc.invalidateQueries({ queryKey: ["appeals", adminId] });
+      qc.invalidateQueries({ queryKey: ["banned", adminId] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo resolver."),
+  });
+  const statusLabel = (s: string) => (s === "pending" ? t("appeal.pending") : s === "approved" ? t("appeal.approved") : s === "rejected" ? t("appeal.rejected") : s);
+  const who = (a: { userName: string; userEmail: string; contactName: string; contactEmail: string; contactUsername: string }) =>
+    a.userName ? `${a.userName} (${a.userEmail})` : `${a.contactName || a.contactUsername} (${a.contactEmail})`;
+  return (
+    <section aria-labelledby="appeals-h" className="mt-9">
+      <h2 id="appeals-h" className="text-xl font-extrabold text-[var(--text)]">{t("appeal.queueTitle")}</h2>
+      <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("appeal.queueSub")}</p>
+      {notice && <p className="mt-3 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-sm font-semibold text-[#14704f]" role="status">{notice}</p>}
+      {appeals.isPending && <p className="mt-3 text-sm text-[var(--dim)]">Cargando apelaciones…</p>}
+      {appeals.data && appeals.data.appeals.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">{t("appeal.noAppeals")}</p>}
+      <ul className="mt-3 space-y-2.5">
+        {(appeals.data?.appeals ?? []).map((a) => (
+          <li key={a.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Chip tone={a.kind === "ban" ? "red" : "blue"}>{a.kind === "ban" ? t("appeal.kindBan") : t("appeal.kindSuspension")}</Chip>
+              <Chip tone={a.status === "pending" ? "amber" : a.status === "approved" ? "green" : "neutral"}>{statusLabel(a.status)}</Chip>
+              <span className="min-w-0 flex-1 truncate text-sm font-bold text-[var(--text)]">{who(a)}</span>
+              <button type="button" onClick={() => setSelectedId(a.id)} className="rounded-lg bg-[var(--surface-2)] px-3 py-2 text-xs font-bold text-[var(--text)]">{t("appeal.viewDetail")}</button>
+            </div>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{a.appealText}</p>
+            <p className="mt-1.5 text-xs font-semibold text-[var(--faint)]">
+              {a.kind === "suspension" && a.appealDeadlineAt ? `Fecha límite: ${fmtDate(a.appealDeadlineAt)} · ` : ""}
+              Recibida: {fmtDate(a.createdAt)}
+              {a.decidedByName ? ` · ${t("appeal.decidedBy")}: ${a.decidedByName}${a.decidedAt ? ` (${fmtDate(a.decidedAt)})` : ""}` : ""}
+              {a.decisionNote ? ` · ${t("appeal.decisionNote")}: ${a.decisionNote}` : ""}
+            </p>
+            {a.evidenceUrls.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-2">
+                {a.evidenceUrls.map((u) => (
+                  <a key={u} href={u} target="_blank" rel="noreferrer"><img src={u} alt={t("appeal.evidenceTitle")} className="h-16 w-16 rounded-lg border border-[var(--border)] object-cover" /></a>
+                ))}
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      {selectedId > 0 && detail.data && (
+        <div className="mt-4 rounded-[var(--radius)] border border-[var(--accent)]/40 bg-[var(--surface)] p-5">
+          <h3 className="font-extrabold text-[var(--text)]">{t("appeal.history")}</h3>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            {detail.data.banned ? `${t("appeal.linkedBan")}: ${fmtDate(detail.data.banned.bannedAt)} — ${detail.data.banned.reason}` : t("appeal.noLinkedBan")}
+          </p>
+          <div className="mt-3 grid gap-4 text-sm sm:grid-cols-3">
+            <div>
+              <p className="font-bold text-[var(--text)]">Contrataciones ({detail.data.history.contracts.length})</p>
+              <ul className="mt-1 space-y-1 text-[var(--dim)]">
+                {detail.data.history.contracts.map((c) => <li key={c.id}>#{c.id} {c.title} · {money(c.amount)} · {c.status} · {c.otherName}</li>)}
+              </ul>
+            </div>
+            <div>
+              <p className="font-bold text-[var(--text)]">Pagos ({detail.data.history.payments.length})</p>
+              <ul className="mt-1 space-y-1 text-[var(--dim)]">
+                {detail.data.history.payments.map((p) => <li key={p.id}>#{p.id} {money(p.amount)} · {p.method} · {p.status}</li>)}
+              </ul>
+            </div>
+            <div>
+              <p className="font-bold text-[var(--text)]">Acciones de admin ({detail.data.history.adminActions.length})</p>
+              <ul className="mt-1 space-y-1 text-[var(--dim)]">
+                {detail.data.history.adminActions.map((r) => <li key={r.id}>{r.actorName}: {r.action}{r.detail ? ` — ${r.detail}` : ""}</li>)}
+              </ul>
+            </div>
+          </div>
+          {detail.data.appeal.status === "pending" && (
+            <div className="mt-4 grid gap-2">
+              <label htmlFor="appeal-note" className="text-sm font-bold text-[var(--text)]">{t("appeal.decision")} (obligatorio para rechazar)</label>
+              <input id="appeal-note" value={note} onChange={(e) => setNote(e.target.value)} maxLength={600} className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={resolve.isPending} onClick={() => resolve.mutate({ appealId: selectedId, decision: "approved" })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">{t("appeal.approve")}</button>
+                <button type="button" disabled={resolve.isPending || note.trim().length < 3} onClick={() => resolve.mutate({ appealId: selectedId, decision: "rejected" })} className="rounded-xl bg-[var(--red)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">{t("appeal.reject")}</button>
+                <button type="button" onClick={() => setSelectedId(0)} className="rounded-xl px-3 py-2.5 text-sm font-semibold text-[var(--dim)]">Cerrar detalle</button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      <h3 className="mt-7 text-lg font-extrabold text-[var(--text)]">{t("appeal.bannedTitle")}</h3>
+      <p className="mt-1 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">{t("appeal.bannedSub")}</p>
+      {banned.data && banned.data.banned.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">{t("appeal.noBanned")}</p>}
+      <ul className="mt-3 space-y-2">
+        {(banned.data?.banned ?? []).map((b) => (
+          <li key={b.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm">
+            <span className="font-bold text-[var(--text)]">Veto #{b.id}</span>
+            <span className="text-[var(--dim)]">{fmtDate(b.bannedAt)} · {b.reason}</span>
+            {b.appealContactName && <span className="text-[var(--dim)]">{b.appealContactName} ({b.appealContactEmail}) — {statusLabel(b.appealStatus)}</span>}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export function Admin({ shell }: { shell: Shell }) {
   const adminId = shell.user!.id;
   const qc = useQueryClient();
   const data = useQuery({ queryKey: ["admin", adminId], queryFn: () => api.adminOverview({ adminId }) });
   const [notice, setNotice] = useState("");
+  const [suspendReason, setSuspendReason] = useState("");
   const review = useMutation({
     mutationFn: async (args: { verificationId: number; decision: "approved" | "rejected" }) => await api.adminReviewVerification({ adminId, verificationId: args.verificationId, decision: args.decision }),
     onSuccess: () => { setNotice("Verificación actualizada y usuario notificado."); qc.invalidateQueries({ queryKey: ["admin", adminId] }); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar."),
   });
   const setStatus = useMutation({
-    mutationFn: async (args: { userId: number; status: "active" | "suspended" }) => await api.adminSetUserStatus({ adminId, userId: args.userId, status: args.status }),
+    mutationFn: async (args: { userId: number; status: "active" | "suspended" }) => await api.adminSetUserStatus({ adminId, userId: args.userId, status: args.status, reason: args.status === "suspended" ? suspendReason.trim() : undefined }),
     onSuccess: (_d, vars) => {
       setNotice(vars.status === "active"
         ? "Cuenta reactivada: el acceso se restauró de inmediato — ya puede iniciar sesión y usar la plataforma de nuevo."
@@ -7617,6 +7765,8 @@ export function Admin({ shell }: { shell: Shell }) {
 
       <AdminAntifraudQueues adminId={adminId} />
 
+      <AdminAppeals adminId={adminId} />
+
       <section aria-labelledby="adm-ver-h" className="mt-9">
         <h2 id="adm-ver-h" className="text-xl font-extrabold text-[var(--text)]">Verificaciones pendientes ({pendingVer.length})</h2>
         {pendingVer.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">No hay verificaciones en espera de revisión.</p>}
@@ -7854,6 +8004,10 @@ export function Admin({ shell }: { shell: Shell }) {
         <p className="mt-1.5 text-xs font-medium leading-relaxed text-[var(--dim)]">
           Suspender quita el acceso al instante; reactivar lo restaura al instante. Las cuentas de administración no se tocan desde aquí: solo el súper admin (CEO) las gestiona, desde /ddadmin.
         </p>
+        <label className="mt-3 block max-w-xl">
+          <span className="text-sm font-bold text-[var(--text)]">{t("admin.suspendReason")}</span>
+          <input value={suspendReason} onChange={(e) => setSuspendReason(e.target.value)} placeholder={t("admin.suspendReasonPh")} maxLength={300} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)]" />
+        </label>
         <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
           {data.data.users.map((u) => (
             <li key={u.id} className={`flex flex-wrap items-center gap-3 px-4 py-3 ${u.status === "suspended" ? "bg-[var(--red-soft)]/50" : ""}`}>
@@ -8381,6 +8535,8 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
       <SuperAdminStats superAdminId={superAdminId} />
 
       <SuperAdminAuditLog superAdminId={superAdminId} />
+
+      <AdminAppeals adminId={superAdminId} />
 
       <section aria-labelledby="dd-accounts-h" className="mt-10">
         <h2 id="dd-accounts-h" className="text-xl font-extrabold text-[var(--text)]">Cuentas de administración</h2>

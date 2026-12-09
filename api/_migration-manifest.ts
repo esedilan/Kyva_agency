@@ -150,7 +150,11 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0035_dispute_prior_contract_status.sql",
     "sha256": "93772b4fcc07ff744c31cd5a47b85289b1be91c20bb840166d2ec804dbe23c13"
+  },
+  {
+    "name": "0036_suspension_appeals_lifetime_ban.sql",
+    "sha256": "7138512fa514842f3ee29af0163de042a786830c09a6ca188c15dc417446547e"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 35;
+export const EXPECTED_MIGRATION_COUNT: number = 36;

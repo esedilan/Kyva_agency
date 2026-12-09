@@ -246,6 +246,13 @@
       "when": 1796769046131,
       "tag": "0035_dispute_prior_contract_status",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1796773219466,
+      "tag": "0036_suspension_appeals_lifetime_ban",
+      "breakpoints": true
     }
   ]
 }

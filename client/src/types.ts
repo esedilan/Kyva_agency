@@ -20,6 +20,8 @@ export type Route =
   | { name: "terms" }
   | { name: "help" }
   | { name: "login" }
+  | { name: "suspended"; userId: number }
+  | { name: "ban-appeal" }
   | { name: "forgot" }
   | { name: "admin-login" }
   | { name: "superadmin-login" }

@@ -20,8 +20,8 @@ import { Avatar, Logo, fmtDate, type SessionUser } from "./ui";
 import { getLang, setLang as setLangModule, t, type Lang, type ThemePref } from "./i18n";
 import { LanguageToggle, ThemeToggle, applyTheme, loadThemePref } from "./appearance";
 import {
-AdminLogin, ContactPage, Explore, ForgotPassword, GuaranteePage, Help, Landing, Login, Plans, ProfessionalPage, Register,
-RequestDetail, RequestsBoard, SuperAdminLogin, SupportPage, TermsPage,
+AdminLogin, BanAppeal, ContactPage, Explore, ForgotPassword, GuaranteePage, Help, Landing, Login, Plans, ProfessionalPage, Register,
+RequestDetail, RequestsBoard, SuperAdminLogin, SupportPage, SuspendedAccount, TermsPage,
 } from "./views-public";
 import {
 Account, Accounting, Admin, Billing, Bookings, Chat, Checkout, Contracts, Dashboard, Favorites,
@@ -770,6 +770,13 @@ export function App() {
         redirectUri: `${window.location.origin}${window.location.pathname}`,
       })
       .then((r) => {
+        if (r.suspended) {
+          // Restricted session (appeal only): show the suspension
+          // screen instead of the dashboard.
+          storeSessionToken(r.sessionToken);
+          go({ name: "suspended", userId: r.user.id });
+          return;
+        }
         setUser(r.user, r.sessionToken);
         go({ name: "dashboard" });
       })
@@ -1153,6 +1160,8 @@ export function App() {
         {route.name === "terms" && <TermsPage shell={shell} />}
         {route.name === "help" && <Help shell={shell} />}
         {route.name === "login" && <Login shell={shell} />}
+        {route.name === "suspended" && <SuspendedAccount shell={shell} userId={route.userId} />}
+        {route.name === "ban-appeal" && <BanAppeal shell={shell} />}
         {route.name === "forgot" && <ForgotPassword shell={shell} />}
         {route.name === "register" && <Register shell={shell} />}
         {route.name === "publish" && <PublishRequest shell={shell} />}

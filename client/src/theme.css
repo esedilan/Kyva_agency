@@ -150,6 +150,31 @@ img, video, svg {
   animation: kyva-rise 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* ---- Register role selector: staggered entrance + selection pop ----
+   The auth shell is max-w-md, so a three-across row can never have real
+   space (at 390 px each card would be ~94 px wide — the "Profesion al"
+   crush). The selector stacks vertically at every width instead: icon
+   left, text right, full titles, 56 px touch targets. */
+@keyframes kyva-role-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes kyva-role-pop {
+  0% { transform: scale(1) rotate(0deg); }
+  40% { transform: scale(1.18) rotate(-6deg); }
+  70% { transform: scale(0.94) rotate(3deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+.kyva-role-in {
+  animation: kyva-role-in 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.kyva-role-pop {
+  animation: kyva-role-pop 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .kyva-role-in, .kyva-role-pop { animation: none; }
+}
+
 /* ---- Hero 2027: condensed display type + the search orbit ----
    The display face is Oswald (condensed grotesque, Upfluence-style
    monumental headlines). The hero has NO panel and NO dark background:

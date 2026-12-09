@@ -7,7 +7,7 @@ import {
 ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, BellRing, Bookmark, Building2, CalendarClock, Check, Clock, CreditCard, Crown, Eye, FileCheck2, FileText, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
 Mail, MapPin, Megaphone, MessageCircle, Play, PlusCircle, RefreshCw, Repeat, Scale, Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Wallet, X, Zap,
 } from "lucide-react";
-import { api, type ApiResponse } from "./api";
+import { api, clearSessionToken, storeSessionToken, type ApiResponse } from "./api";
 import type { Shell } from "./types";
 import {
 Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, LevelBadge, Logo, PasswordChecklist, PasswordField, ShareButtons, availabilityInfo, modalityLabel,
@@ -2887,13 +2887,22 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
 
   const { request, proposals, myProposal } = data.data;
   const isOwner = shell.user?.id === request.clientId;
-  const canPropose = shell.user && !isOwner && shell.hasPlan("professional") && !myProposal && request.status === "open";
+  const canPropose = shell.user && !isOwner && shell.hasPlan("professional") && !myProposal && request.status === "open" && !request.clientSuspended;
+  const suspendedClientBanner = request.clientSuspended ? (
+    <div className="mx-auto mt-4 max-w-6xl px-4" role="alert">
+      <div className="rounded-[var(--radius)] border border-[var(--red)]/30 bg-[var(--red-soft)] px-4 py-3">
+        <p className="text-sm font-extrabold text-[var(--red)]">{t("req.suspendedClientBanner")}</p>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{t("req.suspendedClientBody")}</p>
+      </div>
+    </div>
+  ) : null;
   const needsProPlan = shell.user && !isOwner && !shell.hasPlan("professional") && !myProposal;
 
   const statusLabel = request.status === "open" ? "Solicitud abierta" : request.status === "in_progress" ? "En contratación" : "Solicitud cerrada";
 
   return (
     <div className="pb-10">
+      {suspendedClientBanner}
       {/* CINEMATIC HERO — Fever-style full-bleed detail header */}
       <section className="relative overflow-hidden" aria-label={request.title}>
         <div
@@ -3113,10 +3122,11 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
                   <Chip tone={p.status === "accepted" ? "green" : p.status === "rejected" ? "neutral" : p.status === "changes_requested" ? "amber" : "blue"}>
                     {p.status === "accepted" ? "Aceptada" : p.status === "rejected" ? "Rechazada" : p.status === "changes_requested" ? "Cambios solicitados" : "Enviada"}
                   </Chip>
+                  {p.professionalSuspended && <Chip tone="red">{t("req.suspendedProposal")}</Chip>}
                   {(p.status === "sent" || p.status === "changes_requested") && (
                     <>
-                      <button type="button" disabled={respond.isPending} onClick={() => respond.mutate({ proposalId: p.id, action: "accept" })} className="rounded-lg bg-[var(--green)] px-4 py-2 text-sm font-bold text-white">Aceptar y contratar</button>
-                      <button type="button" disabled={respond.isPending} onClick={() => respond.mutate({ proposalId: p.id, action: "changes" })} className="rounded-lg bg-[var(--surface-2)] px-4 py-2 text-sm font-bold text-[var(--text)]">Pedir cambios</button>
+                      <button type="button" disabled={respond.isPending || p.professionalSuspended} onClick={() => respond.mutate({ proposalId: p.id, action: "accept" })} className="rounded-lg bg-[var(--green)] px-4 py-2 text-sm font-bold text-white disabled:opacity-50">Aceptar y contratar</button>
+                      <button type="button" disabled={respond.isPending || p.professionalSuspended} onClick={() => respond.mutate({ proposalId: p.id, action: "changes" })} className="rounded-lg bg-[var(--surface-2)] px-4 py-2 text-sm font-bold text-[var(--text)] disabled:opacity-50">Pedir cambios</button>
                       <button type="button" disabled={respond.isPending} onClick={() => respond.mutate({ proposalId: p.id, action: "reject" })} className="rounded-lg px-3 py-2 text-sm font-semibold text-[var(--red)]">Rechazar</button>
                     </>
                   )}
@@ -3592,6 +3602,8 @@ export function Help({ shell }: { shell: Shell }) {
     { t: "Disputas y reembolsos", d: "Desde el detalle de una contratación puedes solicitar reembolso o abrir una disputa. El equipo KYVA revisa el caso con el historial de la conversación y los comprobantes. Si el reembolso se aprueba, recibes el 100% del importe: KYVA solo conserva su comisión del 5% en contrataciones completadas.", action: () => shell.go({ name: "contracts" }), cta: "Abrir mis contrataciones" },
     { t: "Membresías", d: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $50 MXN/mes cada una, se renuevan de forma transparente y se cancelan en un paso desde tu panel, sin cargos ocultos.", action: () => shell.go({ name: "plans" }), cta: "Ver planes" },
     { t: "Invita y gana $100", d: "Comparte tu código de referido desde tu panel: cuando tu invitado complete su primera contratación, ambos reciben $100 MXN reales en su KYVA WALLET. Tu invitado además paga $100 MXN menos en esa primera contratación, y KYVA cubre la diferencia.", action: () => shell.go({ name: "dashboard" }), cta: "Ver mi código de referido" },
+    { t: shell.lang === "en" ? "Suspended account: 30 days to appeal" : "Cuenta suspendida: 30 días para apelar", d: shell.lang === "en" ? "If your account is suspended, sign in and you will see the reason and the 30-day deadline. File your appeal from that screen with your version and evidence images. If it is upheld, your chats and everything you had are restored exactly as you left them; if 30 days pass without an appeal, or it is rejected, the account is permanently deleted and you are banned for life." : "Si tu cuenta está suspendida, al iniciar sesión verás el motivo y la fecha límite de 30 días. Apela desde esa pantalla con tu versión y evidencia en imágenes. Si sale a tu favor, tus chats y todo lo que tenías se restablecen como los dejaste; si pasan 30 días sin apelar, o no procede, la cuenta se elimina de forma permanente y quedas vetado de por vida.", action: () => shell.go({ name: "login" }), cta: shell.lang === "en" ? "Sign in to appeal" : "Iniciar sesión para apelar" },
+    { t: shell.lang === "en" ? "Appeal a lifetime ban" : "Apelar un veto de por vida", d: shell.lang === "en" ? "If your account was permanently deleted and you were banned, appeal the ban from the public form — no sign-in needed. If it is upheld, the ban is lifted and you can register again with a new account; the deleted account cannot be restored." : "Si tu cuenta fue eliminada de forma permanente y quedaste vetado, apela el veto desde el formulario público, sin iniciar sesión. Si sale a tu favor se levanta el veto y podrás volver a registrarte con una cuenta nueva; la cuenta eliminada no se puede restaurar.", action: () => shell.go({ name: "ban-appeal" }), cta: shell.lang === "en" ? "Appeal the ban" : "Apelar el veto" },
     { t: "Contacto directo", d: "Si tu tema no está en estas guías, escríbenos desde el formulario de contacto: es la única puerta del correo de contacto de KYVA y todo lo que escribas ahí llega directo a esa bandeja.", action: () => shell.go({ name: "contact" }), cta: "Ir a Contacto" },
   ];
   return (
@@ -3804,6 +3816,8 @@ export function TermsPage({ shell }: { shell: Shell }) {
       body: [
         "Está prohibido: suplantar a otra persona; publicar información falsa; acosar, amenazar o discriminar a otros usuarios; intentar cobrar o pagar fuera de la plataforma para evadir la comisión o las protecciones; manipular reseñas o contadores; extraer datos de la plataforma por medios automatizados no autorizados; introducir código malicioso; y cualquier uso contrario a la ley.",
         "KYVA podrá advertir, limitar funciones, dejar contenido en revisión, suspender o cancelar cuentas que incumplan estos Términos, conservando los registros necesarios para la seguridad, la prevención de fraude y el cumplimiento legal. Las cuentas de administración no pueden ser suspendidas por otros administradores.",
+        "Suspensión y apelación (30 días): cuando una cuenta es suspendida, el usuario conserva el acceso restringido a su pantalla de suspensión, donde ve el motivo y la fecha límite, y puede presentar UNA apelación con su versión de los hechos y evidencia en imágenes. Mientras la cuenta está suspendida no se elimina nada: sus chats, servicios, solicitudes, propuestas, contrataciones, agenda y archivos solo quedan ocultos o inactivos, y ningún pago, liberación de escrow ni cobro se ejecuta a favor o en contra de una cuenta suspendida. Si la apelación sale a su favor, la cuenta se reactiva y todo se restablece exactamente como estaba, incluidos los montos retenidos. Si pasan 30 días sin apelar, o si la apelación no procede, la cuenta se elimina de forma permanente y la persona queda vetada de por vida: no podrá volver a registrarse con ese correo, teléfono o documento de identidad. Los registros financieros y de auditoría se conservan anonimizados como registros de la plataforma.",
+        "Apelación del veto: la persona vetada de por vida puede apelar su veto desde el formulario público de apelación de veto, sin iniciar sesión. Si la apelación sale a su favor, se levanta el veto y la persona puede volver a registrarse con una cuenta nueva; la cuenta eliminada no se restaura. Si no procede, el veto se mantiene. Las apelaciones las resuelven KYVA ADMIN y el súper admin (CEO), y cada decisión queda registrada con quién la tomó, cuándo y por qué.",
       ],
     },
     {
@@ -3995,6 +4009,13 @@ export function Login({ shell }: { shell: Shell }) {
   const login = useMutation({
     mutationFn: async (creds: { email: string; password: string }) => await api.login(creds),
     onSuccess: (r, creds) => {
+      if (r.suspended) {
+        // Restricted session (appeal only): keep the token, show the
+        // suspension screen instead of the dashboard.
+        storeSessionToken(r.sessionToken);
+        shell.go({ name: "suspended", userId: r.user.id });
+        return;
+      }
       // Restore (or create) this account's password-wrapped chat key
       // backup, so KYVA CONNECT history is readable on this device too.
       void syncChatKeyBackup(r.user.id, creds.password);
@@ -4033,6 +4054,215 @@ export function Login({ shell }: { shell: Shell }) {
         <button type="button" onClick={() => shell.go({ name: "register" })} className="font-bold text-[var(--accent)]">{t("auth.registerFree")}</button>
       </p>
     </AuthShell>
+  );
+}
+
+/** Reads a picked image file as base64 for an appeal-evidence upload (same JPG/PNG/WebP, ≤6 MB server validation as the rest of the platform). */
+function fileToEvidence(file: File): Promise<{ dataBase64: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result ?? "");
+      const dataBase64 = dataUrl.split(",")[1] ?? "";
+      if (!dataBase64) reject(new Error("No se pudo leer la imagen."));
+      else resolve({ dataBase64, mimeType: file.type });
+    };
+    reader.onerror = () => reject(new Error("No se pudo leer la imagen."));
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * Suspended-account screen (restricted session): the user sees WHY
+ * they were suspended, their 30-day deadline, what happens if they
+ * do not appeal, and files their ONE appeal with version + up to 3
+ * evidence images. Nothing else in the app is reachable from here:
+ * the restricted token only opens the three appeal actions.
+ */
+export function SuspendedAccount({ shell, userId }: { shell: Shell; userId: number }) {
+  const qc = useQueryClient();
+  const status = useQuery({ queryKey: ["suspensionStatus", userId], queryFn: () => api.getSuspensionStatus({ userId }) });
+  const myAppeal = useQuery({ queryKey: ["myAppeal", userId], queryFn: () => api.getMyAppeal({ userId }) });
+  const [text, setText] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const submit = useMutation({
+    mutationFn: async () => {
+      const evidence = [];
+      for (const f of files.slice(0, 3)) evidence.push(await fileToEvidence(f));
+      return await api.submitAppeal({ userId, appealText: text.trim(), evidence });
+    },
+    onSuccess: () => {
+      setNotice(t("appeal.submitted"));
+      setError("");
+      setText("");
+      setFiles([]);
+      qc.invalidateQueries({ queryKey: ["myAppeal", userId] });
+      qc.invalidateQueries({ queryKey: ["suspensionStatus", userId] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo enviar la apelación."),
+  });
+  const signOut = () => {
+    clearSessionToken();
+    try { localStorage.removeItem("kyva-user-id"); } catch { /* noop */ }
+    shell.go({ name: "login" });
+  };
+  const s = status.data;
+  const appeal = myAppeal.data?.appeal ?? null;
+  const deadlinePassed = !!s?.appealDeadlineAt && new Date(s.appealDeadlineAt).getTime() <= Date.now();
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-10">
+      <p className="inline-flex items-center gap-2 rounded-full bg-[var(--red-soft)] px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.16em] text-[var(--red)]">
+        <TriangleAlert size={13} aria-hidden="true" /> {t("appeal.suspendedTitle")}
+      </p>
+      <h1 className="mt-4 text-3xl font-extrabold tracking-tight text-[var(--text)]">{t("appeal.suspendedTitle")}</h1>
+      <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("appeal.suspendedSub")} {t("appeal.restored")}</p>
+      {s && (
+        <dl className="mt-6 space-y-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5 text-sm">
+          <div className="flex flex-wrap justify-between gap-2"><dt className="font-bold text-[var(--text)]">{t("appeal.reason")}</dt><dd className="text-[var(--dim)]">{s.suspensionReason || "—"}</dd></div>
+          <div className="flex flex-wrap justify-between gap-2"><dt className="font-bold text-[var(--text)]">{t("appeal.deadline")}</dt><dd className="font-bold text-[var(--red)]">{s.appealDeadlineAt ? fmtDate(s.appealDeadlineAt) : "—"}</dd></div>
+        </dl>
+      )}
+      <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h2 className="font-extrabold text-[var(--text)]">{t("appeal.whatHappens")}</h2>
+        <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("appeal.whatHappensBody")}</p>
+      </div>
+      {appeal && (
+        <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+          <h2 className="font-extrabold text-[var(--text)]">{t("appeal.status")}</h2>
+          <p className="mt-1.5 text-sm text-[var(--dim)]">
+            {appeal.status === "pending" ? t("appeal.pending") : appeal.status === "approved" ? t("appeal.approved") : appeal.status === "rejected" ? t("appeal.rejected") : appeal.status}
+            {appeal.decisionNote ? ` — ${t("appeal.decisionNote")}: ${appeal.decisionNote}` : ""}
+          </p>
+          {appeal.evidenceUrls.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {appeal.evidenceUrls.map((u) => (
+                <a key={u} href={u} target="_blank" rel="noreferrer"><img src={u} alt={t("appeal.evidenceTitle")} className="h-20 w-20 rounded-xl border border-[var(--border)] object-cover" /></a>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {!appeal && !deadlinePassed && (
+        <form
+          className="mt-6 grid gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5"
+          onSubmit={(e) => { e.preventDefault(); if (text.trim().length >= 10) submit.mutate(); else setError(t("appeal.yourVersionPh")); }}
+        >
+          <h2 className="text-lg font-extrabold text-[var(--text)]">{t("appeal.yourVersion")}</h2>
+          <textarea value={text} onChange={(e) => setText(e.target.value)} rows={5} placeholder={t("appeal.yourVersionPh")} className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+          <div>
+            <label htmlFor="appeal-evidence" className="text-sm font-bold text-[var(--text)]">{t("appeal.evidence")}</label>
+            <input id="appeal-evidence" type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={(e) => setFiles(Array.from(e.target.files ?? []).slice(0, 3))} className="mt-1 block w-full text-sm text-[var(--dim)]" />
+            <p className="mt-1 text-xs text-[var(--faint)]">{t("appeal.evidenceHint")}</p>
+            {files.length > 0 && <p className="mt-1 text-xs font-semibold text-[var(--dim)]">{files.map((f) => f.name).join(", ")}</p>}
+          </div>
+          {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+          {notice && <p className="rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-sm font-semibold text-[#14704f]" role="status">{notice}</p>}
+          <button type="submit" disabled={submit.isPending || text.trim().length < 10} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50">
+            {submit.isPending ? "Enviando…" : t("appeal.submit")}
+          </button>
+        </form>
+      )}
+      {deadlinePassed && !appeal && (
+        <p className="mt-6 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">El plazo de 30 días para apelar ya venció.</p>
+      )}
+      <button type="button" onClick={signOut} className="mt-6 text-sm font-bold text-[var(--accent)] hover:underline">{t("appeal.signOut")}</button>
+    </div>
+  );
+}
+
+/**
+ * PUBLIC ban (veto) appeal — no session: the account was deleted
+ * permanently, so the person appeals from this public form (same
+ * anti-spam wall as Contáctanos: honeypot, timing trap, one-time
+ * arithmetic CAPTCHA, rate limits) with up to 3 evidence images.
+ */
+export function BanAppeal({ shell }: { shell: Shell }) {
+  const qc = useQueryClient();
+  const [username, setUsername] = useState("");
+  const [email, setEmail] = useState("");
+  const [fullName, setFullName] = useState("");
+  const [reason, setReason] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const mountedAt = useRef(Date.now());
+  const challenge = useQuery({ queryKey: ["banChallenge"], queryFn: () => api.getContactChallenge({}) });
+  const submit = useMutation({
+    mutationFn: async () => {
+      if (!challenge.data) throw new Error("Pide un reto anti-spam e inténtalo de nuevo.");
+      const evidence = [];
+      for (const f of files.slice(0, 3)) evidence.push(await fileToEvidence(f));
+      return await api.submitBanAppeal({
+        username, email, fullName, reason: reason.trim(), evidence,
+        challengeToken: challenge.data.token, challengeAnswer: answer.trim(),
+        website: "", formElapsedMs: Date.now() - mountedAt.current,
+      });
+    },
+    onSuccess: () => {
+      setNotice(t("appeal.banSubmitted"));
+      setError("");
+      setUsername(""); setEmail(""); setFullName(""); setReason(""); setAnswer(""); setFiles([]);
+      qc.invalidateQueries({ queryKey: ["banChallenge"] });
+    },
+    onError: (e) => {
+      setError(e instanceof Error ? e.message : "No se pudo enviar la apelación.");
+      qc.invalidateQueries({ queryKey: ["banChallenge"] });
+    },
+  });
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-10">
+      <p className="inline-flex items-center gap-2 rounded-full bg-[var(--accent-soft)] px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.16em] text-[var(--accent-strong)]">
+        <Scale size={13} aria-hidden="true" /> {t("appeal.banTitle")}
+      </p>
+      <h1 className="mt-4 text-3xl font-extrabold tracking-tight text-[var(--text)]">{t("appeal.banTitle")}</h1>
+      <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("appeal.banSub")} {t("appeal.banApprovedNote")}</p>
+      <form
+        className="mt-6 grid gap-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6"
+        onSubmit={(e) => { e.preventDefault(); if (reason.trim().length >= 10 && fullName.trim().length >= 2 && email.includes("@")) submit.mutate(); else setError(t("appeal.banReasonPh")); }}
+      >
+        <div>
+          <label htmlFor="ban-username" className="text-sm font-bold text-[var(--text)]">{t("appeal.username")}</label>
+          <input id="ban-username" value={username} onChange={(e) => setUsername(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+        </div>
+        <div>
+          <label htmlFor="ban-email" className="text-sm font-bold text-[var(--text)]">{t("appeal.emailUsed")}</label>
+          <input id="ban-email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+        </div>
+        <div>
+          <label htmlFor="ban-name" className="text-sm font-bold text-[var(--text)]">{t("appeal.fullName")}</label>
+          <input id="ban-name" value={fullName} onChange={(e) => setFullName(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+        </div>
+        <div>
+          <label htmlFor="ban-reason" className="text-sm font-bold text-[var(--text)]">{t("appeal.banReason")}</label>
+          <textarea id="ban-reason" value={reason} onChange={(e) => setReason(e.target.value)} rows={5} placeholder={t("appeal.banReasonPh")} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+        </div>
+        <div>
+          <label htmlFor="ban-evidence" className="text-sm font-bold text-[var(--text)]">{t("appeal.evidence")}</label>
+          <input id="ban-evidence" type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={(e) => setFiles(Array.from(e.target.files ?? []).slice(0, 3))} className="mt-1 block w-full text-sm text-[var(--dim)]" />
+          <p className="mt-1 text-xs text-[var(--faint)]">{t("appeal.evidenceHint")}</p>
+          {files.length > 0 && <p className="mt-1 text-xs font-semibold text-[var(--dim)]">{files.map((f) => f.name).join(", ")}</p>}
+        </div>
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4">
+          <p className="text-sm font-bold text-[var(--text)]">{t("appeal.captcha")}</p>
+          {challenge.data ? (
+            <p className="mt-1 text-lg font-extrabold text-[var(--text)]">{challenge.data.a} {challenge.data.op} {challenge.data.b} = ?</p>
+          ) : (
+            <p className="mt-1 text-sm text-[var(--dim)]">Cargando reto…</p>
+          )}
+          <input value={answer} onChange={(e) => setAnswer(e.target.value)} inputMode="numeric" placeholder="Respuesta" className="mt-2 w-40 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)]" />
+          <button type="button" onClick={() => qc.invalidateQueries({ queryKey: ["banChallenge"] })} className="ml-2 text-sm font-bold text-[var(--accent)] hover:underline">{t("appeal.captchaNew")}</button>
+        </div>
+        {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+        {notice && <p className="rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-sm font-semibold text-[#14704f]" role="status">{notice}</p>}
+        <button type="submit" disabled={submit.isPending || !challenge.data} className="rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:opacity-90 disabled:opacity-50">
+          {submit.isPending ? "Enviando…" : t("appeal.submit")}
+        </button>
+        <button type="button" onClick={() => shell.go({ name: "help" })} className="text-sm font-bold text-[var(--accent)] hover:underline">Volver a Ayuda</button>
+      </form>
+    </div>
   );
 }
 
@@ -4380,6 +4610,40 @@ export function SuperAdminLogin({ shell }: { shell: Shell }) {
   );
 }
 
+/** Custom KYVA role icons: 24×24 stroke SVGs in currentColor (KYVA blue
+ * via the tile), one per role — client (person searching), professional
+ * (briefcase), company (building). */
+function RoleIcon({ kind }: { kind: "search" | "briefcase" | "building" }) {
+  if (kind === "search") {
+    return (
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <circle cx="10.5" cy="10.5" r="6.5" />
+        <path d="m15.3 15.3 4.2 4.2" />
+        <circle cx="10.5" cy="8.6" r="1.7" />
+        <path d="M7.4 14.2c.8-1.6 1.9-2.4 3.1-2.4s2.3.8 3.1 2.4" />
+      </svg>
+    );
+  }
+  if (kind === "briefcase") {
+    return (
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="3" y="7.5" width="18" height="12.5" rx="2.5" />
+        <path d="M9 7.5V6a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1.5" />
+        <path d="M3 12.5h18" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 21V5.5A1.5 1.5 0 0 1 5.5 4h7A1.5 1.5 0 0 1 14 5.5V21" />
+      <path d="M14 9.5h3.5A1.5 1.5 0 0 1 19 11V21" />
+      <path d="M2.5 21h19" />
+      <path d="M7 8h1.5M10.5 8H12M7 11.5h1.5M10.5 11.5H12M7 15h1.5M10.5 15H12" />
+      <path d="M16.5 13.5h1M16.5 17h1" />
+    </svg>
+  );
+}
+
 export function Register({ shell }: { shell: Shell }) {
   const [form, setForm] = useState({ name: "", email: "", password: "", phone: "", location: "" });
   const [referralCode, setReferralCode] = useState("");
@@ -4406,23 +4670,43 @@ export function Register({ shell }: { shell: Shell }) {
   const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
   return (
     <AuthShell title={t("auth.registerTitle")} subtitle={t("auth.registerSub")}>
-      <div className="mt-6 grid grid-cols-3 gap-2" role="group" aria-label="Tipo de cuenta">
+      {/* Role selector — vertical stack at every width: the auth shell is
+        max-w-md, so a three-across row crushes titles at 390 px ("Profesion
+        al"). One full-width row per role: 24 px KYVA-blue icon in a 44 px
+        liquid-glass tile on the left, title + description on the right,
+        56 px touch target, staggered entrance, icon pops on select and
+        the selected card lifts with a blue border + soft background. */}
+      <div className="mt-6 grid gap-2.5" role="group" aria-label="Tipo de cuenta">
         {([
-          ["client", "Cliente", "Necesito servicios"],
-          ["professional", "Profesional", "Ofrezco servicios"],
-          ["company", "Empresa", "Somos un negocio"],
-        ] as const).map(([key, label, desc]) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => setAccountType(key)}
-            aria-pressed={accountType === key}
-            className={`rounded-xl border px-3 py-3 text-left ${accountType === key ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] bg-[var(--surface)]"}`}
-          >
-            <span className="block text-sm font-extrabold text-[var(--text)]">{label}</span>
-            <span className="block text-[11px] font-medium text-[var(--dim)]">{desc}</span>
-          </button>
-        ))}
+          ["client", t("auth.roleClient"), t("auth.roleClientDesc"), "search"],
+          ["professional", t("auth.roleProfessional"), t("auth.roleProfessionalDesc"), "briefcase"],
+          ["company", t("auth.roleCompany"), t("auth.roleCompanyDesc"), "building"],
+        ] as const).map(([key, label, desc, icon], i) => {
+          const selected = accountType === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setAccountType(key)}
+              aria-pressed={selected}
+              style={{ animationDelay: `${i * 90}ms` }}
+              className={`kyva-role-in flex min-h-[56px] w-full items-center gap-3 rounded-2xl border-2 px-3.5 py-3 text-left transition-all duration-300 ease-out active:scale-[0.98] ${selected ? "-translate-y-0.5 border-[var(--accent)] bg-[var(--accent-soft)] shadow-[0_10px_24px_rgba(36,107,253,0.18)]" : "border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent)]/50"}`}
+            >
+              <span className={`grid h-11 w-11 shrink-0 place-items-center rounded-xl border transition-all duration-300 ${selected ? "border-[var(--accent)] bg-[var(--accent)] text-white shadow-[0_6px_16px_rgba(36,107,253,0.35)]" : "border-[var(--border)] bg-[var(--accent-soft)] text-[var(--accent-strong)]"}`}>
+                <span key={selected ? "sel" : "unsel"} className={selected ? "kyva-role-pop block" : "block"}>
+                  <RoleIcon kind={icon} />
+                </span>
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block whitespace-nowrap text-[15px] font-extrabold leading-tight text-[var(--text)]">{label}</span>
+                <span className="block truncate text-xs font-medium leading-snug text-[var(--dim)]">{desc}</span>
+              </span>
+              <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-full transition-all duration-300 ${selected ? "scale-100 bg-[var(--accent)] text-white" : "scale-50 bg-transparent text-transparent"}`} aria-hidden="true">
+                <Check size={14} strokeWidth={3} />
+              </span>
+            </button>
+          );
+        })}
       </div>
       <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3.5 py-3 text-xs font-medium leading-relaxed text-[var(--dim)]">
         Elige cómo empiezas; podrás usar el otro rol cuando quieras. Solo recuerda la regla, sin sorpresas:

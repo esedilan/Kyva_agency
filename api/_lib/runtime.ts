@@ -730,6 +730,7 @@ const PUBLIC_ACTIONS = new Set([
   "supportInfo",
   "getContactChallenge",
   "submitContactMessage",
+  "submitBanAppeal",
   "submitSupport",
 ]);
 
@@ -767,6 +768,41 @@ function authFail(status: number, error: string): { ok: false; status: number; e
   return { ok: false, status, error };
 }
 
+// Actions a SUSPENDED user may still call with their restricted
+// session (minted by login / googleAuthCallback when the account is
+// suspended): see their status and file their one 30-day appeal.
+// Every other action returns the suspended 401 below.
+const SUSPENDED_ALLOWED_ACTIONS = new Set([
+  "getSuspensionStatus",
+  "submitAppeal",
+  "getMyAppeal",
+]);
+
+const SUSPENDED_MSG =
+  "Esta cuenta está suspendida. Contacta a soporte KYVA.";
+
+// The session's user when the session itself is live (unrevoked,
+// unexpired) but the account is suspended. resolveSession() returns
+// null for these on purpose — this is the only path that tells the
+// caller WHY instead of the generic "Inicia sesión para continuar."
+async function resolveSuspendedSession(db: Db, token: string): Promise<SessionUser | null> {
+  if (!token || token.length < 10 || token.length > 200) return null;
+  const tokenHash = await sha256Hex(token);
+  const rows = await db
+    .select()
+    .from(schema.sessions)
+    .where(eq(schema.sessions.tokenHash, tokenHash))
+    .limit(1);
+  const s = rows[0];
+  if (!s || s.revoked) return null;
+  if (s.expiresAt.getTime() <= Date.now()) return null;
+  const user = (
+    await db.select().from(schema.users).where(eq(schema.users.id, s.userId)).limit(1)
+  )[0];
+  if (!user || user.status !== "suspended") return null;
+  return user;
+}
+
 async function authorize(
   db: Db,
   actionName: string,
@@ -775,8 +811,32 @@ async function authorize(
 ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   if (PUBLIC_ACTIONS.has(actionName)) return { ok: true };
   const sessionUser = sessionToken ? await resolveSession(db, sessionToken) : null;
+  // A live session on a suspended account: the user gets the specific
+  // suspended message (never the generic sign-in one), and the three
+  // appeal actions are allowed when the caller id matches the session.
+  const suspendedUser = !sessionUser && sessionToken
+    ? await resolveSuspendedSession(db, sessionToken)
+    : null;
+  if (suspendedUser) {
+    if (SUSPENDED_ALLOWED_ACTIONS.has(actionName)) {
+      const field = CALLER_FIELD[actionName] ?? "userId";
+      const claimed = args[field];
+      if (typeof claimed === "number" && claimed === suspendedUser.id) return { ok: true };
+      return authFail(403, "La sesión no corresponde a esta cuenta.");
+    }
+    return authFail(401, SUSPENDED_MSG);
+  }
 
-  if (actionName.startsWith("admin")) {
+  // Admin-only actions that do NOT start with "admin" (the appeals
+  // queue + banned list): without this they would fall through to the
+  // generic caller check and 401 for everyone, admin included.
+  const ADMIN_ONLY_ACTIONS = new Set([
+    "listAppeals",
+    "getAppealDetail",
+    "resolveAppeal",
+    "listBannedIdentities",
+  ]);
+  if (actionName.startsWith("admin") || ADMIN_ONLY_ACTIONS.has(actionName)) {
     if (!sessionUser) return authFail(401, "Inicia sesión como administrador de KYVA para continuar.");
     if (sessionUser.accountType !== "admin") {
       return authFail(403, "Esta acción es solo para administradores de KYVA.");
