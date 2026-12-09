@@ -1130,6 +1130,13 @@ export function ProCard({
             </span>
           )}
         </span>
+        {/* Real directory counts from the database: completed contracts,
+            published success stories, active projects. Never invented. */}
+        <span className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-semibold text-[var(--dim)]">
+          <span>{profile.completedContracts} {t("dir.completed")}</span>
+          <span>{profile.successStoriesCount} {t("dir.stories")}</span>
+          <span>{profile.activeProjectsCount} {t("dir.activeProjects")}</span>
+        </span>
         <span className="mt-auto flex items-end justify-between pt-2.5">
           <span className="text-xs font-medium text-[var(--faint)]">
             {profile.yearsExperience} {t("common.yearsExp")} · {modalityLabel(profile.modality)}

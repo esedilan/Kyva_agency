@@ -1109,9 +1109,13 @@ function SavedSearchPanel({ shell, kind, query, category, location }: {
   });
   if (!shell.user) return null;
   const mine = (saved.data?.searches ?? []).filter((s) => s.kind === kind);
-  const canSave = query.trim() !== "" || category !== "" || location.trim() !== "";
+  // The button ALWAYS works when logged in: an empty search means
+  // "any new professional" (or "any new request") — it used to be
+  // disabled on a blank Explore, which made it look broken.
   const matchedRequests = kind === "demand" ? (alerts.data?.requests ?? []) : [];
   const matchedPros = kind === "supply" ? (alerts.data?.professionals ?? []) : [];
+  const totalMatches = mine.reduce((a, s) => a + s.matches, 0);
+  const emptyCriteria = query.trim() === "" && category === "" && location.trim() === "";
   return (
     <section aria-label="Búsquedas guardadas y alertas" className="mt-6 rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1121,7 +1125,7 @@ function SavedSearchPanel({ shell, kind, query, category, location }: {
         </h2>
         <button
           type="button"
-          disabled={!canSave || save.isPending}
+          disabled={save.isPending}
           onClick={() => save.mutate()}
           className="inline-flex items-center gap-1.5 rounded-full bg-[var(--navy)] px-4 py-2 text-xs font-extrabold text-white transition active:scale-95 disabled:opacity-40"
         >
@@ -1132,8 +1136,14 @@ function SavedSearchPanel({ shell, kind, query, category, location }: {
         {kind === "demand"
           ? "Guarda tu especialidad y tu ciudad: cuando un cliente publique una solicitud que coincida, te llega una notificación al momento y aparece aquí."
           : "Guarda lo que buscas: cuando un profesional nuevo coincida con tu búsqueda, te llega una notificación al momento y aparece aquí."}
+        {emptyCriteria && " Sin filtros, guardas toda la plataforma: cualquier profesional nuevo te avisa."}
       </p>
       {notice && <p className="mt-2 text-xs font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      {mine.length > 0 && totalMatches === 0 && (
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]" role="status">
+          Tienes {mine.length === 1 ? "una búsqueda guardada" : `${mine.length} búsquedas guardadas`}, pero todavía no hay coincidencias: cuando aparezca algo que coincida, te llega la notificación al momento y aparece aquí.
+        </p>
+      )}
       {mine.length > 0 && (
         <ul className="mt-3 flex flex-wrap gap-2">
           {mine.map((s) => (
@@ -1166,6 +1176,49 @@ function SavedSearchPanel({ shell, kind, query, category, location }: {
               <button type="button" onClick={() => shell.go({ name: "professional", profileId: p.id })} className="flex w-full items-center justify-between gap-3 rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-left transition hover:opacity-90" aria-label={`Ver perfil: ${p.businessName || p.ownerName}`}>
                 <span className="min-w-0 truncate text-sm font-bold text-[var(--accent-strong)]">{p.businessName || p.ownerName}</span>
                 <span className="shrink-0 text-xs font-semibold text-[var(--accent-strong)]">{p.category}{p.location ? ` · ${p.location}` : ""}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+// ---------------- Smart recommendation alerts ----------------
+// "Te puede interesar esto": after a client completes a contract, the
+// server surfaces OTHER professionals in the same category. The user
+// can dismiss each one; the empty state says plainly there is nothing
+// yet instead of showing a silent blank.
+function RecommendationsPanel({ shell }: { shell: Shell }) {
+  const userId = shell.user?.id ?? 0;
+  const qc = useQueryClient();
+  const recs = useQuery({ queryKey: ["recommendations", userId], queryFn: () => api.listRecommendations({ userId }), enabled: userId > 0 });
+  const dismiss = useMutation({
+    mutationFn: async (recommendationId: number) => await api.dismissRecommendation({ userId, recommendationId }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["recommendations", userId] }),
+  });
+  if (!shell.user || shell.user.accountType !== "client") return null;
+  const list = recs.data?.recommendations ?? [];
+  if (recs.isPending) return null;
+  return (
+    <section aria-label="Recomendaciones para ti" className="mt-6 rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h2 className="inline-flex items-center gap-2 text-base font-extrabold text-[var(--text)]">
+        <Sparkles size={17} className="text-[var(--accent)]" aria-hidden="true" />
+        {t("reco.title")}
+      </h2>
+      {list.length === 0 ? (
+        <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]" role="status">{t("reco.empty")}</p>
+      ) : (
+        <ul className="mt-3 space-y-2">
+          {list.map((r) => (
+            <li key={r.id} className="flex items-center justify-between gap-3 rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5">
+              <button type="button" onClick={() => shell.go({ name: "professional", profileId: r.profileId })} className="min-w-0 flex-1 text-left">
+                <span className="block truncate text-sm font-bold text-[var(--accent-strong)]">{r.name}</span>
+                <span className="block truncate text-xs font-semibold text-[var(--accent-strong)]/80">{r.category} · {t("reco.sameAs")}</span>
+              </button>
+              <button type="button" disabled={dismiss.isPending} onClick={() => dismiss.mutate(r.id)} className="shrink-0 rounded-full px-2.5 py-1.5 text-xs font-bold text-[var(--dim)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]" aria-label={t("reco.dismiss")}>
+                {t("reco.dismiss")}
               </button>
             </li>
           ))}
@@ -1536,16 +1589,60 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", focus 
         <SavedSearchPanel shell={shell} kind="supply" query={query} category={category} location={location} />
       )}
 
+      {focus !== "professionals" && <RecommendationsPanel shell={shell} />}
+
       <p className="mt-6 text-sm font-semibold text-[var(--dim)]" role="status">
         {results.isPending ? t("explore.searching") : `${results.data?.professionals.length ?? 0} ${t("explore.found")}`}
       </p>
       {results.data && results.data.professionals.length === 0 && (
         <div className="mt-4">
-          <EmptyState title={t("explore.noResultsT")} body={t("explore.noResultsB")}>
-            <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">
-              {t("explore.publishCta")}
-            </button>
-          </EmptyState>
+          {/* No-results rule: say it plainly, say what was searched, say
+              what to try, and show real alternatives ONLY as suggestions
+              — never as if they were the search results. */}
+          <div className="rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 text-center" role="status">
+            <p className="text-lg font-extrabold text-[var(--text)]">{t("explore.noMatchTitle")}</p>
+            <p className="mx-auto mt-1.5 max-w-md text-sm leading-relaxed text-[var(--dim)]">
+              {t("explore.noMatchBody")}
+              {[category, query.trim(), location.trim()].filter(Boolean).length > 0 && (
+                <> {t("explore.searchedFor")} {[category, query.trim(), location.trim()].filter(Boolean).join(" · ")}{maxPrice > 0 ? ` · ${t("explore.upTo")} ${moneyShort(maxPrice)}` : ""}.</>
+              )}
+            </p>
+            <p className="mx-auto mt-4 max-w-md text-left text-sm font-bold text-[var(--text)]">{t("explore.tryThis")}</p>
+            <ul className="mx-auto mt-1.5 max-w-md list-disc space-y-1 pl-5 text-left text-sm leading-relaxed text-[var(--dim)]">
+              <li>{t("explore.tryWords")}</li>
+              <li>{t("explore.tryBroader")}</li>
+              <li>{t("explore.tryDropFilters")}</li>
+              <li>{t("explore.trySimilar")}</li>
+            </ul>
+            <div className="mt-5 flex flex-wrap justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => { setQuery(""); setCategory(""); setSubcategory(""); setCountry(""); setLocation(""); setModality(""); setMaxPrice(0); setAvailableOnly(false); setVerifiedOnly(false); }}
+                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"
+              >
+                {t("explore.clearFilters")}
+              </button>
+              <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">
+                {t("explore.publishCta")}
+              </button>
+              <button type="button" onClick={() => shell.go({ name: "contact" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">
+                {t("explore.contactUs")}
+              </button>
+            </div>
+          </div>
+          {(results.data.suggestions?.length ?? 0) > 0 && (
+            <div className="mt-6">
+              <p className="text-sm font-extrabold text-[var(--text)]">{t("explore.suggestionsTitle")}</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">{t("explore.suggestionsNote")}</p>
+              <div className="mt-3 grid items-stretch gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {results.data.suggestions!.map((p, i) => (
+                  <div key={p.id} className="kyva-rise h-full" style={{ animationDelay: `${Math.min(i, 8) * 55}ms` }}>
+                    <ProCard profile={p} onOpen={(id) => shell.go({ name: "professional", profileId: id })} />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
       <div className="mt-4 grid items-stretch gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -1574,9 +1671,9 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
   // Casos de éxito del creador de este perfil (KYVA STORIES), también
   // con contadores en vivo (vistas y likes por sondeo).
   const proStories = useQuery({
-    queryKey: ["proStories", data.data?.profile.userId ?? 0, shell.user?.id ?? 0],
-    queryFn: () => api.listSuccessStories({ viewerId: shell.user?.id ?? 0, authorUserId: data.data!.profile.userId }),
-    enabled: !!data.data,
+    queryKey: ["proStories", data.data?.profile?.userId ?? 0, shell.user?.id ?? 0],
+    queryFn: () => api.listSuccessStories({ viewerId: shell.user?.id ?? 0, authorUserId: data.data!.profile!.userId }),
+    enabled: !!data.data?.profile,
     refetchInterval: 10000,
   });
   const [reportReason, setReportReason] = useState("");
@@ -1610,7 +1707,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
     mutationFn: async () =>
       await api.createBooking({
         clientId: shell.user!.id,
-        professionalId: data.data!.profile.userId,
+        professionalId: data.data!.profile!.userId,
         profileId,
         contractId: bookingContractId,
         date: booking.date,
@@ -1629,7 +1726,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar."),
   });
   const startChat = useMutation({
-    mutationFn: async () => await api.startConversation({ clientId: shell.user!.id, professionalId: data.data!.profile.userId }),
+    mutationFn: async () => await api.startConversation({ clientId: shell.user!.id, professionalId: data.data!.profile!.userId }),
     onSuccess: (r) => shell.go({ name: "chat", conversationId: r.conversationId }),
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo abrir la conversación."),
   });
@@ -1649,7 +1746,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
     mutationFn: async (args: { title: string; amount: number }) =>
       await api.createRecurringPlan({
         clientId: shell.user!.id,
-        professionalId: data.data!.profile.userId,
+        professionalId: data.data!.profile!.userId,
         title: args.title,
         detail: recDetail,
         amountMxn: args.amount,
@@ -1684,6 +1781,25 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
     );
   }
   if (data.error || !data.data) return <div className="mx-auto max-w-5xl px-4 py-10"><EmptyState title="Perfil no disponible" body="Este perfil ya no está publicado en KYVA." /></div>;
+
+  // Suspended/deleted profiles never render as a normal profile: the
+  // server returns profile: null + accountStatus, and the UI says
+  // plainly what happened (under review / deleted).
+  if (!data.data.profile) {
+    const st = data.data.accountStatus;
+    return (
+      <div className="mx-auto max-w-5xl px-4 py-10">
+        <EmptyState
+          title={st === "deleted" ? t("profile.deletedTitle") : t("profile.reviewTitle")}
+          body={st === "deleted" ? t("profile.deletedBody") : t("profile.reviewBody")}
+        >
+          <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">
+            {t("explore.browse")}
+          </button>
+        </EmptyState>
+      </div>
+    );
+  }
 
   const { profile, services, reviews, serviceStats, viewerHasPaidContract, viewerPaidContracts } = data.data;
   const statsByService = new Map(serviceStats.map((s) => [s.serviceId, s]));
@@ -1809,6 +1925,15 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               <span className="inline-flex items-center gap-1"><Globe size={14} aria-hidden="true" /> {modalityLabel(profile.modality)}</span>
               <span className="inline-flex items-center gap-1"><Award size={14} aria-hidden="true" /> {profile.yearsExperience} {t("common.yearsExp")}</span>
               {profile.responseTime && <span className="inline-flex items-center gap-1"><Clock size={14} aria-hidden="true" /> {t("live.respondsIn")} {profile.responseTime}</span>}
+              {/* Real directory counts from the database — never invented. */}
+              <span className="inline-flex items-center gap-1"><Check size={14} aria-hidden="true" /> {profile.completedContracts} {t("dir.completed")}</span>
+              <span className="inline-flex items-center gap-1"><Sparkles size={14} aria-hidden="true" /> {profile.successStoriesCount} {t("dir.stories")}</span>
+              <span className="inline-flex items-center gap-1"><CalendarClock size={14} aria-hidden="true" /> {profile.activeProjectsCount} {t("dir.activeProjects")}</span>
+              {isOwn && (
+                <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="glass-chip inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-extrabold text-white transition hover:opacity-90">
+                  {t("profile.changeCover")}
+                </button>
+              )}
             </div>
           </div>
         </div>

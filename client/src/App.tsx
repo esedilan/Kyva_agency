@@ -561,6 +561,17 @@ export function App() {
     ensureChatKeys(user.id).catch(() => { /* retried on chat open */ });
   }, [user]);
 
+  // Real presence: while signed in, stamp lastSeenAt every 45 s so
+  // chats show "En línea" only for people actually active. The 120 s
+  // window on the server tolerates a missed beat.
+  useEffect(() => {
+    if (!user) return;
+    const beat = () => api.heartbeat({ userId: user.id }).catch(() => { /* presence only */ });
+    beat();
+    const id = window.setInterval(beat, 45_000);
+    return () => window.clearInterval(id);
+  }, [user]);
+
   // "Auto" appearance follows live OS changes.
   useEffect(() => {
     if (theme !== "auto") return;

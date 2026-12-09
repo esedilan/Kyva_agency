@@ -15,7 +15,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowUpRight, BadgeCheck, ChevronDown, ChevronUp, Eye, FileText, Heart,
+ArrowLeft, ArrowUpRight, BadgeCheck, Bookmark, ChevronDown, ChevronUp, Eye, FileText, Heart,
 Image as ImageIcon, Pause, Play, ShieldCheck, Trash2, Type, Upload, Video, Volume2,
 VolumeX, X,
 } from "lucide-react";
@@ -658,6 +658,12 @@ export function StoryDetail({ shell, storyId }: { shell: Shell; storyId: number 
   });
   const story = q.data?.story ?? null;
   const like = useStoryLike(shell, setNotice);
+  const qc = useQueryClient();
+  const saveStory = useMutation({
+    mutationFn: async () => await api.toggleSaveItem({ userId: viewerId, kind: "story", targetId: storyId }),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["story", storyId, viewerId] }); qc.invalidateQueries({ queryKey: ["likesAndSaves"] }); },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar."),
+  });
   const viewedRef = useRef(0);
 
   // Opening the case page counts as a view (once per visit).
@@ -761,6 +767,19 @@ export function StoryDetail({ shell, storyId }: { shell: Shell; storyId: number 
             <Heart size={16} fill={story.likedByMe ? "currentColor" : "none"} aria-hidden="true" /> {story.likesCount}
             <span className="font-semibold opacity-70">{t("stories.likes")}</span>
           </button>
+          {viewerId > 0 && (
+            <button
+              type="button"
+              onClick={() => saveStory.mutate()}
+              disabled={saveStory.isPending}
+              aria-pressed={story.savedByMe}
+              aria-label={story.savedByMe ? t("stories.unsave") : t("stories.save")}
+              className={`inline-flex items-center gap-2 rounded-full px-4 py-2 text-sm font-extrabold transition active:scale-95 ${story.savedByMe ? "bg-[var(--navy)] text-white" : "bg-[var(--surface-2)] text-[var(--text)]"}`}
+            >
+              <Bookmark size={16} fill={story.savedByMe ? "currentColor" : "none"} aria-hidden="true" />
+              {story.savedByMe ? t("stories.saved") : t("stories.save")}
+            </button>
+          )}
           <ShareButtons text={storyShareText(story)} />
           <span className="ml-auto inline-flex items-center gap-2 text-xs font-bold text-[var(--green)]">
             <span className="dot-ring h-2 w-2 rounded-full bg-[var(--green)]" aria-hidden="true" /> {t("stories.live")}
@@ -778,6 +797,13 @@ export function StoryDetail({ shell, storyId }: { shell: Shell; storyId: number 
         )}
         {story.clientLabel && (
           <p className="mt-4 text-sm font-semibold text-[var(--faint)]">{t("stories.client")}: {story.clientLabel}</p>
+        )}
+        {/* The tagged client, when the professional tagged one: the
+            client was notified with a direct link to this case. */}
+        {story.taggedClientId > 0 && story.taggedClientName && (
+          <p className="mt-4 inline-flex items-center gap-2 rounded-full bg-[var(--accent-soft)] px-3.5 py-1.5 text-sm font-bold text-[var(--accent-strong)]">
+            <BadgeCheck size={15} aria-hidden="true" /> {t("stories.taggedWith")} {story.taggedClientName}
+          </p>
         )}
         {story.isExample && (
           <p className="mt-4 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-xs font-medium leading-relaxed text-[var(--dim)]">{t("stories.exampleNote")}</p>
@@ -951,6 +977,7 @@ function UploadStory({ shell, onDone }: { shell: Shell; onDone: (msg: string) =>
   const [clientLabel, setClientLabel] = useState("");
   const [resultText, setResultText] = useState("");
   const [contractId, setContractId] = useState(0);
+  const [taggedClientId, setTaggedClientId] = useState(0);
   const [media, setMedia] = useState<{ dataBase64: string; mimeType: string; fileName: string } | null>(null);
   const [thumb, setThumb] = useState<{ dataBase64: string; mimeType: string } | null>(null);
   const [doc, setDoc] = useState<{ dataBase64: string; mimeType: string; fileName: string } | null>(null);
@@ -963,14 +990,21 @@ function UploadStory({ shell, onDone }: { shell: Shell; onDone: (msg: string) =>
     enabled: !!user,
   });
   const myContracts = (contracts.data?.contracts ?? []).filter((c) => c.professionalId === user?.id);
+  // Clients this professional can tag: only clients of their COMPLETED
+  // contracts. Tagging notifies the client with a direct link.
+  const taggable = useQuery({
+    queryKey: ["taggableClients", user?.id ?? 0],
+    queryFn: () => api.listTaggableClients({ userId: user!.id }),
+    enabled: !!user,
+  });
 
   const create = useMutation({
     mutationFn: async () => await api.createSuccessStory({
-      userId: user!.id, title, description, category, clientLabel, resultText, contractId, mediaType,
+      userId: user!.id, title, description, category, clientLabel, resultText, contractId, taggedClientId, mediaType,
       media: media ?? undefined, thumb: thumb ?? undefined, document: doc ?? undefined,
     }),
     onSuccess: (r) => {
-      setTitle(""); setDescription(""); setClientLabel(""); setResultText(""); setMedia(null); setThumb(null); setDoc(null); setContractId(0);
+      setTitle(""); setDescription(""); setClientLabel(""); setResultText(""); setMedia(null); setThumb(null); setDoc(null); setContractId(0); setTaggedClientId(0);
       onDone(r.status === "flagged" ? t("stories.flaggedOk") : t("stories.publishedOk"));
     },
     onError: (e) => setError(e instanceof Error ? e.message : "No se pudo publicar el caso."),
@@ -1099,6 +1133,18 @@ function UploadStory({ shell, onDone }: { shell: Shell; onDone: (msg: string) =>
             </select>
           </div>
         </div>
+        {(taggable.data?.clients?.length ?? 0) > 0 && (
+          <div>
+            <label htmlFor="story-tag" className={labelCls}>{t("stories.fTag")}</label>
+            <select id="story-tag" value={taggedClientId} onChange={(e) => setTaggedClientId(Number(e.target.value))} className={inputCls}>
+              <option value={0}>{t("stories.fTagNone")}</option>
+              {taggable.data!.clients.map((c) => (
+                <option key={c.userId} value={c.userId}>{c.name}</option>
+              ))}
+            </select>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--faint)]">{t("stories.fTagNote")}</p>
+          </div>
+        )}
 
         {mediaType !== "text" && (
           <div>

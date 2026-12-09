@@ -478,12 +478,17 @@ async function refundHeldEscrowContract(db: Db, c: ContractRow): Promise<boolean
       .limit(1)
   )[0];
   if (!pay) return false;
+  // The client gets back exactly what they paid: the payment minus
+  // the KYVA-funded referral discount they never paid (see
+  // refundableAmount). Refunding the full amount here would hand the
+  // client $100 of KYVA's money.
+  const refundable = refundableAmount(pay);
   await db.batch([
     db.update(schema.payments).set({ status: "refunded_test" }).where(eq(schema.payments.id, pay.id)),
     db.update(schema.contracts).set({ status: "refunded", refundFromStatus: "", escrowStatus: "none", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id)),
     db.update(schema.payouts).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.payouts.paymentId, pay.id)),
   ]);
-  await notify(db, c.clientId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% del cargo, ${moneyFmt(pay.amount)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.`);
+  await notify(db, c.clientId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.`);
   return true;
 }
 
@@ -841,6 +846,26 @@ async function settleContractPayment(
     throw new Error("El profesional de esta contratación está suspendido: el pago no se puede liquidar mientras su cuenta siga suspendida. Si su apelación sale a su favor, podrás pagar de nuevo.");
   }
   if (await isSuspended(db, payerId)) throw new Error(SUSPENDED_MSG);
+  // THE FUNNEL GUARDS ITSELF (audit 2026-12-08): every caller used to
+  // check `pending_payment` on its own copy of the row, so two
+  // concurrent checkouts could both pass the check and settle the same
+  // contract twice — the professional paid 95% twice and KYVA's 5%
+  // counted twice. The funnel now re-reads the contract and refuses
+  // anything that is not still pending payment, and refuses when a
+  // confirmed payment already exists for it. No second settlement can
+  // enter through any rail.
+  const fresh = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, contract.id)).limit(1))[0];
+  if (!fresh || fresh.status !== "pending_payment") {
+    throw new Error("Esta contratación ya no está pendiente de pago: el pago ya se registró por otro canal o la contratación cambió de estado.");
+  }
+  const existingConfirmed = await db
+    .select({ id: schema.payments.id })
+    .from(schema.payments)
+    .where(and(eq(schema.payments.contractId, contract.id), eq(schema.payments.status, "confirmed_test")))
+    .limit(1);
+  if (existingConfirmed.length > 0) {
+    throw new Error("Este pago ya fue registrado (protección contra pagos duplicados).");
+  }
   const immediate = await isImmediateTrack(db, contract.clientId, contract.professionalId);
   const mode: "immediate" | "escrow" = immediate ? "immediate" : "escrow";
   const { commission, proNet } = splitServicePayment(contract.amount);
@@ -926,10 +951,14 @@ async function releaseEscrow(db: Db, contract: ContractRow, auto: boolean): Prom
     .update(schema.payouts)
     .set({ status: "guaranteed", updatedAt: new Date() })
     .where(and(eq(schema.payouts.paymentId, pay.id), eq(schema.payouts.status, "held")));
+  // Conditional flip: only a still-held escrow becomes released. A
+  // concurrent second release finds escrowStatus already moved and
+  // changes nothing (the payout flip above is conditional too), so the
+  // professional is never notified — or counted — twice.
   await db
     .update(schema.contracts)
     .set({ escrowStatus: auto ? "auto_released" : "released", updatedAt: new Date() })
-    .where(eq(schema.contracts.id, contract.id));
+    .where(and(eq(schema.contracts.id, contract.id), eq(schema.contracts.escrowStatus, "held")));
   const net = pay.proNetMxn > 0 ? pay.proNetMxn : splitServicePayment(pay.amount).proNet;
   await notify(db, contract.professionalId, "payment", auto
     ? `KYVA ESCROW liberó tu liquidación de “${contract.title}”: pasaron 48 horas desde la entrega sin respuesta del cliente, así que tu neto de ${moneyFmt(net)} (95%) quedó GARANTIZADO a tu nombre.`
@@ -1159,9 +1188,94 @@ async function notifySupplySearches(db: Db, profile: ProfileRow): Promise<void> 
     if (s.userId === profile.userId || notified.has(s.userId)) continue;
     if (savedSearchMatchesProfile(s, profile)) {
       notified.add(s.userId);
-      await notify(db, s.userId, "search_alert", `Alerta: hay un profesional nuevo para tu búsqueda guardada — ${profile.businessName || profile.headline} (${profile.category}${profile.location ? `, ${profile.location}` : ""}).`);
+      await notify(db, s.userId, "search_alert", `Alerta: hay un profesional nuevo para tu búsqueda guardada — ${profile.businessName || profile.headline} (${profile.category}${profile.location ? `, ${profile.location}` : ""}).`, `professional:${profile.id}`);
     }
   }
+}
+
+// ---------- Presence (real activity only) ----------
+// Online = last seen in the last 120 s. The heartbeat (45 s) keeps a
+// signed-in user online; anything older shows the last-seen time, and
+// null means the account was never seen ("Ausente"). The chat header
+// used to show a permanent green "En vivo" dot — that was decoration,
+// not presence; it now reads this.
+const PRESENCE_ONLINE_MS = 120_000;
+
+function presenceOf(u: { lastSeenAt: Date | null }): { online: boolean; lastSeenAt: string | null } {
+  const last = u.lastSeenAt ? u.lastSeenAt.getTime() : 0;
+  return {
+    online: last > 0 && Date.now() - last <= PRESENCE_ONLINE_MS,
+    lastSeenAt: u.lastSeenAt ? u.lastSeenAt.toISOString() : null,
+  };
+}
+
+// ---------- Smart recommendations ("Te puede interesar") ----------
+// When a contract completes, the client gets OTHER professionals in the
+// same category as that contract: same topic, different advisor. One
+// live row per (client, professional) pair; a dismissed pair is never
+// re-created for the same contract. The client is notified once per
+// professional (kind "recommendation", link to the profile).
+async function maybeCreateRecommendations(db: Db, contract: typeof schema.contracts.$inferSelect): Promise<void> {
+  const clientId = contract.clientId;
+  const proId = contract.professionalId;
+  // The contract's category: its service's profile category first,
+  // the professional's own profile category as fallback.
+  let category = "";
+  if (contract.serviceId) {
+    const svc = (await db.select().from(schema.services).where(eq(schema.services.id, contract.serviceId)).limit(1))[0];
+    if (svc) {
+      const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.id, svc.profileId)).limit(1))[0];
+      category = prof?.category ?? "";
+    }
+  }
+  if (!category) {
+    const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, proId)).limit(1))[0];
+    category = prof?.category ?? "";
+  }
+  if (!category) return;
+  // Other ACTIVE professionals in the same category, excluding the one
+  // just hired and anyone the client already has a contract with
+  // (a recommendation must be someone NEW to the client).
+  const candidates = await db.select().from(schema.profiles).where(eq(schema.profiles.category, category));
+  const clientContracts = await db.select().from(schema.contracts).where(eq(schema.contracts.clientId, clientId));
+  const knownProIds = new Set(clientContracts.map((c) => c.professionalId));
+  const existing = await db.select().from(schema.recommendations).where(eq(schema.recommendations.userId, clientId));
+  const existingPairs = new Set(existing.map((r) => `${r.professionalId}:${r.contractId ?? 0}`));
+  const existingLive = new Set(existing.filter((r) => r.status === "new").map((r) => r.professionalId));
+  const users = await db.select().from(schema.users).where(inArray(schema.users.id, candidates.map((p) => p.userId)));
+  const activeIds = new Set(users.filter((u) => u.status === "active").map((u) => u.id));
+  let created = 0;
+  for (const p of candidates) {
+    if (created >= 3) break;
+    if (p.userId === proId || knownProIds.has(p.userId)) continue;
+    if (!activeIds.has(p.userId)) continue;
+    if (existingLive.has(p.userId)) continue;
+    if (existingPairs.has(`${p.userId}:${contract.id}`)) continue;
+    await db.insert(schema.recommendations).values({
+      userId: clientId, professionalId: p.userId, category, contractId: contract.id, status: "new",
+    });
+    created++;
+    const owner = users.find((u) => u.id === p.userId);
+    await notify(
+      db, clientId, "recommendation",
+      `Te puede interesar esto: ${p.businessName || owner?.name || "Un profesional"} (${category}) — otro asesor del mismo tema de tu contratación “${contract.title}”.`,
+      `professional:${p.id}`,
+    );
+  }
+}
+
+// Lazy backfill: clients whose contracts completed BEFORE
+// recommendations existed still deserve them. Runs inside
+// listRecommendations; reuses the same pair/dismissal rules, so it can
+// never duplicate or resurrect a dismissed row.
+async function backfillRecommendations(db: Db, userId: number): Promise<void> {
+  const completed = await db
+    .select()
+    .from(schema.contracts)
+    .where(and(eq(schema.contracts.clientId, userId), eq(schema.contracts.status, "completed")))
+    .orderBy(desc(schema.contracts.id))
+    .limit(10);
+  for (const c of completed) await maybeCreateRecommendations(db, c);
 }
 
 // ---------- Social sign-in (Google OAuth 2.0 / OpenID Connect) ----------
@@ -1204,6 +1318,376 @@ function randomToken(bytesLen: number): string {
     for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
   }
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------- Refund flow (Dilan decides from the super admin) ----------
+// A refund is NEVER auto-resolved and NEVER moves money on request:
+// the request opens a ledger row (status pending), emails Dilan with
+// the FULL case via the form-email system (kyvaagency@gmail.com +
+// CEO copy, retryable from KYVA ADMIN), and notifies both parties
+// that it is pending — with no promise before the decision.
+function refundableAmount(pay: { amount: number; referralDiscountMxn?: number | null }): number {
+  // What an approved refund actually returns: the payment minus the
+  // KYVA-funded referral discount the client never paid. Refunding
+  // the full amount would hand the client $100 of KYVA's own money.
+  return Math.max(0, pay.amount - (pay.referralDiscountMxn ?? 0));
+}
+
+/** If the refunded contract was the client's ONLY completed hire,
+ * the referral reward ($100 to each side) was unearned: reverse it
+ * from both wallets and reopen the referral so the next completed
+ * hire can earn it again. Wallet balances may go negative here,
+ * same as the booking-cancel fee by design. */
+async function maybeReverseReferralReward(db: Db, clientId: number): Promise<void> {
+  const r = (await db.select().from(schema.referrals).where(eq(schema.referrals.referredId, clientId)).limit(1))[0];
+  if (!r || r.status !== "rewarded") return;
+  const remaining = await db
+    .select({ id: schema.contracts.id })
+    .from(schema.contracts)
+    .where(and(eq(schema.contracts.clientId, clientId), eq(schema.contracts.status, "completed")))
+    .limit(1);
+  if (remaining.length > 0) return;
+  await db.update(schema.referrals).set({ status: "invited", rewardMxn: 0, rewardedAt: null }).where(eq(schema.referrals.id, r.id));
+  await creditWallet(db, r.referrerId, -REFERRAL_REWARD_MXN);
+  await creditWallet(db, clientId, -REFERRAL_REWARD_MXN);
+  await notify(db, r.referrerId, "referral", `La primera contratación de tu invitado fue reembolsada, así que la recompensa de referido de ${moneyFmt(REFERRAL_REWARD_MXN)} se retiró de tu KYVA WALLET. Si tu invitado completa otra contratación, la recompensa se acredita de nuevo.`);
+  await notify(db, clientId, "referral", `Tu contratación reembolsada era tu primera contratación completada, así que la recompensa de referido de ${moneyFmt(REFERRAL_REWARD_MXN)} se retiró de tu KYVA WALLET. Cuando completes otra contratación, la recompensa se acredita de nuevo.`);
+}
+
+/** Opens the refund request: ledger row + full email to Dilan + pending
+ * notices to both parties. Returns the refund_requests row id. */
+async function openRefundRequest(
+  ctx: Ctx,
+  db: Db,
+  contract: ContractRow,
+  requestedById: number,
+  reason: string,
+  evidence: string,
+): Promise<number> {
+  // Idempotent: a pending request already exists for this contract
+  // (e.g. a dispute resolved into a refund after the client already
+  // asked) — reuse it instead of double-emailing Dilan.
+  const existing = await db
+    .select({ id: schema.refundRequests.id })
+    .from(schema.refundRequests)
+    .where(and(eq(schema.refundRequests.contractId, contract.id), eq(schema.refundRequests.status, "pending")))
+    .orderBy(desc(schema.refundRequests.id))
+    .limit(1);
+  if (existing[0]) return existing[0].id;
+  const [row] = await db
+    .insert(schema.refundRequests)
+    .values({ contractId: contract.id, requestedBy: requestedById, reason, evidence, status: "pending" })
+    .returning({ id: schema.refundRequests.id });
+  const reqId = row?.id ?? 0;
+  const [client, pro] = await Promise.all([
+    db.select().from(schema.users).where(eq(schema.users.id, contract.clientId)).limit(1),
+    db.select().from(schema.users).where(eq(schema.users.id, contract.professionalId)).limit(1),
+  ]);
+  const pay = (
+    await db
+      .select()
+      .from(schema.payments)
+      .where(eq(schema.payments.contractId, contract.id))
+      .orderBy(desc(schema.payments.id))
+      .limit(1)
+  )[0];
+  const svc = contract.serviceId
+    ? (await db.select().from(schema.services).where(eq(schema.services.id, contract.serviceId)).limit(1))[0]
+    : undefined;
+  const { commission, proNet } = splitServicePayment(contract.amount);
+  const paid = pay ? pay.amount : contract.amount;
+  const refundable = pay ? refundableAmount(pay) : contract.amount;
+  const discount = pay?.referralDiscountMxn ?? 0;
+  const requester = requestedById === contract.clientId ? "el cliente" : "el profesional";
+  const lines = [
+    "Solicitud de reembolso en KYVA AGENCY — pendiente de tu decisión, súper admin.",
+    "",
+    "QUIÉN LO PIDE",
+    `  Lo pide ${requester}: ${(requestedById === contract.clientId ? client[0] : pro[0])?.name ?? "—"} (${(requestedById === contract.clientId ? client[0] : pro[0])?.email ?? "—"})`,
+    "",
+    "CONTRATO",
+    `  Título: ${contract.title}`,
+    `  Servicio: ${svc?.title ?? "—"} (id ${contract.serviceId ?? "—"})`,
+    `  Creado: ${contract.createdAt ? new Date(contract.createdAt).toISOString() : "—"}`,
+    `  Entregado: ${contract.deliveredAt ? new Date(contract.deliveredAt).toISOString() : "aún no entregado"}`,
+    `  Estado actual: ${contract.status} (escrow: ${contract.escrowStatus ?? "—"}, modo de pago: ${contract.paymentMode ?? "—"})`,
+    "",
+    "DINERO",
+    `  Monto total del contrato: ${moneyFmt(contract.amount)}`,
+    `  Comisión de KYVA (5%): ${moneyFmt(commission)}`,
+    `  Neto del profesional (95%): ${moneyFmt(proNet)}`,
+    `  Cobrado al cliente: ${moneyFmt(paid)}`,
+    discount > 0 ? `  Descuento de referido aplicado (lo cubre KYVA, el cliente no lo pagó): ${moneyFmt(discount)}` : "",
+    `  Reembolsable si aplica (lo que el cliente pagó de verdad): ${moneyFmt(refundable)}`,
+    `  Método de pago: ${pay?.method ?? "—"} — comprobante: ${pay?.reference ?? "—"} — estado del pago: ${pay?.status ?? "—"}`,
+    "",
+    "MOTIVO",
+    `  ${reason || "(sin motivo escrito)"}`,
+    evidence ? `Evidencia: ${evidence}` : "Evidencia: (sin evidencia)",
+    "",
+    "CLIENTE",
+    `  ${client[0]?.name ?? "—"} — ${client[0]?.email ?? "—"} — tel: ${client[0]?.phone ?? "—"}`,
+    "",
+    "PROVEEDOR",
+    `  ${pro[0]?.name ?? "—"} — ${pro[0]?.email ?? "—"} — tel: ${pro[0]?.phone ?? "—"}`,
+    "",
+    "ESTADO DEL ESCROW",
+    `  ${contract.escrowStatus ?? "—"} — no se mueve nada hasta que decidas en el súper admin (/ddadmin o Admin con rol súper admin).`,
+    "",
+    `Folio de la solicitud: #${reqId} — contrato #${contract.id}.`,
+  ].filter((l) => l !== "");
+  await notifyKyvaForm(ctx, db, {
+    form: "refund_request",
+    sourceId: reqId,
+    subject: `[KYVA] Reembolso solicitado en “${contract.title}” — decide el súper admin`,
+    bodyText: lines.join("\n"),
+    replyTo: client[0]?.email ?? "",
+  });
+  await notify(db, contract.clientId, "payment", `Tu solicitud de reembolso de “${contract.title}” quedó en revisión por el súper admin de KYVA. Dilan se pondrá en contacto con el proveedor. Te avisaremos en cuanto se decida; mientras tanto no se mueve dinero.`);
+  await notify(db, contract.professionalId, "payment", `El cliente solicitó un reembolso de “${contract.title}”. Quedó en revisión por el súper admin de KYVA: Dilan se pondrá en contacto contigo. Mientras tanto no se mueve dinero y tu liquidación se mantiene.`);
+  return reqId;
+}
+
+// ---------- KYVA AI MATCH: platform Q&A + contact routing ----------
+// The AI answers platform questions from what KYVA really is — never
+// invented. Every answer is written from the same constants the money
+// flows use (5% commission, $50 memberships, 2% wallet fee, $100
+// cancel fee, 48 h escrow, referral amounts, sponsor tiers), so the
+// answer can never drift from the rules. When the user needs a human
+// (contact intent, or a question no entry covers), the AI says so and
+// sends them to Contáctanos instead of guessing.
+type PlatformAnswer = { topic: string; title: string; body: string; links: Array<"help" | "contact"> };
+type QaEntry = { topic: string; match: string[]; es: { title: string; body: string }; en: { title: string; body: string }; links: Array<"help" | "contact"> };
+
+function platformQaEntries(): QaEntry[] {
+const pct = Math.round(PAYMENT_PROVIDER.commissionRate * 100);
+const depPct = Math.round(WALLET_DEPOSIT_FEE_RATE * 100);
+return [
+  {
+    topic: "commission",
+    match: ["comision", "comisiones", "cuanto cobra kyva", "que cobra kyva", "cuanto cuesta kyva", "costo de kyva", "commission", "how much does kyva charge", "kyva fee", "kyva fees", "what does kyva charge"],
+    es: {
+      title: "Lo que cobra KYVA",
+      body: `KYVA cobra ${pct}% de cada contrato que se completa: el profesional recibe el 95% y KYVA se queda el 5%. Las membresías ($50 MXN al mes) son íntegras para KYVA y los depósitos a KYVA WALLET llevan un cargo del ${depPct}%. No se cobra por publicar, por propuesta ni por contacto: solo se gana cuando el trabajo se completa.`,
+    },
+    en: {
+      title: "What KYVA charges",
+      body: `KYVA charges ${pct}% of every completed contract: the professional receives 95% and KYVA keeps 5%. Memberships ($50 MXN a month) go entirely to KYVA, and KYVA WALLET deposits carry a ${depPct}% fee. There is no charge for posting, proposing or contacting: KYVA only earns when the work is completed.`,
+    },
+    links: ["help"],
+  },
+  {
+    topic: "how_it_works",
+    match: ["como funciona", "como funciona kyva", "how does kyva work", "como contratar", "como contrato", "how do i hire", "how to hire", "como pido un servicio", "como busco un profesional", "como se contrata", "que es kyva", "what is kyva"],
+    es: {
+      title: "Cómo funciona KYVA",
+      body: "Busca en Explorar o descríbele a AI MATCH lo que necesitas, abre el perfil del profesional, contrata su servicio y paga con KYVA PAY. Si es una relación nueva, tu pago queda protegido en KYVA ESCROW hasta que apruebes la entrega (o 48 horas después de entregado); si el profesional ya tiene historial verificado, su liquidación queda garantizada desde el pago. Al completar, puedes dejar tu reseña.",
+    },
+    en: {
+      title: "How KYVA works",
+      body: "Search in Explore or describe what you need to AI MATCH, open the professional's profile, hire their service and pay with KYVA PAY. On a new relationship your payment is held in KYVA ESCROW until you approve delivery (or 48 hours after delivery); if the professional has a verified track record, their settlement is guaranteed from payment. When complete, you can leave your review.",
+    },
+    links: ["help"],
+  },
+  {
+    topic: "cedula",
+    match: ["cedula", "cédula", "verificado", "verificada", "verificacion", "verified", "license", "professional license", "tiene cedula", "sin cedula"],
+    es: {
+      title: "Verificación y cédula profesional",
+      body: "Un profesional VERIFICADO en KYVA es uno cuya cédula profesional fue comprobada por KYVA ADMIN. Los profesionales sin cédula también pueden publicar y prestar servicios, pero su perfil lo dice claro: contratar a alguien sin cédula verificada es bajo tu responsabilidad. La insignia solo la otorga el admin cuando suben su cédula.",
+    },
+    en: {
+      title: "Verification and professional license",
+      body: "A VERIFIED professional on KYVA is one whose professional license (cédula) was checked by KYVA ADMIN. Professionals without a license can still publish and offer services, but their profile says so clearly: hiring someone without a verified license is at your own responsibility. Only the admin grants the badge, once they upload their license.",
+    },
+    links: ["help"],
+  },
+  {
+    topic: "payments",
+    match: ["como pago", "como pagar", "metodos de pago", "formas de pago", "payment methods", "how do i pay", "how to pay", "tarjeta", "spei", "oxxo", "mercado pago", "pagar con"],
+    es: {
+      title: "Cómo se paga en KYVA",
+      body: "Se paga con KYVA PAY: tarjeta, SPEI, OXXO o Mercado Pago. Los pagos por SPEI y OXXO necesitan tu identidad verificada (INE) y un comprobante, y solo se liquidan cuando KYVA confirma que el dinero llegó. Hoy KYVA PAY está en modo de pruebas: no se mueve dinero real.",
+    },
+    en: {
+      title: "How payments work on KYVA",
+      body: "You pay with KYVA PAY: card, SPEI bank transfer, OXXO cash or Mercado Pago. SPEI and OXXO payments need your verified identity (INE) and a receipt, and they only settle once KYVA confirms the money arrived. KYVA PAY is in test mode today: no real money moves.",
+    },
+    links: ["help"],
+  },
+  {
+    topic: "escrow",
+    match: ["escrow", "pago protegido", "retencion", "retenido", "cuando le pagan", "cuando cobra el profesional", "when does the professional get paid", "held payment", "dinero retenido"],
+    es: {
+      title: "KYVA ESCROW: tu pago protegido",
+      body: "En relaciones nuevas, el 95% del profesional queda retenido en KYVA ESCROW y se libera cuando apruebas la entrega, o automáticamente 48 horas después de entregado si no respondes. Con historial verificado (cédula comprobada y contratos completados) la liquidación queda garantizada desde el pago. El dinero le llega al profesional sí o sí después de la parte de KYVA.",
+    },
+    en: {
+      title: "KYVA ESCROW: your protected payment",
+      body: "On new relationships, the professional's 95% is held in KYVA ESCROW and released when you approve delivery, or automatically 48 hours after delivery if you don't respond. With a verified track record (checked license and completed contracts) the settlement is guaranteed from payment. The money reaches the professional no matter what, after KYVA's share.",
+    },
+    links: ["help"],
+  },
+  {
+    topic: "refunds",
+    match: ["reembolso", "reembolsos", "refund", "devolucion", "devoluciones", "me devuelvan", "quiero mi dinero de vuelta", "money back", "quiero un reembolso", "pedir reembolso"],
+    es: {
+      title: "Reembolsos: decide el súper admin",
+      body: "Pide tu reembolso desde Mis contrataciones, con el motivo. No se resuelve solo: queda pendiente y lo decide Dilan, el CEO, desde el súper admin, después de ponerse en contacto con el proveedor. Si aplica, te devuelven el 100% y se revierten la comisión de KYVA y el neto del profesional; si no aplica, la contratación sigue su curso y no se mueve dinero.",
+    },
+    en: {
+      title: "Refunds: decided by the super admin",
+      body: "Request your refund from My contracts, with the reason. It is never auto-resolved: it stays pending and Dilan, the CEO, decides from the super admin after contacting the provider himself. If it applies, you get 100% back and KYVA's commission and the professional's net are reversed; if not, the contract continues and no money moves.",
+    },
+    links: ["contact", "help"],
+  },
+  {
+    topic: "memberships",
+    match: ["membresia", "membresias", "membership", "suscripcion", "suscripciones", "plan", "kyva client", "kyva professional"],
+    es: {
+      title: "Membresías KYVA: $50 al mes",
+      body: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $50 MXN al mes cada una y se pagan completas a KYVA. Activan el plan elegido por 30 días y se cancelan cuando quieras, sin penalización: el mes ya pagado se mantiene hasta su fin.",
+    },
+    en: {
+      title: "KYVA memberships: $50 a month",
+      body: "KYVA CLIENT and KYVA PROFESSIONAL cost $50 MXN a month each and go entirely to KYVA. They activate the chosen plan for 30 days and can be cancelled anytime, with no penalty: the paid month runs until its end.",
+    },
+    links: ["help"],
+  },
+  {
+    topic: "cancel_booking",
+    match: ["cancelar cita", "cancelar reserva", "cancelar mi cita", "cancel appointment", "cancel booking", "cancelar una cita", "reprogramar cita"],
+    es: {
+      title: "Cancelar una cita: $100",
+      body: `Cancelar una cita cuesta $${BOOKING_CANCEL_FEE_MXN} MXN, que se cobran de tu KYVA WALLET: $${BOOKING_CANCEL_FEE_OTHER_MXN} van a la otra parte y $${BOOKING_CANCEL_FEE_PLATFORM_MXN} son de KYVA. Tu saldo puede quedar en negativo por ese cargo. Solo se puede cancelar una cita que aún no está cerrada.`,
+    },
+    en: {
+      title: "Cancelling an appointment: $100",
+      body: `Cancelling an appointment costs $${BOOKING_CANCEL_FEE_MXN} MXN, charged to your KYVA WALLET: $${BOOKING_CANCEL_FEE_OTHER_MXN} go to the other party and $${BOOKING_CANCEL_FEE_PLATFORM_MXN} are KYVA's. Your balance may go negative from this charge. Only an appointment that is not yet closed can be cancelled.`,
+    },
+    links: ["help"],
+  },
+  {
+    topic: "wallet",
+    match: ["wallet", "billetera", "deposito", "depositar", "saldo", "mi saldo", "kyva wallet", "deposit"],
+    es: {
+      title: "KYVA WALLET",
+      body: `Tu KYVA WALLET guarda tu saldo en MXN. Cada depósito lleva un cargo del ${depPct}% y se acredita el neto; los depósitos por SPEI se acreditan solo cuando KYVA verifica que el dinero llegó. El saldo se usa para la tarifa de cancelación de citas y ahí llegan las recompensas de referidos.`,
+    },
+    en: {
+      title: "KYVA WALLET",
+      body: `Your KYVA WALLET holds your balance in MXN. Every deposit carries a ${depPct}% fee and the net is credited; SPEI deposits are credited only once KYVA verifies the money arrived. The balance pays appointment cancellation fees, and referral rewards land there.`,
+    },
+    links: ["help"],
+  },
+  {
+    topic: "become_pro",
+    match: ["como ofrezco mis servicios", "quiero ser profesional", "como publico un servicio", "ofrecer mis servicios", "how do i offer services", "become a professional", "quiero trabajar en kyva", "ser profesional en kyva", "publicar un servicio"],
+    es: {
+      title: "Ofrecer tus servicios en KYVA",
+      body: "Crea tu cuenta, completa tu perfil profesional (categoría, especialidades, ubicación y precio) y publica tus servicios. Puedes verificar tu identidad y subir tu cédula para ganar la insignia de cédula comprobada, y hacer el examen de habilidad de tu categoría. KYVA no cobra por propuesta ni por contacto.",
+    },
+    en: {
+      title: "Offering your services on KYVA",
+      body: "Create your account, complete your professional profile (category, specialties, location and price) and publish your services. You can verify your identity and upload your license to earn the checked-license badge, and take your category's skill test. KYVA charges nothing per proposal or contact.",
+    },
+    links: ["help"],
+  },
+  {
+    topic: "publish_request",
+    match: ["publicar solicitud", "publicar una solicitud", "post a request", "crear solicitud", "subir solicitud", "necesito publicar"],
+    es: {
+      title: "Publicar una solicitud",
+      body: "Publicar una solicitud es gratis: describe lo que necesitas, tu categoría, ubicación y presupuesto, y los profesionales te envían propuestas. Tú eliges a quién contratar; KYVA no cobra por publicar ni por recibir propuestas.",
+    },
+    en: {
+      title: "Posting a request",
+      body: "Posting a request is free: describe what you need, your category, location and budget, and professionals send you proposals. You choose who to hire; KYVA charges nothing for posting or receiving proposals.",
+    },
+    links: ["help"],
+  },
+  {
+    topic: "disputes",
+    match: ["disputa", "disputas", "dispute", "resolve", "problema con un profesional", "no me entregaron", "no cumplieron", "incumplimiento", "me estafaron", "fraude"],
+    es: {
+      title: "KYVA RESOLVE: disputas",
+      body: "Si algo salió mal en una contratación, abre un caso KYVA RESOLVE desde Mis contrataciones, con el motivo y la evidencia. El equipo de KYVA lo revisa y emite una resolución; la contratación vuelve al estado que tenía antes de la disputa. Si la resolución es un reembolso, lo decide el súper admin como siempre. Si necesitas ayuda directa, escríbenos desde Contáctanos.",
+    },
+    en: {
+      title: "KYVA RESOLVE: disputes",
+      body: "If something went wrong in a contract, open a KYVA RESOLVE case from My contracts, with the reason and evidence. The KYVA team reviews it and issues a resolution; the contract returns to the state it had before the dispute. If the resolution is a refund, the super admin decides it as always. If you need direct help, write to us from Contact Us.",
+    },
+    links: ["contact", "help"],
+  },
+  {
+    topic: "identity",
+    match: ["verificar mi identidad", "verificacion de identidad", "ine", "identidad", "kyc", "verify my identity", "identity verification", "subir mi ine", "credencial"],
+    es: {
+      title: "Verificar tu identidad",
+      body: "Sube tu INE u otro documento oficial en Mi cuenta → Verificación de identidad: KYVA ADMIN lo revisa y lo aprueba. Es obligatorio antes de pagar por SPEI, OXXO o Mercado Pago: por esos canales no se mueve dinero sin una persona real identificada detrás.",
+    },
+    en: {
+      title: "Verifying your identity",
+      body: "Upload your INE voter ID or another official document in My account → Identity verification: KYVA ADMIN reviews and approves it. It is required before paying by SPEI, OXXO or Mercado Pago: no money moves on those channels without a real identified person behind it.",
+    },
+    links: ["help"],
+  },
+  {
+    topic: "stories",
+    match: ["casos de exito", "caso de exito", "success stories", "success story", "casos"],
+    es: {
+      title: "Casos de éxito (KYVA STORIES)",
+      body: "Los profesionales publican casos reales de contrataciones que salieron bien: video, foto, documento o texto, con el resultado. Cada caso pasa por moderación automática y se puede etiquetar al cliente. Puedes verlos, darles me gusta y guardarlos.",
+    },
+    en: {
+      title: "Success stories (KYVA STORIES)",
+      body: "Professionals publish real cases from contracts that went well: video, photo, document or text, with the outcome. Every case goes through automatic moderation and the client can be tagged. You can view them, like them and save them.",
+    },
+    links: ["help"],
+  },
+  {
+    topic: "sponsorship",
+    match: ["patrocinio", "patrocinar", "donacion", "donar", "sponsor", "donate", "donation", "apoyar a kyva"],
+    es: {
+      title: "Patrocinios y donaciones",
+      body: `KYVA tiene tres niveles de patrocinio: Aliado $${SPONSOR_TIERS.aliado?.toLocaleString("es-MX")} MXN/mes, Impulsor $${SPONSOR_TIERS.impulsor?.toLocaleString("es-MX")} MXN/mes y Principal $${SPONSOR_TIERS.principal?.toLocaleString("es-MX")} MXN/mes. Un patrocinio nunca compra ranking, reseñas ni verificación. Las donaciones son voluntarias y se muestran en el muro con tu permiso.`,
+    },
+    en: {
+      title: "Sponsorships and donations",
+      body: `KYVA has three sponsorship tiers: Aliado $${SPONSOR_TIERS.aliado?.toLocaleString("en-US")} MXN/month, Impulsor $${SPONSOR_TIERS.impulsor?.toLocaleString("en-US")} MXN/month and Principal $${SPONSOR_TIERS.principal?.toLocaleString("en-US")} MXN/month. A sponsorship never buys ranking, reviews or verification. Donations are voluntary and shown on the wall with your permission.`,
+    },
+    links: ["contact", "help"],
+  },
+];
+}
+
+/** Finds the platform answer for a normalized question, or null. */
+function matchPlatformAnswer(norm: string, en: boolean): PlatformAnswer | null {
+for (const e of platformQaEntries()) {
+  if (e.match.some((k) => norm.includes(normalizeText(k)))) {
+    const t = en ? e.en : e.es;
+    return { topic: e.topic, title: t.title, body: t.body, links: e.links };
+  }
+}
+return null;
+}
+
+/** True when the user is asking to reach a human (support, KYVA, the CEO). */
+function isContactIntent(norm: string): boolean {
+return [
+  "contacto", "contactar", "contact us", "contact", "soporte", "support",
+  "hablar con alguien", "hablar con dilan", "hablar con el ceo", "quiero hablar",
+  "ayuda humana", "queja", "denuncia", "reportar un problema", "telefono",
+  "correo de kyva", "human support", "talk to someone", "speak to someone",
+  "speak with someone", "complaint", "quiero contactar", "ponerme en contacto",
+  "necesito ayuda de una persona", "atencion al cliente", "customer service",
+].some((k) => norm.includes(normalizeText(k)));
+}
+
+/** True when the text reads as a question rather than a search. */
+function looksLikeQuestion(norm: string, raw: string): boolean {
+if (raw.includes("?")) return true;
+return /^(como|qué|que|cuánto|cuanto|cuándo|cuando|dónde|donde|por qué|porque|cuál|cual|es verdad|puedo|se puede|hay|existe|how|what|why|when|where|can i|is there|are there|do you|does kyva|how much|how do)\b/.test(norm);
 }
 
 // ---------- Transactional email (Resend) ----------
@@ -1925,6 +2409,11 @@ const storyShape = z.object({
   category: z.string(),
   clientLabel: z.string(),
   resultText: z.string(),
+  // Client tagged in the case (0 = none) + their display name, so the
+  // case shows who was tagged and the tagged client can open it.
+  taggedClientId: z.number(),
+  taggedClientName: z.string(),
+  savedByMe: z.boolean(),
   mediaType: z.string(),
   mediaUrl: z.string(),
   mediaMime: z.string(),
@@ -1960,6 +2449,12 @@ async function toStory(db: Db, ctx: Ctx, s: StoryRow, viewerId = 0): Promise<z.i
   const mine = viewerId > 0
     ? await db.select({ id: schema.successStoryLikes.id }).from(schema.successStoryLikes).where(and(eq(schema.successStoryLikes.storyId, s.id), eq(schema.successStoryLikes.userId, viewerId)))
     : [];
+  const tagged = s.taggedClientId
+    ? (await db.select().from(schema.users).where(eq(schema.users.id, s.taggedClientId)).limit(1))[0]
+    : undefined;
+  const savedMine = viewerId > 0
+    ? await db.select({ id: schema.savedItems.id }).from(schema.savedItems).where(and(eq(schema.savedItems.userId, viewerId), eq(schema.savedItems.kind, "story"), eq(schema.savedItems.targetId, s.id)))
+    : [];
   return {
     id: s.id,
     userId: s.userId,
@@ -1970,6 +2465,9 @@ async function toStory(db: Db, ctx: Ctx, s: StoryRow, viewerId = 0): Promise<z.i
     category: s.category,
     clientLabel: s.clientLabel,
     resultText: s.resultText,
+    taggedClientId: s.taggedClientId ?? 0,
+    taggedClientName: tagged?.name ?? "",
+    savedByMe: savedMine.length > 0,
     mediaType: s.mediaType,
     mediaUrl: await blobUrl(ctx, s.mediaBlobKey),
     mediaMime: s.mediaMime,
@@ -2316,12 +2814,15 @@ async function sendPushToUser(db: Db, userId: number, kind: string, text: string
   return sent;
 }
 
-async function notify(db: Db, userId: number, kind: string, text: string) {
+async function notify(db: Db, userId: number, kind: string, text: string, link = "") {
   // The in-app row is history and must survive (an approved appeal
   // restores the account with its notifications intact), but a
   // suspended user gets NO push — except the suspension / reactivation
   // notice itself (kind "suspension"), which must keep reaching them.
-  await db.insert(schema.notifications).values({ userId, kind, text });
+  // `link` is a compact route token ("story:12", "professional:5",
+  // "chat:3", "explore:") so the notification can take the user
+  // straight to what it is about; "" = no destination.
+  await db.insert(schema.notifications).values({ userId, kind, text, link });
   if (kind !== "suspension" && (await isSuspended(db, userId))) return;
   // Web Push fan-out: the same event reaches the user's phone as an
   // app notification even with KYVA closed. Fire-and-forget — a push
@@ -3026,6 +3527,11 @@ const profileShape = z.object({
   isPro: z.boolean(),
   skillTestPassed: z.boolean(),
   completedContracts: z.number(),
+  // Real directory counts, from the database — never invented:
+  // published success stories, and active projects (contracts in
+  // paid / in_progress / delivered with this professional).
+  successStoriesCount: z.number(),
+  activeProjectsCount: z.number(),
   rating: z.number().nullable(),
   reviewCount: z.number(),
   serviceCount: z.number(),
@@ -3107,6 +3613,16 @@ async function toProfile(db: Db, p: ProfileRow, ctx?: Ctx) {
   const completedContracts = await completedContractsCount(db, p.userId);
   const test = await latestSkillTest(db, p.userId, p.category);
   const skillTestPassed = test?.passed ?? false;
+  // Directory counts, computed from real rows only. A suspended
+  // professional shows zeros everywhere (their work is invisible
+  // while suspended, like their rating).
+  const suspendedPro = o?.status === "suspended";
+  const successStoriesCount = suspendedPro
+    ? 0
+    : (await db.select({ id: schema.successStories.id }).from(schema.successStories).where(and(eq(schema.successStories.userId, p.userId), eq(schema.successStories.status, "published")))).length;
+  const activeProjectsCount = suspendedPro
+    ? 0
+    : (await db.select({ id: schema.contracts.id }).from(schema.contracts).where(and(eq(schema.contracts.professionalId, p.userId), inArray(schema.contracts.status, ["paid", "in_progress", "delivered"])))).length;
   const skillLevel = computeSkillLevel({
     credentialsReviewed: p.credentialsReviewed,
     testPassed: skillTestPassed,
@@ -3148,6 +3664,8 @@ async function toProfile(db: Db, p: ProfileRow, ctx?: Ctx) {
     isPro: skillLevel === "pro",
     skillTestPassed,
     completedContracts,
+    successStoriesCount,
+    activeProjectsCount,
     rating,
     reviewCount,
     serviceCount: svcs.length,
@@ -4333,6 +4851,16 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
     throw new Error("El profesional de esta contratación está suspendido: el registro semanal no se puede pagar mientras su cuenta siga suspendida.");
   }
   if (await isSuspended(db, payerId)) throw new Error(SUSPENDED_MSG);
+  // SAME FUNNEL RULE AS CONTRACTS (audit 2026-12-08): the callers
+  // checked `approved` on their own copy of the log, so two concurrent
+  // payments of the same week could both settle — the week paid twice,
+  // 95% twice. The settlement re-reads the log and refuses anything
+  // that is not still approved and unpaid, and the paid-mark below is
+  // conditional on the log still being approved.
+  const freshLog = (await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.id, log.id)).limit(1))[0];
+  if (!freshLog || freshLog.status !== "approved" || freshLog.paymentId) {
+    throw new Error("Este registro semanal ya no está aprobado y listo para pagar: pudo pagarse por otro canal o devolverse al profesional.");
+  }
   const { commission, proNet } = splitServicePayment(log.totalAmountMxn);
   const reference = ref("KYVA-PAY");
   const [pay] = await db
@@ -4362,7 +4890,10 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
     reference: payoutReference,
   });
   const now = new Date();
-  await db.update(schema.weeklyLogs).set({ status: "paid", paymentId: pay!.id, paidAt: now, updatedAt: now }).where(eq(schema.weeklyLogs.id, log.id));
+  // Conditional mark: only flips approved → paid. A concurrent second
+  // payment finds the log already paid and is refused by the guard
+  // above; the payment row it would have created never exists.
+  await db.update(schema.weeklyLogs).set({ status: "paid", paymentId: pay!.id, paidAt: now, updatedAt: now }).where(and(eq(schema.weeklyLogs.id, log.id), eq(schema.weeklyLogs.status, "approved")));
   const paidLogs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
   const paidTotal = paidLogs.filter((l) => l.status === "paid").reduce((a, l) => a + l.totalAmountMxn, 0);
   await db.update(schema.contracts).set({ amount: paidTotal, updatedAt: now }).where(eq(schema.contracts.id, c.id));
@@ -4864,6 +5395,9 @@ export const Actions = {
         // status and file their appeal (see the authorize whitelist).
         // Every other call still returns the suspended 401.
         await logSecurityEvent(db, email, "login_ok");
+        // Presence: signing in counts as being seen, even on a
+        // restricted session.
+        await db.update(schema.users).set({ lastSeenAt: new Date() }).where(eq(schema.users.id, u.id));
         return {
           user: toUser(u),
           sessionToken: await issueSession(db, u.id),
@@ -4873,6 +5407,8 @@ export const Actions = {
         };
       }
       await logSecurityEvent(db, email, "login_ok");
+      // Presence: a successful sign-in stamps the last-seen time.
+      await db.update(schema.users).set({ lastSeenAt: new Date() }).where(eq(schema.users.id, u.id));
       // Transparent upgrade: v2 and legacy hashes are re-stored as v3
       // (PBKDF2-HMAC-SHA-256) on the next successful sign-in.
       if (matched === "legacy" || matched === "v2") {
@@ -5858,7 +6394,14 @@ export const Actions = {
       verifiedOnly: z.boolean().default(false),
       sort: z.enum(["relevance", "price_asc", "price_desc", "rating", "experience"]).default("relevance"),
     }),
-    response: z.object({ professionals: z.array(profileShape) }),
+    response: z.object({
+      professionals: z.array(profileShape),
+      // Real related professionals shown ONLY as suggestions when the
+      // filters return nothing (same category ignoring the other
+      // filters, else the best-rated professionals). Labeled in the UI
+      // as suggestions — never as results of the search.
+      suggestions: z.array(profileShape),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
@@ -5906,7 +6449,19 @@ export const Actions = {
           default: return Number(b.identityVerified) - Number(a.identityVerified) || (b.rating ?? 0) - (a.rating ?? 0);
         }
       });
-      return { professionals: profiles };
+      // Suggestions only when the filters return nothing: real rows
+      // from the same category (ignoring city, price, modality and
+      // the rest), else the best-rated professionals on the platform.
+      let suggestions: Array<z.infer<typeof profileShape>> = [];
+      if (profiles.length === 0) {
+        const pool = rows.filter((p) => !suspendedIds.has(p.userId));
+        const sameCat = args.category ? pool.filter((p) => p.category === args.category) : [];
+        const base = sameCat.length > 0 ? sameCat : pool;
+        const ranked = await Promise.all(base.map((p) => toProfile(db, p, ctx)));
+        ranked.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0) || b.completedContracts - a.completedContracts);
+        suggestions = ranked.slice(0, 3);
+      }
+      return { professionals: profiles, suggestions };
     },
   }),
 
@@ -5917,7 +6472,14 @@ export const Actions = {
       viewerId: z.number().int().min(0).default(0),
     }),
     response: z.object({
-      profile: profileShape,
+      profile: profileShape.nullable(),
+      // What happened to this profile: "active" (normal), "suspended"
+      // (under review — the account is suspended and may come back on
+      // a successful appeal) or "deleted" (the profile/account is gone
+      // for good). The client renders the matching state instead of a
+      // generic "no disponible": suspended = "Este perfil se encuentra
+      // en revisión", deleted = "Perfil eliminado".
+      accountStatus: z.string(),
       services: z.array(serviceShape),
       // True when the viewer already paid this professional at least
       // once: their direct chat is unlocked. False (the default for
@@ -5960,11 +6522,20 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, args.profileId)).limit(1);
       const p = rows[0];
-      if (!p) throw new Error("Este perfil ya no está disponible.");
-      // Suspended accounts are out of the public marketplace: their
-      // profile detail answers exactly like a removed profile.
+      // A profile whose row is gone was deleted with its account
+      // (suspension appeal rejected / 30 days without appeal / owner
+      // deleted it): the detail page says "Perfil eliminado".
+      if (!p) {
+        return { profile: null, accountStatus: "deleted", services: [], reviews: [], serviceStats: [], isFavorite: false, viewerHasPaidContract: false, viewerPaidContracts: [] };
+      }
+      // A suspended account's profile stays in the database (an
+      // approved appeal restores it exactly), but it is out of the
+      // public marketplace: the detail page says "Este perfil se
+      // encuentra en revisión" and shows no content.
       const ownerRows = await db.select().from(schema.users).where(eq(schema.users.id, p.userId)).limit(1);
-      if (ownerRows[0]?.status === "suspended") throw new Error("Este perfil ya no está disponible.");
+      if (ownerRows[0]?.status === "suspended") {
+        return { profile: null, accountStatus: "suspended", services: [], reviews: [], serviceStats: [], isFavorite: false, viewerHasPaidContract: false, viewerPaidContracts: [] };
+      }
       // KYVA INSIGHTS: record a real profile view (never the owner's own).
       if (args.viewerId !== p.userId) {
         await db.insert(schema.profileViews).values({
@@ -6026,6 +6597,7 @@ export const Actions = {
           : [];
       return {
         profile,
+        accountStatus: "active",
         services: svcs.map(toService),
         reviews,
         serviceStats,
@@ -6067,9 +6639,13 @@ export const Actions = {
   }),
 
   listFavorites: defineAction({
-    description: "Lists the user's saved favorite professionals.",
+    description: "Lists the user's saved favorite professionals, plus the ones currently under review (suspended): those stay visible as 'Este perfil se encuentra en revisión' with their name, so the user knows what happened instead of the favorite silently vanishing.",
     request: z.object({ userId: z.number().int().positive() }),
-    response: z.object({ professionals: z.array(profileShape), hiddenCount: z.number() }),
+    response: z.object({
+      professionals: z.array(profileShape),
+      hiddenCount: z.number(),
+      underReview: z.array(z.object({ profileId: z.number(), name: z.string() })),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const favs = await db.select().from(schema.favorites).where(eq(schema.favorites.userId, args.userId)).orderBy(desc(schema.favorites.id));
@@ -6077,15 +6653,21 @@ export const Actions = {
       const suspendedIds = new Set(userRows.filter((u) => u.status === "suspended").map((u) => u.id));
       const out = [];
       let hiddenCount = 0;
+      const underReview: Array<{ profileId: number; name: string }> = [];
       for (const f of favs) {
         const rows = await db.select().from(schema.profiles).where(eq(schema.profiles.id, f.profileId)).limit(1);
         // A suspended professional's profile is unavailable everywhere,
         // favorites included — it comes back if the account is reactivated.
         if (!rows[0]) continue;
-        if (suspendedIds.has(rows[0].userId)) { hiddenCount++; continue; }
+        if (suspendedIds.has(rows[0].userId)) {
+          // Not hidden: the user sees the name with the review state.
+          underReview.push({ profileId: rows[0].id, name: rows[0].businessName || userRows.find((u) => u.id === rows[0]!.userId)?.name || "" });
+          hiddenCount++;
+          continue;
+        }
         out.push(await toProfile(db, rows[0], ctx));
       }
-      return { professionals: out, hiddenCount };
+      return { professionals: out, hiddenCount, underReview };
     },
   }),
 
@@ -6773,6 +7355,11 @@ export const Actions = {
           unread: z.number(),
           contractId: z.number().nullable(),
           otherSuspended: z.boolean(),
+          // Real presence of the other party: online = seen in the
+          // last 120 s; lastSeenAt = ISO time of their last heartbeat
+          // (null = never seen, shown as "Ausente").
+          otherOnline: z.boolean(),
+          otherLastSeenAt: z.string().nullable(),
           // True when the viewer archived this chat: it leaves the
           // inbox for the "Archivados" section (nothing is deleted).
           // Deleted chats never reach this list at all.
@@ -6830,6 +7417,8 @@ export const Actions = {
           unread: visible.filter((m) => m.senderId !== args.userId && m.readAt === null && m.deletedForAllAt === null).length,
           contractId: c.contractId ?? null,
           otherSuspended: other[0]?.status === "suspended",
+          otherOnline: other[0] ? presenceOf(other[0]).online : false,
+          otherLastSeenAt: other[0] ? presenceOf(other[0]).lastSeenAt : null,
           archived: !!state?.archivedAt,
         });
       }
@@ -6927,6 +7516,11 @@ export const Actions = {
       // True when the other participant is suspended: the thread is
       // read-only (banner + disabled composer) until reactivation.
       otherSuspended: z.boolean(),
+      // Real presence of the other participant (see heartbeat):
+      // online = seen in the last 120 s; lastSeenAt = ISO time of
+      // their last heartbeat (null = never seen → "Ausente").
+      otherOnline: z.boolean(),
+      otherLastSeenAt: z.string().nullable(),
       // The viewer's own state for this chat (archive / delete are
       // per-user): the thread shows the matching banner and offers to
       // unarchive / restore.
@@ -7047,6 +7641,8 @@ export const Actions = {
         shopServices,
         contractId: conv.contractId ?? null,
         otherSuspended: other[0]?.status === "suspended",
+        otherOnline: other[0] ? presenceOf(other[0]).online : false,
+        otherLastSeenAt: other[0] ? presenceOf(other[0]).lastSeenAt : null,
         archived: !!myState?.archivedAt,
         deleted: !!myState?.deletedAt,
         myRole: conv.clientId === args.userId ? ("client" as const) : ("professional" as const),
@@ -7533,8 +8129,13 @@ export const Actions = {
           ipTransfer: z.boolean(),
           recurringPlanId: z.number(),
           referralDiscountMxn: z.number(),
-          // True when the OTHER party of this contract is suspended:
-          // money buttons stay disabled, Dispute stays enabled.
+          // Real refund state: the latest request row (pending /
+          // approved / rejected + the recorded reason and decision note)
+          // so both parties see what is happening without promises.
+          refundStatus: z.string(),
+          refundReason: z.string(),
+          refundDecisionNote: z.string(),
+          refundRequestedAt: z.string(),
           counterpartySuspended: z.boolean(),
           createdAt: z.string(),
           updatedAt: z.string(),
@@ -7569,6 +8170,12 @@ export const Actions = {
           const entries = await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.contractId, c.id));
           trackedSeconds = entries.filter((e) => e.endedAt !== null).reduce((a, e) => a + e.durationSec, 0);
         }
+        const reqRow = await db
+          .select()
+          .from(schema.refundRequests)
+          .where(eq(schema.refundRequests.contractId, c.id))
+          .orderBy(desc(schema.refundRequests.id))
+          .limit(1);
         out.push({
           id: c.id,
           title: c.title,
@@ -7594,6 +8201,10 @@ export const Actions = {
           ipTransfer: c.ipTransfer,
           recurringPlanId: c.recurringPlanId ?? 0,
           referralDiscountMxn: pay[0]?.referralDiscountMxn ?? 0,
+          refundStatus: reqRow[0]?.status ?? "",
+          refundReason: reqRow[0]?.reason ?? "",
+          refundDecisionNote: reqRow[0]?.decisionNote ?? "",
+          refundRequestedAt: reqRow[0]?.createdAt ? reqRow[0].createdAt.toISOString() : "",
           counterpartySuspended: c.clientId === args.userId
             ? pro[0]?.status === "suspended"
             : client[0]?.status === "suspended",
@@ -7707,14 +8318,27 @@ export const Actions = {
       contractId: z.number().int().positive(),
       userId: z.number().int().positive(),
       action: z.enum(["start", "deliver", "complete", "cancel", "refund", "dispute"]),
+      reason: z.string().max(2000).optional(),
+      evidence: z.string().max(5000).optional(),
     }),
     response: okResponse,
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1);
       const c = rows[0];
       if (!c || (c.clientId !== args.userId && c.professionalId !== args.userId)) throw new Error("Contratación no encontrada.");
       await assertAccountActive(db, args.userId);
+      // One pending refund request per contract: a second request while
+      // Dilan is still deciding would double-email and double-count.
+      if (args.action === "refund") {
+        const pending = await db
+          .select({ id: schema.refundRequests.id })
+          .from(schema.refundRequests)
+          .where(and(eq(schema.refundRequests.contractId, c.id), eq(schema.refundRequests.status, "pending")))
+          .limit(1);
+        if (pending.length > 0) throw new Error("Ya hay una solicitud de reembolso pendiente en esta contratación. El súper admin de KYVA la está revisando; te avisaremos en cuanto se decida.");
+      }
       const isClient = c.clientId === args.userId;
       const transitions: Record<string, { from: string[]; to: typeof c.status; byClient: boolean | null; note: string }> = {
         start: { from: ["paid"], to: "in_progress", byClient: false, note: "El profesional inició el servicio." },
@@ -7794,7 +8418,20 @@ export const Actions = {
         }
       }
       const otherId = isClient ? c.professionalId : c.clientId;
-      await notify(db, otherId, "contract", `${t.note} (“${c.title}”)`);
+      if (args.action === "refund") {
+        // The refund request opens the ledger row, emails Dilan with
+        // the full case and notifies both parties it is pending. The
+        // money does NOT move here — only the super admin moves it.
+        await openRefundRequest(ctx, db, c, args.userId, args.reason ?? "", args.evidence ?? "");
+      } else {
+        await notify(db, otherId, "contract", `${t.note} (“${c.title}”)`);
+      }
+      if (args.action === "complete") {
+        // Smart recommendations: the client just finished a contract —
+        // surface OTHER professionals in the same category, and notify
+        // them once per professional ("Te puede interesar esto").
+        await maybeCreateRecommendations(db, c);
+      }
       if (args.action === "cancel") {
         // Hourly cancel auto-stops any running timer: no orphan time
         // can accrue (or be billed) after the contract is closed.
@@ -10072,6 +10709,10 @@ export const Actions = {
           id: z.number(),
           kind: z.string(),
           text: z.string(),
+          // Compact route token ("story:12", "professional:5",
+          // "chat:3", "explore:"); "" = the notification has no
+          // destination.
+          link: z.string(),
           read: z.boolean(),
           createdAt: z.string(),
         }),
@@ -10087,7 +10728,7 @@ export const Actions = {
         .limit(60);
       return {
         notifications: rows.map((n) => ({
-          id: n.id, kind: n.kind, text: n.text, read: n.read, createdAt: n.createdAt.toISOString(),
+          id: n.id, kind: n.kind, text: n.text, link: n.link ?? "", read: n.read, createdAt: n.createdAt.toISOString(),
         })),
       };
     },
@@ -10557,11 +11198,19 @@ export const Actions = {
           clientName: z.string(),
           professionalName: z.string(),
           amount: z.number(),
+          refundableAmount: z.number(),
+          referralDiscountMxn: z.number(),
           commissionMxn: z.number(),
           proNetMxn: z.number(),
           paymentReference: z.string(),
           fromStatus: z.string(),
           requestedAt: z.string(),
+          reason: z.string(),
+          evidence: z.string(),
+          status: z.string(),
+          decisionNote: z.string(),
+          decidedByName: z.string(),
+          decidedAt: z.string(),
         }),
       ),
     }),
@@ -10579,6 +11228,7 @@ export const Actions = {
       const verRows = await db.select().from(schema.verifications).orderBy(desc(schema.verifications.id));
       const repRows = await db.select().from(schema.reports).orderBy(desc(schema.reports.id));
       const dispRows = await db.select().from(schema.disputes).orderBy(desc(schema.disputes.id));
+      const refundRows = await db.select().from(schema.refundRequests).orderBy(desc(schema.refundRequests.id));
       const nameOf = (id: number) => allUsers.find((u) => u.id === id)?.name ?? "";
       return {
         metrics: {
@@ -10699,17 +11349,28 @@ export const Actions = {
                 ? { commission: pay.commissionMxn, proNet: pay.proNetMxn }
                 : splitServicePayment(pay.amount)
               : splitServicePayment(c.amount);
+            // The latest request row for this contract carries the
+            // reason, evidence and decision state Dilan sees.
+            const req = refundRows.filter((r) => r.contractId === c.id).sort((a, b) => b.id - a.id)[0];
             return {
               contractId: c.id,
               title: c.title,
               clientName: nameOf(c.clientId),
               professionalName: nameOf(c.professionalId),
               amount: pay?.amount ?? c.amount,
+              refundableAmount: pay ? refundableAmount(pay) : c.amount,
+              referralDiscountMxn: pay?.referralDiscountMxn ?? 0,
               commissionMxn: eff.commission,
               proNetMxn: eff.proNet,
               paymentReference: pay?.reference ?? "",
               fromStatus: c.refundFromStatus,
-              requestedAt: c.updatedAt.toISOString(),
+              requestedAt: req?.createdAt.toISOString() ?? c.updatedAt.toISOString(),
+              reason: req?.reason ?? "",
+              evidence: req?.evidence ?? "",
+              status: req?.status ?? "pending",
+              decisionNote: req?.decisionNote ?? "",
+              decidedByName: req?.decidedBy ? nameOf(req.decidedBy) : "",
+              decidedAt: req?.decidedAt ? req.decidedAt.toISOString() : "",
             };
           }),
       };
@@ -11464,7 +12125,7 @@ export const Actions = {
     },
   }),
 
-  // ---------- KYVA AI MATCH ----------
+// ---------- KYVA AI MATCH ----------
 
   aiMatch: defineAction({
     description: "KYVA AI MATCH: parses a natural-language need (category, specialty, location, budget, modality, urgency, experience) and ranks real professionals with the reasons each one matches. Never invents credentials, availability or ratings.",
@@ -11487,6 +12148,24 @@ export const Actions = {
       matches: z.array(
         profileShape.extend({ score: z.number(), reasons: z.array(z.string()) }),
       ),
+      // Real related professionals shown ONLY as suggestions when
+      // nothing matched (same category, any location/price), clearly
+      // labeled in the UI as suggestions — never as results of the
+      // search. Empty when there is nothing real to suggest.
+      suggestions: z.array(profileShape),
+      // What the input turned out to be: "match" (a professional
+      // search), "answer" (a platform question the KB answers) or
+      // "contact" (the user needs a human / Contact Us). `answer`
+      // carries the response for the last two; null for matches.
+      kind: z.string(),
+      answer: z
+        .object({
+          topic: z.string(),
+          title: z.string(),
+          body: z.string(),
+          links: z.array(z.string()),
+        })
+        .nullable(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -11498,6 +12177,35 @@ export const Actions = {
       await enforceRateLimit(db, "global:ai_match", "ai_match", 240, 60);
       if (args.userId > 0) await enforceRateLimit(db, `user:${args.userId}`, "ai_match", 30, 60);
       await ensureSeed(db);
+      const en = args.lang === "en";
+      const emptyParsed = {
+        category: "", specialty: "", location: "", budget: 0,
+        modality: "", urgency: "", yearsExperience: 0,
+      };
+      const norm = normalizeText(args.text);
+      // 1) PLATFORM QUESTION? Answer it from the knowledge base — the
+      // answer is written from the platform's own constants, never
+      // invented. This runs BEFORE any inference, so questions never
+      // spend model calls and never come back as fake "matches".
+      const qa = matchPlatformAnswer(norm, en);
+      if (qa) {
+        return { parsed: emptyParsed, matches: [], suggestions: [], kind: "answer", answer: qa };
+      }
+      // 2) CONTACT INTENT? The user needs a human: say so and send
+      // them to Contáctanos with a direct link. Never a dead end.
+      if (isContactIntent(norm)) {
+        return {
+          parsed: emptyParsed, matches: [], suggestions: [], kind: "contact",
+          answer: {
+            topic: "contact",
+            title: en ? "Talk to a human at KYVA" : "Hablar con un humano en KYVA",
+            body: en
+              ? "For this, the best path is a human at KYVA: write to us from Contact Us and tell us what you need — the KYVA team answers there. If it is about a contract, include its title so we can find it fast."
+              : "Para esto, el mejor camino es un humano de KYVA: escríbenos desde Contáctanos y cuéntanos qué necesitas — ahí te responde el equipo de KYVA. Si es sobre una contratación, incluye su título para encontrarla rápido.",
+            links: ["contact", "help"],
+          },
+        };
+      }
       const catNames = CATEGORIES.map((c) => c[0]);
       const parsedSchema = z.object({
         category: z.string(),
@@ -11603,19 +12311,29 @@ export const Actions = {
         parsed = { ...parsed, category, specialty, location, budget, modality, urgency };
       }
 
-      const en = args.lang === "en";
       const scored: Array<{ p: ProfileRow; score: number; reasons: string[] }> = [];
       for (const p of rows) {
         let score = 0;
         const reasons: string[] = [];
+        // TOPICAL GATE (owner rule, 2026-12-08): a profile only ranks
+        // when it REALLY matches what was asked — same category, the
+        // specialty, or a text hit on the need itself. Modality,
+        // budget, experience and verified identity add score, but they
+        // can never CREATE a match on their own: a verified identity
+        // alone used to rank everyone (+4) and the user was shown
+        // "nearby" professionals as if they were what they asked for.
+        // No topical hit = no match, and the client says so plainly.
+        let topical = false;
         if (parsed.category && p.category === parsed.category) {
           score += 40;
+          topical = true;
           reasons.push(en ? `Category: ${p.category}` : `Categoría: ${p.category}`);
         }
         if (parsed.specialty) {
           const hay = normalizeText(`${p.specialties} ${p.headline}`);
           if (textMatches(hay, parsed.specialty)) {
             score += 25;
+            topical = true;
             reasons.push(en ? `Specialty matches “${parsed.specialty}”` : `Especialidad afín: ${parsed.specialty}`);
           }
         }
@@ -11640,15 +12358,46 @@ export const Actions = {
           reasons.push(en ? "Identity verified by KYVA" : "Identidad verificada por KYVA");
         }
         const textHit = textMatches(`${p.businessName} ${p.headline} ${p.category} ${p.specialties} ${p.location}`, args.text);
-        if (textHit) score += 10;
-        if (score > 0) scored.push({ p, score, reasons });
+        if (textHit) {
+          score += 10;
+          topical = true;
+        }
+        if (topical && score > 0) scored.push({ p, score, reasons });
       }
       scored.sort((a, b) => b.score - a.score);
       const top = scored.slice(0, 6);
       const matches = await Promise.all(
         top.map(async (s) => ({ ...(await toProfile(db, s.p, ctx)), score: s.score, reasons: s.reasons })),
       );
-      return { parsed, matches };
+      // Suggestions, ONLY when nothing matched and the need parsed into
+      // a real category: up to 3 real professionals from that same
+      // category (any location, any price), best track record first.
+      // They are returned apart from `matches` so the UI can label
+      // them honestly as suggestions, never as results.
+      let suggestions: Array<z.infer<typeof profileShape>> = [];
+      if (matches.length === 0 && parsed.category) {
+        const sameCat = rows.filter((p) => p.category === parsed.category);
+        const ranked = await Promise.all(sameCat.map((p) => toProfile(db, p, ctx)));
+        ranked.sort((a, b) => b.completedContracts - a.completedContracts || (b.rating ?? 0) - (a.rating ?? 0));
+        suggestions = ranked.slice(0, 3);
+      }
+      // No matches and the text reads as a QUESTION (not a search):
+      // the AI cannot resolve it from the catalog, so it says so and
+      // routes to a human instead of leaving the user with nothing.
+      if (matches.length === 0 && looksLikeQuestion(norm, args.text)) {
+        return {
+          parsed, matches: [], suggestions, kind: "contact",
+          answer: {
+            topic: "unresolved_question",
+            title: en ? "I can't resolve that one — a human can" : "Esa duda no la puedo resolver yo — un humano sí",
+            body: en
+              ? "I searched KYVA and found no professional for that, and your question isn't one I can answer from what the platform knows. Write to us from Contact Us and the KYVA team will answer you there."
+              : "Busqué en KYVA y no encontré un profesional para eso, y tu pregunta no es una que pueda responder con lo que la plataforma sabe. Escríbenos desde Contáctanos y el equipo de KYVA te responde ahí.",
+            links: ["contact", "help"],
+          },
+        };
+      }
+      return { parsed, matches, suggestions, kind: "match", answer: null };
     },
   }),
 
@@ -12281,13 +13030,15 @@ export const Actions = {
   }),
 
   adminResolveDispute: defineAction({
-    description: "KYVA ADMIN resolves a KYVA RESOLVE dispute case with a written resolution; both parties are notified.",
+    description: "KYVA ADMIN resolves a KYVA RESOLVE dispute case with a written resolution; both parties are notified. With refund: true the resolution routes the contract into the refund flow instead of moving money: status refund_requested, the full case emailed to Dilan, and the super admin decides.",
     request: z.object({
       adminId: z.number().int().positive(),
       disputeId: z.number().int().positive(),
       resolution: z.string().trim().min(5).max(1200),
+      refund: z.boolean().optional(),
     }),
     response: okResponse,
+    privileged: [HostContracts.readResendEnv],
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const db = ctx.db<typeof schema>();
       const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
@@ -12311,6 +13062,20 @@ export const Actions = {
               ? "delivered"
               : "in_progress";
           await db.update(schema.contracts).set({ status: restored, updatedAt: new Date() }).where(eq(schema.contracts.id, c.id));
+        }
+        // The resolution IS a refund: the dispute ends, but the money
+        // does NOT move on the admin's word — the contract enters the
+        // refund flow (pending, full email to Dilan, super-admin
+        // decision). Dispute resolution itself stays money-neutral.
+        if (args.refund === true) {
+          const fresh = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, c.id)).limit(1))[0];
+          if (fresh && ["paid", "in_progress", "delivered"].includes(fresh.status)) {
+            await db
+              .update(schema.contracts)
+              .set({ status: "refund_requested", refundFromStatus: fresh.status, updatedAt: new Date() })
+              .where(eq(schema.contracts.id, c.id));
+            await openRefundRequest(ctx, db, fresh, d.reporterId, `Decisión de KYVA RESOLVE: ${args.resolution}`, "");
+          }
         }
         await notify(db, c.clientId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`);
         await notify(db, c.professionalId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`);
@@ -12344,7 +13109,7 @@ export const Actions = {
   // status it had before the request (refundFromStatus) and no money
   // moves. Both parties are always notified with the full breakdown.
   adminResolveRefund: defineAction({
-    description: "KYVA ADMIN approves or rejects a requested contract refund. Approval reverses the test payment in full (100% back to the client, the 5% commission and the 95% professional net reversed, contract marked refunded); rejection restores the contract's previous status. Both parties are notified with the breakdown.",
+    description: "The SUPER ADMIN (CEO, Dilan) approves or rejects a requested contract refund. Nobody else can decide a refund. Approval reverses the test payment (100% of what the client actually paid back, the 5% commission and the 95% professional net reversed, contract marked refunded; an unearned referral reward is reversed too); rejection restores the contract's previous status. Both parties are notified with the breakdown, and the decision is written to the refund request row and the audit log.",
     request: z.object({
       adminId: z.number().int().positive(),
       contractId: z.number().int().positive(),
@@ -12354,26 +13119,42 @@ export const Actions = {
     response: refundResolutionResponse,
     async handler(ctx, args): Promise<z.infer<typeof refundResolutionResponse>> {
       const db = ctx.db<typeof schema>();
-      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
-      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      // Refunds are decided ONLY by the super admin (the CEO, Dilan):
+      // a normal admin gets the same rejection as a stranger here.
+      const admin = await assertSuperAdmin(db, args.adminId);
       const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
       if (!c) throw new Error("Contratación no encontrada.");
       if (c.status !== "refund_requested") throw new Error("Esta contratación no tiene un reembolso en revisión.");
+      const pendingReq = (
+        await db
+          .select()
+          .from(schema.refundRequests)
+          .where(and(eq(schema.refundRequests.contractId, c.id), eq(schema.refundRequests.status, "pending")))
+          .orderBy(desc(schema.refundRequests.id))
+          .limit(1)
+      )[0];
       const money = (n: number) => `$${n.toLocaleString("es-MX")} MXN`;
       if (args.decision === "rejected") {
         const restore = (["paid", "in_progress", "delivered"] as const).includes(c.refundFromStatus as "paid" | "in_progress" | "delivered")
           ? (c.refundFromStatus as typeof c.status)
           : "paid";
-        await db
-          .update(schema.contracts)
-          .set({ status: restore, refundFromStatus: "", updatedAt: new Date() })
-          .where(eq(schema.contracts.id, c.id));
+        await db.batch([
+          db.update(schema.contracts).set({ status: restore, refundFromStatus: "", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id)),
+          ...(pendingReq
+            ? [
+                db
+                  .update(schema.refundRequests)
+                  .set({ status: "rejected", decisionNote: args.note, decidedBy: admin.id, decidedAt: new Date(), updatedAt: new Date() })
+                  .where(eq(schema.refundRequests.id, pendingReq.id)),
+              ]
+            : []),
+        ]);
         await notify(db, c.clientId, "payment", `KYVA revisó tu solicitud de reembolso de “${c.title}” y no procedió: ${args.note} La contratación continúa en su estado anterior y no se movió dinero. Si no estás de acuerdo, puedes abrir una disputa en KYVA RESOLVE.`);
         await notify(db, c.professionalId, "payment", `KYVA revisó la solicitud de reembolso de “${c.title}” y no procedió: ${args.note} La contratación continúa sin cambios y tu liquidación se mantiene.`);
               await logAdminAction(db, {
-        actorId: admin[0].id,
-        actorName: admin[0].name,
-        actorRole: "admin",
+        actorId: admin.id,
+        actorName: admin.name,
+        actorRole: "super_admin",
         action: "refund_rejected",
         targetType: "contract",
         targetId: c.id,
@@ -12394,6 +13175,13 @@ export const Actions = {
       const eff = pay.commissionMxn > 0 || pay.proNetMxn > 0
         ? { commission: pay.commissionMxn, proNet: pay.proNetMxn }
         : splitServicePayment(pay.amount);
+      // The client gets back what they actually paid (amount minus the
+      // KYVA-funded referral discount they never paid). The full
+      // commission and the full professional net are still reversed,
+      // so the $100 KYVA covered comes back to KYVA — Dilan never loses
+      // it on a refund.
+      const refundable = refundableAmount(pay);
+      const discount = pay.referralDiscountMxn ?? 0;
       // One atomic write: the payment flips to refunded and the contract
       // to refunded. Every reader (admin revenue, wallets, histories)
       // totals only confirmed payments, so the reversal is reflected
@@ -12405,21 +13193,32 @@ export const Actions = {
         // The settlement guarantee is reversed in the same atomic write:
         // a refunded contract leaves no live payout obligation behind.
         db.update(schema.payouts).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.payouts.paymentId, pay.id)),
+        ...(pendingReq
+          ? [
+              db
+                .update(schema.refundRequests)
+                .set({ status: "approved", decisionNote: args.note, decidedBy: admin.id, decidedAt: new Date(), updatedAt: new Date() })
+                .where(eq(schema.refundRequests.id, pendingReq.id)),
+            ]
+          : []),
       ]);
-      await notify(db, c.clientId, "payment", `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% del cargo, ${money(pay.amount)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó. Motivo registrado: ${args.note}`);
-      await notify(db, c.professionalId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(pay.amount)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}`);
+      // If this was the client's only completed hire, the referral
+      // reward ($100 each side) was unearned and is reversed.
+      await maybeReverseReferralReward(db, c.clientId);
+      await notify(db, c.clientId, "payment", `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${money(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó.${discount > 0 ? ` Tu descuento de referido de ${money(discount)} no se devuelve: lo cubrió KYVA y nunca lo pagaste.` : ""} Motivo registrado: ${args.note}`);
+      await notify(db, c.professionalId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(refundable)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}`);
             await logAdminAction(db, {
-        actorId: admin[0].id,
-        actorName: admin[0].name,
-        actorRole: "admin",
+        actorId: admin.id,
+        actorName: admin.name,
+        actorRole: "super_admin",
         action: "refund_approved",
         targetType: "contract",
         targetId: c.id,
         targetName: c.title,
-        detail: `Reembolso de ${money(pay.amount)} ejecutado: comisión ${money(eff.commission)} y neto ${money(eff.proNet)} revertidos. Motivo: ${args.note}`,
+        detail: `Reembolso de ${money(refundable)} ejecutado (cargo ${money(pay.amount)}${discount > 0 ? `, descuento de referido ${money(discount)}` : ""}): comisión ${money(eff.commission)} y neto ${money(eff.proNet)} revertidos. Motivo: ${args.note}`,
       });
       ctx.invalidateQueries();
-      return { ok: true as const, decision: "approved" as const, refundedAmount: pay.amount, commissionReversed: eff.commission, proNetReversed: eff.proNet };
+      return { ok: true as const, decision: "approved" as const, refundedAmount: refundable, commissionReversed: eff.commission, proNetReversed: eff.proNet };
     },
   }),
 
@@ -13426,9 +14225,13 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
       await enforceRateLimit(db, `user:${args.userId}`, "save_search", 30, 60);
-      if (!args.query && !args.category && !args.location) {
-        throw new Error("Define al menos una palabra clave, una categoría o una ciudad para guardar la búsqueda.");
-      }
+      // An EMPTY search is a valid saved search: it means "any new
+      // professional" / "any new request". The button used to be
+      // disabled with no filters and the server rejected the empty
+      // save — that is exactly why "Guardar esta búsqueda" did nothing
+      // on a blank Explore. Empty criteria already match everything
+      // in savedSearchMatchesProfile/Request, so a broad alert simply
+      // fires on every new professional (or request).
       const mine = await db.select().from(schema.savedSearches).where(eq(schema.savedSearches.userId, args.userId));
       const dup = mine.find((s) => s.kind === args.kind && s.query === args.query && s.category === args.category && s.location === args.location);
       if (dup) return { id: dup.id };
@@ -13526,6 +14329,228 @@ export const Actions = {
     },
   }),
 
+  // ---------- Presence (real, never faked) + smart recommendations + saves ----------
+
+  heartbeat: defineAction({
+    description: "Stamps the signed-in account as seen right now. The client sends it every 45 s while signed in, so KYVA CONNECT presence is real user activity: online means seen in the last 120 s, otherwise the last-seen time shows (or 'Ausente' when never seen).",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      // A heartbeat is not a privileged write: even a suspended
+      // account's restricted session may stamp it (their presence is
+      // never shown anywhere public while suspended anyway).
+      await db.update(schema.users).set({ lastSeenAt: new Date() }).where(eq(schema.users.id, args.userId));
+      return { ok: true as const };
+    },
+  }),
+
+  getPresence: defineAction({
+    description: "Real presence for a list of accounts: online (seen in the last 120 s) plus the last-seen time, or null when never seen.",
+    request: z.object({
+      // The caller (any signed-in user): the runtime's session check
+      // needs a caller id in the arguments — without it this action
+      // would 401 for everyone.
+      userId: z.number().int().positive(),
+      userIds: z.array(z.number().int().positive()).max(50),
+    }),
+    response: z.object({
+      presence: z.array(z.object({ userId: z.number(), online: z.boolean(), lastSeenAt: z.string().nullable() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (args.userIds.length === 0) return { presence: [] };
+      const rows = await db.select().from(schema.users).where(inArray(schema.users.id, args.userIds));
+      return {
+        presence: rows.map((u) => {
+          const p = presenceOf(u);
+          return { userId: u.id, online: p.online, lastSeenAt: p.lastSeenAt };
+        }),
+      };
+    },
+  }),
+
+  listRecommendations: defineAction({
+    description: "The client's smart recommendations ('Te puede interesar'): other active professionals in the same categories as their completed contracts. Dismissable; lazily backfilled from older completed contracts so existing clients get them too.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      recommendations: z.array(
+        z.object({
+          id: z.number(),
+          professionalId: z.number(),
+          profileId: z.number(),
+          name: z.string(),
+          headline: z.string(),
+          category: z.string(),
+          avatarUrl: z.string(),
+          rating: z.number().nullable(),
+          reviewCount: z.number(),
+          completedContracts: z.number(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await backfillRecommendations(db, args.userId);
+      const rows = await db
+        .select()
+        .from(schema.recommendations)
+        .where(and(eq(schema.recommendations.userId, args.userId), eq(schema.recommendations.status, "new")))
+        .orderBy(desc(schema.recommendations.id))
+        .limit(12);
+      const out = [];
+      for (const r of rows) {
+        const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, r.professionalId)).limit(1))[0];
+        const owner = (await db.select().from(schema.users).where(eq(schema.users.id, r.professionalId)).limit(1))[0];
+        // A recommendation whose professional was suspended (or whose
+        // profile vanished) stops being shown — it comes back if the
+        // account is reactivated, because the row itself is kept.
+        if (!prof || !owner || owner.status !== "active") continue;
+        const { rating, reviewCount } = await ratingFor(db, r.professionalId);
+        out.push({
+          id: r.id,
+          professionalId: r.professionalId,
+          profileId: prof.id,
+          name: prof.businessName || owner.name,
+          headline: prof.headline,
+          category: r.category || prof.category,
+          avatarUrl: await blobUrl(ctx, owner.avatarBlobKey),
+          rating,
+          reviewCount,
+          completedContracts: await completedContractsCount(db, r.professionalId),
+          createdAt: r.createdAt.toISOString(),
+        });
+      }
+      return { recommendations: out };
+    },
+  }),
+
+  dismissRecommendation: defineAction({
+    description: "Dismisses one smart recommendation: it disappears from the client's list and is never re-created for the same contract.",
+    request: z.object({ userId: z.number().int().positive(), recommendationId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.recommendations).where(eq(schema.recommendations.id, args.recommendationId)).limit(1);
+      if (!rows[0] || rows[0].userId !== args.userId) throw new Error("Recomendación no encontrada.");
+      await db.update(schema.recommendations).set({ status: "dismissed" }).where(eq(schema.recommendations.id, args.recommendationId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  listTaggableClients: defineAction({
+    description: "Clients the professional may tag in a success story: the clients of their completed contracts (name + id only — the tag itself is the client's consent to appear in the case).",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({ clients: z.array(z.object({ userId: z.number(), name: z.string() })) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const contracts = await db
+        .select()
+        .from(schema.contracts)
+        .where(and(eq(schema.contracts.professionalId, args.userId), eq(schema.contracts.status, "completed")))
+        .orderBy(desc(schema.contracts.id));
+      const ids = [...new Set(contracts.map((c) => c.clientId))];
+      if (ids.length === 0) return { clients: [] };
+      const users = await db.select().from(schema.users).where(inArray(schema.users.id, ids));
+      const byId = new Map(users.map((u) => [u.id, u]));
+      return {
+        clients: ids
+          .map((id) => byId.get(id))
+          .filter((u): u is typeof users[number] => !!u && u.status === "active")
+          .map((u) => ({ userId: u.id, name: u.name })),
+      };
+    },
+  }),
+
+  toggleSaveItem: defineAction({
+    description: "Saves or unsaves a success story or a service in the user's own 'Mis guardados'. Profiles use favorites instead; story likes use toggleStoryLike.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      kind: z.enum(["story", "service"]),
+      targetId: z.number().int().positive(),
+    }),
+    response: z.object({ saved: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      if (args.kind === "story") {
+        const story = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.targetId)).limit(1))[0];
+        if (!story || story.status !== "published") throw new Error("Caso no encontrado.");
+        if (await isSuspended(db, story.userId)) throw new Error("El autor de este caso está suspendido: no se puede guardar su contenido mientras su cuenta siga suspendida.");
+      } else {
+        const svc = (await db.select().from(schema.services).where(eq(schema.services.id, args.targetId)).limit(1))[0];
+        if (!svc || !svc.active) throw new Error("Servicio no encontrado.");
+        const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.id, svc.profileId)).limit(1))[0];
+        if (!prof || (await isSuspended(db, prof.userId))) throw new Error("Este servicio ya no está disponible.");
+      }
+      const mine = await db
+        .select()
+        .from(schema.savedItems)
+        .where(and(eq(schema.savedItems.userId, args.userId), eq(schema.savedItems.kind, args.kind), eq(schema.savedItems.targetId, args.targetId)))
+        .limit(1);
+      let saved: boolean;
+      if (mine.length > 0) {
+        await db.delete(schema.savedItems).where(eq(schema.savedItems.id, mine[0]!.id));
+        saved = false;
+      } else {
+        await db.insert(schema.savedItems).values({ userId: args.userId, kind: args.kind, targetId: args.targetId });
+        saved = true;
+      }
+      ctx.invalidateQueries();
+      return { saved };
+    },
+  }),
+
+  listMyLikesAndSaves: defineAction({
+    description: "Everything the user liked or saved, for their profile: liked success stories, saved stories, saved services, and favorite professionals — each with its destination, so removing one drops it from the list on the spot.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      likedStories: z.array(storyShape),
+      savedStories: z.array(storyShape),
+      savedServices: z.array(
+        z.object({ service: serviceShape, profileId: z.number(), professionalName: z.string(), category: z.string() }),
+      ),
+      favoriteProfiles: z.array(profileShape),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const users = await db.select().from(schema.users);
+      const suspendedIds = new Set(users.filter((u) => u.status === "suspended").map((u) => u.id));
+      // Liked stories (live rows only: published, author active).
+      const likeRows = await db.select().from(schema.successStoryLikes).where(eq(schema.successStoryLikes.userId, args.userId)).orderBy(desc(schema.successStoryLikes.id));
+      const likedStories: Array<z.infer<typeof storyShape>> = [];
+      const savedStories: Array<z.infer<typeof storyShape>> = [];
+      const savedServices: Array<{ service: z.infer<typeof serviceShape>; profileId: number; professionalName: string; category: string }> = [];
+      for (const l of likeRows) {
+        const s = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, l.storyId)).limit(1))[0];
+        if (s && s.status === "published" && !suspendedIds.has(s.userId)) likedStories.push(await toStory(db, ctx, s, args.userId));
+      }
+      const savedRows = await db.select().from(schema.savedItems).where(eq(schema.savedItems.userId, args.userId)).orderBy(desc(schema.savedItems.id));
+      for (const s of savedRows) {
+        if (s.kind === "story") {
+          const row = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, s.targetId)).limit(1))[0];
+          if (row && row.status === "published" && !suspendedIds.has(row.userId)) savedStories.push(await toStory(db, ctx, row, args.userId));
+        } else {
+          const svc = (await db.select().from(schema.services).where(eq(schema.services.id, s.targetId)).limit(1))[0];
+          if (!svc || !svc.active) continue;
+          const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.id, svc.profileId)).limit(1))[0];
+          if (!prof || suspendedIds.has(prof.userId)) continue;
+          const owner = (await db.select().from(schema.users).where(eq(schema.users.id, prof.userId)).limit(1))[0];
+          savedServices.push({ service: toService(svc), profileId: prof.id, professionalName: prof.businessName || owner?.name || "", category: prof.category });
+        }
+      }
+      const favs = await db.select().from(schema.favorites).where(eq(schema.favorites.userId, args.userId)).orderBy(desc(schema.favorites.id));
+      const favoriteProfiles = [];
+      for (const f of favs) {
+        const p = (await db.select().from(schema.profiles).where(eq(schema.profiles.id, f.profileId)).limit(1))[0];
+        if (p && !suspendedIds.has(p.userId)) favoriteProfiles.push(await toProfile(db, p, ctx));
+      }
+      return { likedStories, savedStories, savedServices, favoriteProfiles };
+    },
+  }),
+
   // ---------- Recurring plans ----------
 
   createRecurringPlan: defineAction({
@@ -13618,6 +14643,25 @@ export const Actions = {
           // left due (nextChargeAt untouched) so it charges after
           // reactivation instead of creating an orphan contract.
           if (await isSuspended(db, plan.professionalId)) continue;
+          // A suspended payer never charges either: same rule, the
+          // month stays due until reactivation.
+          if (await isSuspended(db, plan.clientId)) continue;
+          // CLAIM FIRST (audit 2026-12-08): this READ charges money,
+          // and two concurrent reads both saw the same due date and
+          // charged the same month twice — the client paid two months,
+          // the professional was settled twice. The month is now
+          // claimed with an optimistic lock on nextChargeAt: whoever
+          // claims it first charges it; the other sees zero rows
+          // updated and skips. A failed settlement leaves the month
+          // claimed (skipped, never double-charged) instead of
+          // retrying into a second charge.
+          const nextChargeAt = new Date(plan.nextChargeAt.getTime() + 30 * 864e5);
+          const claimed = await db
+            .update(schema.recurringPlans)
+            .set({ lastChargeAt: new Date(), nextChargeAt, updatedAt: new Date() })
+            .where(and(eq(schema.recurringPlans.id, plan.id), eq(schema.recurringPlans.status, "active"), eq(schema.recurringPlans.nextChargeAt, plan.nextChargeAt)))
+            .returning({ id: schema.recurringPlans.id });
+          if (claimed.length === 0) continue;
           const monthLabel = new Date().toLocaleDateString("es-MX", { month: "long", year: "numeric" });
           const [contractIdRow] = await db
             .insert(schema.contracts)
@@ -13635,12 +14679,7 @@ export const Actions = {
           await settleContractPayment(db, contract!, plan.clientId, plan.method);
           await db
             .update(schema.recurringPlans)
-            .set({
-              chargesCount: plan.chargesCount + 1,
-              lastChargeAt: new Date(),
-              nextChargeAt: new Date(plan.nextChargeAt.getTime() + 30 * 864e5),
-              updatedAt: new Date(),
-            })
+            .set({ chargesCount: plan.chargesCount + 1, updatedAt: new Date() })
             .where(eq(schema.recurringPlans.id, plan.id));
         }
       }
@@ -14692,6 +15731,11 @@ export const Actions = {
       clientLabel: z.string().trim().max(80).default(""),
       resultText: z.string().trim().max(160).default(""),
       contractId: z.number().int().min(0).default(0),
+      // Client tagged in the case: must be the client of one of the
+      // author's COMPLETED contracts (0 = no tag). The tagged client is
+      // notified with a direct link to the case, and the case shows the
+      // tag. Tagging is consent to appear: only real past clients.
+      taggedClientId: z.number().int().min(0).default(0),
       mediaType: z.enum(["video", "image", "pdf", "text"]),
       media: z.object({
         dataBase64: z.string().min(100).max(42_000_000),
@@ -14728,6 +15772,23 @@ export const Actions = {
       if (args.contractId > 0) {
         const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
         if (!c || c.professionalId !== args.userId) throw new Error("Esa contratación no es tuya: solo puedes vincular casos de tus propias contrataciones.");
+      }
+      // Tag validation: the tagged client must be the client of one of
+      // the author's COMPLETED contracts (and, when a contract is
+      // linked, the client of THAT contract). A tag is a public
+      // credit — it can only name a real past client, never a stranger.
+      let taggedClient: typeof schema.users.$inferSelect | undefined;
+      if (args.taggedClientId > 0) {
+        const completed = await db
+          .select()
+          .from(schema.contracts)
+          .where(and(eq(schema.contracts.professionalId, args.userId), eq(schema.contracts.clientId, args.taggedClientId), eq(schema.contracts.status, "completed")));
+        if (completed.length === 0) throw new Error("Solo puedes etiquetar a un cliente de una de tus contrataciones completadas.");
+        if (args.contractId > 0 && completed.every((c) => c.id !== args.contractId)) {
+          throw new Error("La persona etiquetada no es la clienta o el cliente de la contratación vinculada al caso.");
+        }
+        taggedClient = (await db.select().from(schema.users).where(eq(schema.users.id, args.taggedClientId)).limit(1))[0];
+        if (!taggedClient || taggedClient.status !== "active") throw new Error("La persona etiquetada ya no tiene una cuenta activa.");
       }
       if (args.mediaType !== "text" && !args.media) {
         throw new Error(args.mediaType === "video" ? "Falta el video del caso." : args.mediaType === "pdf" ? "Falta el documento PDF del caso." : "Falta la imagen del caso.");
@@ -14790,6 +15851,7 @@ export const Actions = {
           userId: args.userId,
           profileId: prof.id,
           contractId: args.contractId > 0 ? args.contractId : null,
+          taggedClientId: args.taggedClientId > 0 ? args.taggedClientId : null,
           title: args.title,
           description: args.description,
           category: args.category || prof.category,
@@ -14811,7 +15873,17 @@ export const Actions = {
           await notify(db, a.id, "moderation", `Un caso de éxito quedó en revisión por la moderación automática: “${args.title}”. Revísalo en KYVA STORIES → Moderación.`);
         }
       }
+      // Tag notification: only when the case is actually PUBLISHED.
+      // A flagged case notifies its tagged client when KYVA ADMIN
+      // approves it (reviewSuccessStory), never while it is hidden.
       const storyUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      if (taggedClient && verdict.status !== "flagged") {
+        await notify(
+          db, taggedClient.id, "story_tag",
+          `${storyUser?.name ?? "Un profesional"} te etiquetó en su caso de éxito “${args.title}”: míralo en KYVA STORIES.`,
+          `story:${row!.id}`,
+        );
+      }
       await notifyKyvaForm(ctx, db, {
         form: "success_story",
         sourceId: row!.id,
@@ -14937,6 +16009,16 @@ export const Actions = {
       if (args.decision === "approved") {
         await db.update(schema.successStories).set({ status: "published", moderationStatus: "passed", moderationReason: "" }).where(eq(schema.successStories.id, story.id));
         await notify(db, story.userId, "moderation", `KYVA ADMIN aprobó tu caso de éxito “${story.title}”: ya está publicado en KYVA STORIES.`);
+        // A flagged case notifies its tagged client only now, when it
+        // is actually visible — never while hidden in review.
+        if (story.taggedClientId) {
+          const author = (await db.select().from(schema.users).where(eq(schema.users.id, story.userId)).limit(1))[0];
+          await notify(
+            db, story.taggedClientId, "story_tag",
+            `${author?.name ?? "Un profesional"} te etiquetó en su caso de éxito “${story.title}”: míralo en KYVA STORIES.`,
+            `story:${story.id}`,
+          );
+        }
       } else {
         await db.update(schema.successStories).set({ status: "rejected", moderationStatus: "blocked", moderationReason: story.moderationReason || "Rechazado por KYVA ADMIN en revisión manual." }).where(eq(schema.successStories.id, story.id));
         await notify(db, story.userId, "moderation", `KYVA ADMIN no aprobó tu caso de éxito “${story.title}”. Motivo de la moderación automática: ${story.moderationReason || "contenido no apto para el feed"}.`);

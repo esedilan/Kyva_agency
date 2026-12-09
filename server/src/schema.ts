@@ -79,6 +79,12 @@ export const users = sqliteTable("users", {
     .default("es"),
   // Profile photo uploaded by the user (owned blob; empty = monogram avatar).
   avatarBlobKey: text("avatar_blob_key").notNull().default(""),
+  // KYVA CONNECT presence: last time the account was seen active (the
+  // client heartbeats while signed in; sign-in stamps it too). Online =
+  // seen in the last 120 s; otherwise the chat shows the last-seen time,
+  // or "Ausente" when never seen. Never faked: no green dot without a
+  // recent heartbeat.
+  lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }),
   // KYVA WALLET client balance in MXN: credited from deposits net of the
   // 2% deposit fee. Informational ledger balance in test mode.
   walletBalanceMxn: integer("wallet_balance_mxn").notNull().default(0),
@@ -575,6 +581,9 @@ export const notifications = sqliteTable("notifications", {
     .references(() => users.id),
   kind: text("kind").notNull(),
   text: text("text").notNull(),
+  // Compact route token the notification links to ("story:12",
+  // "professional:5", "chat:3", "explore:"). Empty = no destination.
+  link: text("link").notNull().default(""),
   read: integer("read", { mode: "boolean" }).notNull().default(false),
   createdAt: ts("created_at"),
 });
@@ -1026,6 +1035,77 @@ export const successStories = sqliteTable("success_stories", {
     .notNull()
     .default(false),
   viewsCount: integer("views_count").notNull().default(0),
+  // Client tagged in this case: the client of one of the author's
+  // completed contracts (enforced server-side on publish). The tagged
+  // client is notified with a direct link to the case, and the case
+  // shows who was tagged. Null = no client tagged.
+  taggedClientId: integer("tagged_client_id").references(() => users.id),
+  createdAt: ts("created_at"),
+});
+
+// ---------- Smart recommendations ("Te puede interesar") ----------
+// One live row per (client, professional) pair, born when a contract of
+// the client completes: other active professionals in the same category
+// as that contract. The client dismisses them; a dismissed pair is never
+// re-created for the same contract, and a new completion can surface a
+// new professional. Never invented: every row traces to a real completed
+// contract (contractId) and a real active profile.
+export const recommendations = sqliteTable("recommendations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  professionalId: integer("professional_id")
+    .notNull()
+    .references(() => users.id),
+  category: text("category").notNull().default(""),
+  contractId: integer("contract_id").references(() => contracts.id),
+  status: text("status", { enum: ["new", "dismissed"] })
+    .notNull()
+    .default("new"),
+  createdAt: ts("created_at"),
+});
+
+// ---------- Refund requests (super-admin decision only) ----------
+// One row per refund request, born PENDING and never auto-resolved:
+// the client requests it (or a dispute resolution routes one), Dilan
+// gets an email with the full case, and ONLY the super admin decides
+// (approve = 100% back to the client, both sides reversed; reject =
+// the contract resumes exactly). The decision, its note and its author
+// live here and in the audit log; the client and the professional see
+// the real status, never a promise before the decision.
+export const refundRequests = sqliteTable("refund_requests", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  contractId: integer("contract_id")
+    .notNull()
+    .references(() => contracts.id),
+  requestedBy: integer("requested_by")
+    .notNull()
+    .references(() => users.id),
+  reason: text("reason").notNull().default(""),
+  evidence: text("evidence").notNull().default(""),
+  status: text("status", { enum: ["pending", "approved", "rejected"] })
+    .notNull()
+    .default("pending"),
+  decisionNote: text("decision_note").notNull().default(""),
+  decidedBy: integer("decided_by").references(() => users.id),
+  decidedAt: integer("decided_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- Saved items (likes & guardados) ----------
+// What a user saved to revisit later: a success story ("story") or a
+// service ("service"). Profiles keep the existing favorites table;
+// story likes keep living in success_story_likes. One row per
+// (user, kind, target) — saving twice is a no-op, unsaving deletes.
+export const savedItems = sqliteTable("saved_items", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  kind: text("kind", { enum: ["story", "service"] }).notNull(),
+  targetId: integer("target_id").notNull(),
   createdAt: ts("created_at"),
 });
 

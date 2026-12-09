@@ -162,7 +162,15 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0038_chat_message_chat_management.sql",
     "sha256": "d2d7452cbdfa1b1afdc88ef47d8478791bdabc234f62d50c64ce69b143965cbf"
+  },
+  {
+    "name": "0039_alerts_recommendations_presence_saves.sql",
+    "sha256": "55cf2db755f6686ce50a190a9182fb8b9ba6a23ffb993d54090c41ab4b11228f"
+  },
+  {
+    "name": "0040_refund_requests_super_admin.sql",
+    "sha256": "d28c25efbad6c6b110d2a442b6d27120ec276345729d20d51b09250e08e1a223"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 38;
+export const EXPECTED_MIGRATION_COUNT: number = 40;

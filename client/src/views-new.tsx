@@ -168,7 +168,47 @@ export function AiMatch({ shell }: { shell: Shell }) {
         </div>
       )}
 
-      {parsed && (
+      {match.data && match.data.kind === "answer" && match.data.answer && (
+        <div className="glass kyva-rise mt-6 rounded-[26px] p-6" role="status">
+          <p className="inline-flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-wide text-[var(--accent)]">
+            <Sparkles size={14} aria-hidden="true" /> {t("aimatch.answerKicker")}
+          </p>
+          <h2 className="mt-2 text-xl font-extrabold text-[var(--text)]">{match.data.answer.title}</h2>
+          <p className="mt-2 text-[15px] leading-relaxed text-[var(--dim)]">{match.data.answer.body}</p>
+          <div className="mt-5 flex flex-wrap gap-2.5">
+            {match.data.answer.links.includes("contact") && (
+              <button type="button" onClick={() => shell.go({ name: "contact" })} className="rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-95">
+                {t("aimatch.goContact")}
+              </button>
+            )}
+            {match.data.answer.links.includes("help") && (
+              <button type="button" onClick={() => shell.go({ name: "help" })} className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-extrabold text-[var(--text)] transition active:scale-95">
+                {t("aimatch.goHelp")}
+              </button>
+            )}
+            <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-full bg-[var(--navy)] px-5 py-3 text-sm font-extrabold text-white transition active:scale-95">
+              {t("aimatch.goExplore")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {match.data && match.data.kind === "contact" && match.data.answer && (
+        <div className="glass kyva-rise mt-6 rounded-[26px] p-6 text-center" role="status">
+          <h2 className="text-xl font-extrabold text-[var(--text)]">{match.data.answer.title}</h2>
+          <p className="mx-auto mt-2 max-w-lg text-[15px] leading-relaxed text-[var(--dim)]">{match.data.answer.body}</p>
+          <div className="mt-5 flex flex-wrap justify-center gap-2.5">
+            <button type="button" onClick={() => shell.go({ name: "contact" })} className="inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-95">
+              {t("aimatch.goContact")} <ArrowRight size={15} aria-hidden="true" />
+            </button>
+            <button type="button" onClick={() => shell.go({ name: "help" })} className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-extrabold text-[var(--text)] transition active:scale-95">
+              {t("aimatch.goHelp")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {parsed && match.data?.kind === "match" && (
         <section aria-labelledby="aimatch-parsed" className="kyva-rise mt-6">
           <h2 id="aimatch-parsed" className="text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("aimatch.parsedTitle")}</h2>
           <dl className="mt-2.5 flex flex-wrap gap-2">
@@ -182,16 +222,58 @@ export function AiMatch({ shell }: { shell: Shell }) {
         </section>
       )}
 
-      {match.data && match.data.matches.length === 0 && (
-        <div className="glass kyva-rise mt-6 rounded-[26px] p-6 text-center">
-          <p className="text-sm font-semibold leading-relaxed text-[var(--dim)]">{t("aimatch.noMatches")}</p>
-          <button type="button" onClick={() => shell.go({ name: "publish" })} className="mt-4 rounded-full bg-[var(--navy)] px-5 py-3 text-sm font-extrabold text-white">
-            {t("hero.publish")}
-          </button>
+      {match.data && match.data.kind === "match" && match.data.matches.length === 0 && (
+        <div className="glass kyva-rise mt-6 rounded-[26px] p-6" role="status">
+          {/* No-results rule: say it plainly, echo what was searched,
+              say what to try, and show real alternatives ONLY as
+              suggestions — never as if they were the search results. */}
+          <p className="text-center text-lg font-extrabold text-[var(--text)]">{t("aimatch.noMatchTitle")}</p>
+          <p className="mx-auto mt-1.5 max-w-lg text-center text-sm leading-relaxed text-[var(--dim)]">
+            {t("aimatch.noMatchBody")}
+            {parsed?.category && <> {t("aimatch.searchedFor")} {parsed.category}{parsed.location ? ` · ${parsed.location}` : ""}.</>}
+          </p>
+          <p className="mx-auto mt-4 max-w-lg text-sm font-bold text-[var(--text)]">{t("explore.tryThis")}</p>
+          <ul className="mx-auto mt-1.5 max-w-lg list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--dim)]">
+            <li>{t("explore.tryWords")}</li>
+            <li>{t("explore.tryBroader")}</li>
+            <li>{t("explore.tryDropFilters")}</li>
+            <li>{t("explore.trySimilar")}</li>
+          </ul>
+          <div className="mt-5 flex flex-wrap justify-center gap-2.5">
+            <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-full bg-[var(--navy)] px-5 py-3 text-sm font-extrabold text-white">
+              {t("hero.publish")}
+            </button>
+            <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-extrabold text-[var(--text)]">
+              {t("aimatch.goExplore")}
+            </button>
+            <button type="button" onClick={() => shell.go({ name: "contact" })} className="rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-extrabold text-white">
+              {t("aimatch.goContact")}
+            </button>
+          </div>
+          {(match.data.suggestions?.length ?? 0) > 0 && (
+            <div className="mt-7 border-t border-[var(--border)] pt-5">
+              <p className="text-sm font-extrabold text-[var(--text)]">{t("explore.suggestionsTitle")}</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">{t("explore.suggestionsNote")}</p>
+              <ul className="mt-3 space-y-3">
+                {match.data.suggestions!.map((p) => (
+                  <li key={p.id} className="flex flex-wrap items-center gap-3 rounded-[20px] border border-[var(--border)] bg-[var(--surface)] p-4">
+                    <Avatar name={p.businessName || p.ownerName} size={44} src={p.avatarUrl} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-extrabold text-[var(--text)]">{p.businessName || p.ownerName} <Chip tone="blue">{p.category}</Chip></p>
+                      <p className="mt-0.5 line-clamp-1 text-sm text-[var(--dim)]">{p.headline}</p>
+                    </div>
+                    <button type="button" onClick={() => shell.go({ name: "professional", profileId: p.id })} className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-95">
+                      {t("aimatch.viewProfile")} <ArrowRight size={15} aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
 
-      {match.data && match.data.matches.length > 0 && (
+      {match.data && match.data.kind === "match" && match.data.matches.length > 0 && (
         <ul className="mt-6 space-y-4">
           {match.data.matches.map((p, i) => (
             <li key={p.id} className="glass lift kyva-rise rounded-[26px] p-5" style={{ animationDelay: `${i * 70}ms` }}>

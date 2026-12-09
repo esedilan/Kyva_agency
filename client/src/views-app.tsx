@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, Archive, BadgeCheck, Barcode, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, ChevronDown, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Eye, EyeOff, FileCheck2,
+ArrowLeft, ArrowLeftRight, ArrowRight, Archive, BadgeCheck, Barcode, Bell, Bookmark, Briefcase, CalendarClock, Camera, Check, CheckCircle2, ChevronDown, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Eye, EyeOff, FileCheck2,
 GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MapPin, MessageCircle, Mic, MoreHorizontal, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
@@ -1519,6 +1519,10 @@ export function Contracts({ shell }: { shell: Shell }) {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [notice, setNotice] = useState("");
   const [review, setReview] = useState({ quality: 5, communication: 5, professionalism: 5, punctuality: 5, comment: "" });
+  // Refund request form: the reason travels to Dilan with the full case.
+  const [showRefundForm, setShowRefundForm] = useState(false);
+  const [refundReason, setRefundReason] = useState("");
+  const [refundEvidence, setRefundEvidence] = useState("");
   // Fotos que el cliente adjunta a su reseña (máx. 3): la evidencia
   // visual de lo que recibió, visible en el perfil del profesional.
   const [reviewImages, setReviewImages] = useState<Array<{ dataBase64: string; mimeType: string; preview: string }>>([]);
@@ -1536,9 +1540,9 @@ export function Contracts({ shell }: { shell: Shell }) {
   };
 
   const act = useMutation({
-    mutationFn: async (args: { contractId: number; action: "start" | "deliver" | "complete" | "cancel" | "refund" | "dispute" }) =>
-      await api.updateContractStatus({ contractId: args.contractId, userId, action: args.action }),
-    onSuccess: () => { setNotice("Estado actualizado. Avisamos a la otra parte."); qc.invalidateQueries({ queryKey: ["contracts", userId] }); },
+    mutationFn: async (args: { contractId: number; action: "start" | "deliver" | "complete" | "cancel" | "refund" | "dispute"; reason?: string; evidence?: string }) =>
+      await api.updateContractStatus({ contractId: args.contractId, userId, action: args.action, reason: args.reason ?? "", evidence: args.evidence ?? "" }),
+    onSuccess: (_r, vars) => { setNotice(vars.action === "refund" ? "Solicitud de reembolso enviada: quedó en revisión por el súper admin de KYVA. Dilan se pondrá en contacto con el proveedor y te avisaremos en cuanto se decida." : "Estado actualizado. Avisamos a la otra parte."); qc.invalidateQueries({ queryKey: ["contracts", userId] }); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar."),
   });
   const release = useMutation({
@@ -1675,15 +1679,21 @@ export function Contracts({ shell }: { shell: Shell }) {
               </div>
             )}
             {selected.status === "refund_requested" && (
-              <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[var(--amber)]" role="status">
-                <RotateCcw size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
-                Reembolso en revisión por KYVA ADMIN. Si se aprueba, el cliente recibe el 100% del importe de vuelta y KYVA devuelve también su comisión del 5%, porque la comisión solo se conserva en contrataciones completadas. Ambas partes serán notificadas con el desglose.
-              </p>
+              <div className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3" role="status">
+                <p className="flex items-start gap-2 text-sm font-semibold leading-relaxed text-[var(--amber)]">
+                  <RotateCcw size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Reembolso en revisión por el súper admin de KYVA (Dilan, el CEO). Él se pondrá en contacto con el proveedor y decidirá si aplica: si se aprueba, el cliente recibe el 100% de lo que pagó y KYVA devuelve también su comisión del 5%; si no aplica, la contratación sigue su curso y no se mueve dinero.
+                    {selected.refundReason && <> Motivo: “{selected.refundReason}”.</>}
+                  </span>
+                </p>
+              </div>
             )}
             {selected.status === "refunded" && (
               <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[#14704f]" role="status">
                 <BadgeCheck size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
-                Reembolso completado (entorno de pruebas): se devolvió el 100% del importe al cliente, se revirtió el 95% del profesional y KYVA devolvió su comisión del 5%. El comprobante conserva la referencia original del pago.
+                Reembolso completado (entorno de pruebas): se devolvió el 100% de lo que pagó el cliente, se revirtió el 95% del profesional y KYVA devolvió su comisión del 5%. El comprobante conserva la referencia original del pago.
+                {selected.refundDecisionNote && <> Motivo registrado: {selected.refundDecisionNote}</>}
               </p>
             )}
             {selected.scope && (
@@ -1736,12 +1746,37 @@ export function Contracts({ shell }: { shell: Shell }) {
                 <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "cancel" })} className="rounded-xl px-3 py-2.5 text-sm font-semibold text-[var(--red)]">Cancelar</button>
               )}
               {selected.role === "client" && ["paid", "in_progress", "delivered"].includes(selected.status) && (
-                <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "refund" })} className="rounded-xl px-3 py-2.5 text-sm font-semibold text-[var(--amber)]">Solicitar reembolso</button>
+                <button type="button" onClick={() => setShowRefundForm(!showRefundForm)} className="rounded-xl px-3 py-2.5 text-sm font-semibold text-[var(--amber)]" aria-expanded={showRefundForm}>Solicitar reembolso</button>
               )}
-              {["paid", "in_progress", "delivered", "completed"].includes(selected.status) && (
+              {[ "paid", "in_progress", "delivered", "completed"].includes(selected.status) && (
                 <button type="button" disabled={act.isPending} onClick={() => act.mutate({ contractId: selected.id, action: "dispute" })} className="rounded-xl px-3 py-2.5 text-sm font-semibold text-[var(--red)]">Abrir disputa</button>
               )}
             </div>
+            {/* Refund request: the reason goes to Dilan with the full
+                case, and the request stays pending until the super admin
+                decides. Nothing is promised before that decision. */}
+            {showRefundForm && selected.role === "client" && ["paid", "in_progress", "delivered"].includes(selected.status) && (
+              <form
+                className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (refundReason.trim().length < 10) { setNotice("Cuéntanos el motivo del reembolso en al menos 10 caracteres."); return; }
+                  act.mutate({ contractId: selected.id, action: "refund", reason: refundReason.trim(), evidence: refundEvidence.trim() });
+                  setShowRefundForm(false); setRefundReason(""); setRefundEvidence("");
+                }}
+              >
+                <h3 className="font-extrabold text-[var(--text)]">Solicitar reembolso</h3>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">Tu solicitud queda en revisión por el súper admin de KYVA (Dilan, el CEO): él se pondrá en contacto con el proveedor y decidirá si aplica. Mientras tanto no se mueve dinero y no se promete nada.</p>
+                <label htmlFor="refund-reason" className="mt-3 block text-sm font-bold text-[var(--text)]">Motivo del reembolso</label>
+                <textarea id="refund-reason" {...FIELDS.updateContractStatus.reason} value={refundReason} onChange={(e) => setRefundReason(e.target.value)} rows={3} placeholder="Qué salió mal y por qué pides el reembolso…" className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+                <label htmlFor="refund-evidence" className="mt-3 block text-sm font-bold text-[var(--text)]">Evidencia (opcional)</label>
+                <input id="refund-evidence" {...FIELDS.updateContractStatus.evidence} value={refundEvidence} onChange={(e) => setRefundEvidence(e.target.value)} placeholder="Enlace o descripción de la evidencia…" className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" />
+                <div className="mt-3 flex gap-2">
+                  <button type="submit" disabled={act.isPending} className="rounded-xl bg-[var(--amber)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">Enviar solicitud</button>
+                  <button type="button" onClick={() => setShowRefundForm(false)} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Cancelar</button>
+                </div>
+              </form>
+            )}
 
             <WorkspacePanel contractId={selected.id} userId={userId} role={selected.role === "client" ? "client" : "professional"} />
 
@@ -2056,6 +2091,18 @@ function VoiceBubble({
       </div>
     </div>
   );
+}
+
+/** Real presence label: online (seen in the last 120 s), last-seen time,
+ * or "Ausente" when never seen. The server computes it from the
+ * heartbeat timestamp (lastSeenAt), never from a static dot. */
+function presenceLabel(online: boolean, lastSeenAt: string | null): string {
+  if (online) return t("presence.online");
+  if (!lastSeenAt) return t("presence.away");
+  const d = new Date(lastSeenAt);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${t("presence.lastSeen")} ${hh}:${mm}`;
 }
 
 export function Chat({ shell, conversationId }: { shell: Shell; conversationId?: number }) {
@@ -2892,6 +2939,11 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
               <span className="flex min-w-0 items-center gap-1.5 truncate text-sm font-extrabold text-[var(--text)]"><span className="truncate">{c.otherName}</span>{c.otherSuspended && <span className="shrink-0 rounded-full bg-[var(--red-soft)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--red)]">{t("chat.suspendedChip")}</span>}</span>
               <span className="shrink-0 text-[10px] font-semibold text-[var(--faint)]">{new Date(c.lastAt).toLocaleDateString("es-MX", { day: "numeric", month: "short" })}</span>
             </span>
+            {/* Real presence, refreshed with the inbox every 3 s. */}
+            <span className={`mt-0.5 flex items-center gap-1.5 text-[11px] font-semibold ${c.otherOnline ? "text-[#1d9e6c]" : "text-[var(--faint)]"}`}>
+              <span className={`h-1.5 w-1.5 rounded-full ${c.otherOnline ? "bg-[#3ddc97] animate-pulse" : "bg-[var(--faint)]"}`} aria-hidden="true" />
+              {presenceLabel(c.otherOnline, c.otherLastSeenAt)}
+            </span>
             <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>
               {c.lastDeletedForAll ? (
                 <span className="inline-flex items-center gap-1"><Trash2 size={11} aria-hidden="true" /> {t("chat.deletedMessage")}</span>
@@ -2988,10 +3040,19 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                 <p className="truncate text-[15px] font-extrabold leading-tight">{thread.data?.otherName ?? activeConv?.otherName ?? "Conversación"}</p>
                 <p className="flex items-center gap-1.5 text-[11px] font-semibold text-white/75">
                   <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#3ddc97] opacity-75" />
-                    <span className="relative inline-flex h-2 w-2 rounded-full bg-[#3ddc97]" />
+                    {thread.data?.otherOnline ? (
+                      <>
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#3ddc97] opacity-75" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-[#3ddc97]" />
+                      </>
+                    ) : (
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-white/40" />
+                    )}
                   </span>
-                  {thread.data?.contractId ? "Conversación de una contratación" : "KYVA CONNECT"} · En vivo
+                  {/* Real presence from the server (heartbeat, 120 s):
+                      En línea / Últ. vez HH:MM / Ausente — never a
+                      static "En vivo" dot. */}
+                  {thread.data ? presenceLabel(thread.data.otherOnline, thread.data.otherLastSeenAt) : "KYVA CONNECT"}
                 </p>
                 <p className="mt-0.5 flex items-center gap-1 text-[11px] font-bold text-[#9fe8c9]">
                   <Lock size={11} aria-hidden="true" /> {t("chat.e2ee")}
@@ -4807,9 +4868,27 @@ export function Accounting({ shell }: { shell: Shell }) {
 
 // ---------------- Favorites / Notifications ----------------
 
+// Parses a notification link token (story:12, professional:5, chat:3,
+// explore:) into the in-app route. Unknown tokens fall back to the
+// notifications list itself — never a dead end.
+function goNotificationLink(shell: Shell, link: string) {
+  const [kind, id] = link.split(":");
+  const num = Number(id ?? 0);
+  if (kind === "story" && num > 0) shell.go({ name: "story", storyId: num });
+  else if (kind === "professional" && num > 0) shell.go({ name: "professional", profileId: num });
+  else if (kind === "chat" && num > 0) shell.go({ name: "chat", conversationId: num });
+  else if (kind === "explore") shell.go({ name: "explore" });
+  else shell.go({ name: "notifications" });
+}
+
 export function Favorites({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
+  const qc = useQueryClient();
   const favs = useQuery({ queryKey: ["favorites", userId], queryFn: () => api.listFavorites({ userId }) });
+  const remove = useMutation({
+    mutationFn: async (profileId: number) => await api.toggleFavorite({ userId, profileId }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["favorites", userId] }),
+  });
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
       <PageTitle title="Favoritos" sub="Profesionales que guardaste para contratarlos cuando los necesites." />
@@ -4817,6 +4896,23 @@ export function Favorites({ shell }: { shell: Shell }) {
         <p className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-sm font-semibold text-[var(--amber)]" role="status">
           {favs.data.hiddenCount} {t("fav.hiddenNote")}
         </p>
+      )}
+      {/* Suspended favorites stay visible as "under review" rows — never
+          silently vanished — with a remove option. */}
+      {(favs.data?.underReview?.length ?? 0) > 0 && (
+        <ul className="mt-4 space-y-2">
+          {favs.data!.underReview.map((u) => (
+            <li key={u.profileId} className="flex items-center justify-between gap-3 rounded-[var(--radius)] border border-[var(--amber)]/50 bg-[var(--amber-soft)] px-4 py-3">
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-extrabold text-[var(--text)]">{u.name}</span>
+                <span className="block text-xs leading-relaxed text-[var(--dim)]">{t("fav.underReview")}</span>
+              </span>
+              <button type="button" disabled={remove.isPending} onClick={() => remove.mutate(u.profileId)} className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold text-[var(--dim)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]">
+                {t("common.remove")}
+              </button>
+            </li>
+          ))}
+        </ul>
       )}
       {favs.data && favs.data.professionals.length === 0 && (
         <div className="mt-6"><EmptyState title="Sin favoritos todavía" body="Toca «Guardar favorito» en cualquier perfil profesional y aparecerá aquí.">
@@ -4879,6 +4975,18 @@ export function Notifications({ shell }: { shell: Shell }) {
               <span className="block text-sm font-semibold leading-relaxed text-[var(--text)]">{n.text}</span>
               <span className="mt-0.5 block text-xs text-[var(--faint)]">{fmtDateTime(n.createdAt)}</span>
             </span>
+            {/* "Ver" takes the user straight to what the notification is
+                about: the link is a compact route token (story:12,
+                professional:5, chat:3, explore:) parsed here. */}
+            {n.link && (
+              <button
+                type="button"
+                onClick={() => goNotificationLink(shell, n.link)}
+                className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-extrabold text-white transition active:scale-95"
+              >
+                Ver
+              </button>
+            )}
             {!n.read && <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--accent)]" aria-label="No leída" />}
           </li>
         ))}
@@ -6557,6 +6665,72 @@ export function IdentityVerificationSection({ userId }: { userId: number }) {
   );
 }
 
+// ---------------- Mis likes y guardados ----------------
+// Liked stories, saved stories, saved services and favorite profiles,
+// each with a link to its destination and a remove button that takes
+// it out of the list instantly (the query refetches on success).
+function LikesAndSavesSection({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const qc = useQueryClient();
+  const data = useQuery({ queryKey: ["likesAndSaves", userId], queryFn: () => api.listMyLikesAndSaves({ userId }) });
+  const inv = () => qc.invalidateQueries({ queryKey: ["likesAndSaves", userId] });
+  const unlike = useMutation({ mutationFn: async (storyId: number) => await api.toggleStoryLike({ userId, storyId }), onSuccess: inv });
+  const unsave = useMutation({ mutationFn: async (args: { kind: "story" | "service"; targetId: number }) => await api.toggleSaveItem({ userId, kind: args.kind, targetId: args.targetId }), onSuccess: inv });
+  const unfav = useMutation({ mutationFn: async (profileId: number) => await api.toggleFavorite({ userId, profileId }), onSuccess: inv });
+  const d = data.data;
+  const total = (d?.likedStories.length ?? 0) + (d?.savedStories.length ?? 0) + (d?.savedServices.length ?? 0) + (d?.favoriteProfiles.length ?? 0);
+  return (
+    <section aria-labelledby="likes-h" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+      <h2 id="likes-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+        <Heart size={18} className="text-[var(--red)]" aria-hidden="true" /> {t("likes.title")}
+      </h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">{t("likes.body")}</p>
+      {data.isPending && <p className="mt-4 text-sm text-[var(--dim)]">{t("common.loading")}</p>}
+      {d && total === 0 && <p className="mt-4 text-sm text-[var(--dim)]" role="status">{t("likes.empty")}</p>}
+      {d && total > 0 && (
+        <ul className="mt-4 space-y-2">
+          {d.likedStories.map((s) => (
+            <li key={`like-${s.id}`} className="flex items-center justify-between gap-3 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5">
+              <button type="button" onClick={() => shell.go({ name: "story", storyId: s.id })} className="min-w-0 flex-1 text-left">
+                <span className="block truncate text-sm font-bold text-[var(--text)]"><Heart size={13} className="mr-1 inline fill-[var(--red)] text-[var(--red)]" aria-hidden="true" />{s.title}</span>
+                <span className="block truncate text-xs text-[var(--dim)]">{s.category} · {s.providerName}</span>
+              </button>
+              <button type="button" disabled={unlike.isPending} onClick={() => unlike.mutate(s.id)} className="shrink-0 rounded-full px-2.5 py-1.5 text-xs font-bold text-[var(--dim)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]">{t("common.remove")}</button>
+            </li>
+          ))}
+          {d.savedStories.map((s) => (
+            <li key={`save-story-${s.id}`} className="flex items-center justify-between gap-3 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5">
+              <button type="button" onClick={() => shell.go({ name: "story", storyId: s.id })} className="min-w-0 flex-1 text-left">
+                <span className="block truncate text-sm font-bold text-[var(--text)]"><Bookmark size={13} className="mr-1 inline text-[var(--accent)]" aria-hidden="true" />{s.title}</span>
+                <span className="block truncate text-xs text-[var(--dim)]">{s.category} · {s.providerName}</span>
+              </button>
+              <button type="button" disabled={unsave.isPending} onClick={() => unsave.mutate({ kind: "story", targetId: s.id })} className="shrink-0 rounded-full px-2.5 py-1.5 text-xs font-bold text-[var(--dim)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]">{t("common.remove")}</button>
+            </li>
+          ))}
+          {d.savedServices.map((s) => (
+            <li key={`save-svc-${s.service.id}`} className="flex items-center justify-between gap-3 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5">
+              <button type="button" onClick={() => shell.go({ name: "professional", profileId: s.profileId })} className="min-w-0 flex-1 text-left">
+                <span className="block truncate text-sm font-bold text-[var(--text)]"><Bookmark size={13} className="mr-1 inline text-[var(--accent)]" aria-hidden="true" />{s.service.title}</span>
+                <span className="block truncate text-xs text-[var(--dim)]">{s.category} · {s.professionalName} · {money(s.service.price)}</span>
+              </button>
+              <button type="button" disabled={unsave.isPending} onClick={() => unsave.mutate({ kind: "service", targetId: s.service.id })} className="shrink-0 rounded-full px-2.5 py-1.5 text-xs font-bold text-[var(--dim)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]">{t("common.remove")}</button>
+            </li>
+          ))}
+          {d.favoriteProfiles.map((p) => (
+            <li key={`fav-${p.id}`} className="flex items-center justify-between gap-3 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5">
+              <button type="button" onClick={() => shell.go({ name: "professional", profileId: p.id })} className="min-w-0 flex-1 text-left">
+                <span className="block truncate text-sm font-bold text-[var(--text)]"><Heart size={13} className="mr-1 inline fill-[var(--red)] text-[var(--red)]" aria-hidden="true" />{p.businessName || p.ownerName}</span>
+                <span className="block truncate text-xs text-[var(--dim)]">{p.category} · {p.headline}</span>
+              </button>
+              <button type="button" disabled={unfav.isPending} onClick={() => unfav.mutate(p.id)} className="shrink-0 rounded-full px-2.5 py-1.5 text-xs font-bold text-[var(--dim)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]">{t("common.remove")}</button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export function Account({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
   const qc = useQueryClient();
@@ -6631,6 +6805,8 @@ export function Account({ shell }: { shell: Shell }) {
       </section>
 
       <AppInstallCard userId={userId} />
+
+      <LikesAndSavesSection shell={shell} />
 
       <section aria-labelledby="changepw-h" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
         <h2 id="changepw-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
@@ -8278,11 +8454,20 @@ export function Admin({ shell }: { shell: Shell }) {
                 {r.paymentReference ? ` · Pago ${r.paymentReference}` : ""}
                 {r.fromStatus ? ` · Estado previo: ${r.fromStatus === "paid" ? "Pagado" : r.fromStatus === "in_progress" ? "En curso" : r.fromStatus === "delivered" ? "Entregado" : r.fromStatus}` : ""}
               </p>
+              {r.reason && <p className="mt-1.5 text-sm text-[var(--dim)]"><span className="font-semibold text-[var(--text)]">Motivo:</span> {r.reason}</p>}
+              {r.evidence && <p className="mt-0.5 text-xs text-[var(--faint)]">Evidencia: {r.evidence}</p>}
               <dl className="mt-2.5 grid gap-2 text-sm sm:grid-cols-3">
-                <div className="rounded-lg bg-[var(--surface-2)] px-3 py-2"><dt className="text-[11px] font-bold text-[var(--faint)]">Se devuelve al cliente (100%)</dt><dd className="mt-0.5 font-extrabold text-[var(--text)]">{money(r.amount)}</dd></div>
+                <div className="rounded-lg bg-[var(--surface-2)] px-3 py-2"><dt className="text-[11px] font-bold text-[var(--faint)]">Se devuelve al cliente (100% de lo pagado)</dt><dd className="mt-0.5 font-extrabold text-[var(--text)]">{money(r.refundableAmount)}{r.referralDiscountMxn > 0 ? ` (cargo ${money(r.amount)} − descuento de referido ${money(r.referralDiscountMxn)} cubierto por KYVA)` : ""}</dd></div>
                 <div className="rounded-lg bg-[var(--surface-2)] px-3 py-2"><dt className="text-[11px] font-bold text-[var(--faint)]">Se revierte al profesional (95%)</dt><dd className="mt-0.5 font-extrabold text-[var(--text)]">{money(r.proNetMxn)}</dd></div>
                 <div className="rounded-lg bg-[var(--surface-2)] px-3 py-2"><dt className="text-[11px] font-bold text-[var(--faint)]">KYVA devuelve su comisión (5%)</dt><dd className="mt-0.5 font-extrabold text-[var(--text)]">{money(r.commissionMxn)}</dd></div>
               </dl>
+              {/* Only the super admin (the CEO) decides refunds: normal
+                  admins see the case but no decision buttons. */}
+              {!shell.user?.isSuperAdmin ? (
+                <p className="mt-3 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[var(--amber)]" role="status">
+                  Solo el súper admin (Dilan, el CEO) puede aprobar o rechazar un reembolso. La decisión se toma desde /ddadmin o desde esta cola con una cuenta de súper admin.
+                </p>
+              ) : (
               <form
                 className="mt-3 flex flex-wrap gap-2"
                 onSubmit={(e) => {
@@ -8308,6 +8493,7 @@ export function Admin({ shell }: { shell: Shell }) {
                   No procede
                 </button>
               </form>
+              )}
             </li>
           ))}
         </ul>
