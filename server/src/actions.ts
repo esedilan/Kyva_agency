@@ -1212,11 +1212,13 @@ function presenceOf(u: { lastSeenAt: Date | null }): { online: boolean; lastSeen
 
 // ---------- Smart recommendations ("Te puede interesar") ----------
 // When a contract completes, the client gets OTHER professionals in the
-// same category as that contract: same topic, different advisor. One
-// live row per (client, professional) pair; a dismissed pair is never
-// re-created for the same contract. The client is notified once per
-// professional (kind "recommendation", link to the profile).
-async function maybeCreateRecommendations(db: Db, contract: typeof schema.contracts.$inferSelect): Promise<void> {
+// same category as that contract: same topic, different advisor. AT
+// MOST 3 rows per contract, counting rows in ANY status (a dismissed
+// pair counts against the cap: dismissing must never resurrect new
+// ones). The client is notified once per professional (kind
+// "recommendation", link to the profile) — only on creation at
+// completion; the lazy backfill never notifies.
+async function maybeCreateRecommendations(db: Db, contract: typeof schema.contracts.$inferSelect, opts?: { notify?: boolean }): Promise<void> {
   const clientId = contract.clientId;
   const proId = contract.professionalId;
   // The contract's category: its service's profile category first,
@@ -1243,11 +1245,16 @@ async function maybeCreateRecommendations(db: Db, contract: typeof schema.contra
   const existing = await db.select().from(schema.recommendations).where(eq(schema.recommendations.userId, clientId));
   const existingPairs = new Set(existing.map((r) => `${r.professionalId}:${r.contractId ?? 0}`));
   const existingLive = new Set(existing.filter((r) => r.status === "new").map((r) => r.professionalId));
+  // HARD cap per contract (QA G-1): the old `created >= 3` cap was per
+  // INVOCATION, so every backfill created 3 more. Rows this contract
+  // already produced — live or dismissed — count, and at 3 we stop.
+  const existingForContract = existing.filter((r) => r.contractId === contract.id).length;
+  if (existingForContract >= 3) return;
   const users = await db.select().from(schema.users).where(inArray(schema.users.id, candidates.map((p) => p.userId)));
   const activeIds = new Set(users.filter((u) => u.status === "active").map((u) => u.id));
   let created = 0;
   for (const p of candidates) {
-    if (created >= 3) break;
+    if (existingForContract + created >= 3) break;
     if (p.userId === proId || knownProIds.has(p.userId)) continue;
     if (!activeIds.has(p.userId)) continue;
     if (existingLive.has(p.userId)) continue;
@@ -1256,6 +1263,7 @@ async function maybeCreateRecommendations(db: Db, contract: typeof schema.contra
       userId: clientId, professionalId: p.userId, category, contractId: contract.id, status: "new",
     });
     created++;
+    if (opts?.notify === false) continue;
     const owner = users.find((u) => u.id === p.userId);
     await notify(
       db, clientId, "recommendation",
@@ -1268,7 +1276,9 @@ async function maybeCreateRecommendations(db: Db, contract: typeof schema.contra
 // Lazy backfill: clients whose contracts completed BEFORE
 // recommendations existed still deserve them. Runs inside
 // listRecommendations; reuses the same pair/dismissal rules, so it can
-// never duplicate or resurrect a dismissed row.
+// never duplicate or resurrect a dismissed row — and it NEVER notifies:
+// the "Te puede interesar esto" push belongs to the completion moment
+// only (QA G-1: the backfill used to spam one notification per batch).
 async function backfillRecommendations(db: Db, userId: number): Promise<void> {
   const completed = await db
     .select()
@@ -1276,7 +1286,7 @@ async function backfillRecommendations(db: Db, userId: number): Promise<void> {
     .where(and(eq(schema.contracts.clientId, userId), eq(schema.contracts.status, "completed")))
     .orderBy(desc(schema.contracts.id))
     .limit(10);
-  for (const c of completed) await maybeCreateRecommendations(db, c);
+  for (const c of completed) await maybeCreateRecommendations(db, c, { notify: false });
 }
 
 // ---------- Social sign-in (Google OAuth 2.0 / OpenID Connect) ----------
@@ -2579,6 +2589,18 @@ async function toStory(db: Db, ctx: Ctx, s: StoryRow, viewerId = 0): Promise<z.i
   };
 }
 
+// Minimal valid one-page PDF attached to the PDF example case (QA
+// A-1): the example used to promise a document it never had. The
+// stream length is computed, not hardcoded, so the file stays valid.
+const EXAMPLE_PDF_STREAM = "BT /F1 18 Tf 72 720 Td (Convenio de ejemplo KYVA AGENCY) Tj ET";
+const EXAMPLE_PDF_BYTES = Buffer.from(
+  "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n" +
+  "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n" +
+  `4 0 obj<</Length ${EXAMPLE_PDF_STREAM.length}>>stream\n${EXAMPLE_PDF_STREAM}\nendstream endobj\n` +
+  "5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\ntrailer<</Size 6/Root 1 0 R>>\n%%EOF\n",
+  "utf8",
+);
+
 // Demonstration cases (owner-requested "sube ejemplos"): one per
 // featured catalog professional, in mixed formats (vertical video,
 // image, PDF document, text). They are seeded ONCE, always carry
@@ -2638,7 +2660,24 @@ const EXAMPLE_STORIES: Array<{
   },
 ];
 
-async function seedSuccessStories(db: Db): Promise<void> {
+async function seedSuccessStories(db: Db, ctx?: Pick<Ctx, "blobs">): Promise<void> {
+  // Backfill (QA A-1): databases seeded BEFORE the PDF example carried
+  // a document get one now. Idempotent: only example PDF cases with an
+  // empty docBlobKey are touched, and only once — the update sets the
+  // key, so the next call finds nothing to do. Without a blob store
+  // (ctx absent) the backfill is skipped, never failed.
+  if (ctx) {
+    const pdfExamples = await db
+      .select()
+      .from(schema.successStories)
+      .where(and(eq(schema.successStories.isExample, true), eq(schema.successStories.mediaType, "pdf")));
+    for (const st of pdfExamples) {
+      if (st.docBlobKey) continue;
+      const key = unguessableBlobKey("stories", st.userId, "doc");
+      await ctx.blobs.put(key, EXAMPLE_PDF_BYTES, { contentType: "application/pdf" });
+      await db.update(schema.successStories).set({ docBlobKey: key }).where(eq(schema.successStories.id, st.id));
+    }
+  }
   const existing = await db.select({ id: schema.successStories.id }).from(schema.successStories).where(eq(schema.successStories.isExample, true)).limit(1);
   if (existing.length > 0) return;
   for (const ex of EXAMPLE_STORIES) {
@@ -2646,6 +2685,13 @@ async function seedSuccessStories(db: Db): Promise<void> {
     if (!owner) continue;
     const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, owner.id)).limit(1))[0];
     if (!prof) continue;
+    // The PDF example ships with its document (QA A-1): a case typed
+    // "pdf" must show its viewer, not an empty section.
+    let docBlobKey = "";
+    if (ex.mediaType === "pdf" && ctx) {
+      docBlobKey = unguessableBlobKey("stories", owner.id, "doc");
+      await ctx.blobs.put(docBlobKey, EXAMPLE_PDF_BYTES, { contentType: "application/pdf" });
+    }
     await db.insert(schema.successStories).values({
       userId: owner.id,
       profileId: prof.id,
@@ -2655,6 +2701,7 @@ async function seedSuccessStories(db: Db): Promise<void> {
       clientLabel: ex.clientLabel,
       resultText: ex.resultText,
       mediaType: ex.mediaType,
+      docBlobKey,
       status: "published",
       moderationStatus: "passed",
       moderationReason: "",
@@ -2917,6 +2964,20 @@ async function notify(db: Db, userId: number, kind: string, text: string, link =
   // app notification even with KYVA closed. Fire-and-forget — a push
   // failure must never fail the action that raised the notification.
   void sendPushToUser(db, userId, kind, text).catch(() => { /* best-effort */ });
+}
+
+// Best-effort wrapper for SIDE EFFECTS that must never fail the main
+// action: a notification (or form-email) insert can throw on a
+// contended SQLite write (SQLITE_BUSY) AFTER the main row was already
+// persisted — the caller then sees a 500 for an effect that happened,
+// and a retry collides with the duplicate guard (QA B-1, B-2, C-1).
+// The main effect stands; the missed notification is logged, not fatal.
+async function bestEffort(label: string, fn: () => Promise<unknown>): Promise<void> {
+  try {
+    await fn();
+  } catch (err) {
+    console.error(`[kyva] best-effort ${label} failed:`, err instanceof Error ? err.message : String(err));
+  }
 }
 
 // ---------- KYVA CONNECT calls (WebRTC) + Conferencias ----------
@@ -7145,30 +7206,36 @@ export const Actions = {
           terms: args.terms,
         })
         .returning({ id: schema.proposals.id });
-      await notify(db, req.clientId, "proposal", `Recibiste una propuesta de $${args.price.toLocaleString("es-MX")} MXN para “${req.title}”.`);
+      // Notifications are side effects, never the main effect (QA B-1):
+      // the proposal row above is already persisted — a contended
+      // notify must not turn this into a 500 that makes the
+      // professional retry into the duplicate guard.
+      await bestEffort("sendProposal notify", () =>
+        notify(db, req.clientId, "proposal", `Recibiste una propuesta de $${args.price.toLocaleString("es-MX")} MXN para “${req.title}”.`));
       const proUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.professionalId)).limit(1))[0];
       const clientUser = (await db.select().from(schema.users).where(eq(schema.users.id, req.clientId)).limit(1))[0];
-      await notifyKyvaForm(ctx, db, {
-        form: "proposal",
-        sourceId: p!.id,
-        subject: `[KYVA] Nueva propuesta de ${moneyFmt(args.price)} para “${req.title}”`,
-        bodyText: [
-          "Un profesional envió una propuesta (cotización) a una solicitud de KYVA AGENCY.",
-          "",
-          `Solicitud: ${req.title} (cliente: ${clientUser?.name ?? ""} · ${clientUser?.email ?? ""})`,
-          `Profesional: ${proUser?.name ?? ""} (${proUser?.email ?? ""})`,
-          `Servicio: ${args.serviceName}`,
-          `Precio: ${moneyFmt(args.price)}`,
-          `Tiempo de entrega: ${args.deliveryTime || "—"}`,
-          "",
-          "Alcance:",
-          args.scope,
-          "",
-          "Entregables:",
-          args.deliverables || "—",
-        ].join("\n"),
-        replyTo: proUser?.email,
-      });
+      await bestEffort("sendProposal form email", () =>
+        notifyKyvaForm(ctx, db, {
+          form: "proposal",
+          sourceId: p!.id,
+          subject: `[KYVA] Nueva propuesta de ${moneyFmt(args.price)} para “${req.title}”`,
+          bodyText: [
+            "Un profesional envió una propuesta (cotización) a una solicitud de KYVA AGENCY.",
+            "",
+            `Solicitud: ${req.title} (cliente: ${clientUser?.name ?? ""} · ${clientUser?.email ?? ""})`,
+            `Profesional: ${proUser?.name ?? ""} (${proUser?.email ?? ""})`,
+            `Servicio: ${args.serviceName}`,
+            `Precio: ${moneyFmt(args.price)}`,
+            `Tiempo de entrega: ${args.deliveryTime || "—"}`,
+            "",
+            "Alcance:",
+            args.scope,
+            "",
+            "Entregables:",
+            args.deliverables || "—",
+          ].join("\n"),
+          replyTo: proUser?.email,
+        }));
       ctx.invalidateQueries();
       return { id: p!.id };
     },
@@ -8549,7 +8616,8 @@ export const Actions = {
         });
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "dispute", `Nuevo caso KYVA RESOLVE en “${c.title}” abierto desde Mis contrataciones. Revísalo en KYVA ADMIN → KYVA RESOLVE.`);
+          await bestEffort("updateContractStatus dispute notify", () =>
+            notify(db, a.id, "dispute", `Nuevo caso KYVA RESOLVE en “${c.title}” abierto desde Mis contrataciones. Revísalo en KYVA ADMIN → KYVA RESOLVE.`));
         }
       }
       const otherId = isClient ? c.professionalId : c.clientId;
@@ -8559,13 +8627,7 @@ export const Actions = {
         // money does NOT move here — only the super admin moves it.
         await openRefundRequest(ctx, db, c, args.userId, args.reason ?? "", args.evidence ?? "");
       } else {
-        await notify(db, otherId, "contract", `${t.note} (“${c.title}”)`);
-      }
-      if (args.action === "complete") {
-        // Smart recommendations: the client just finished a contract —
-        // surface OTHER professionals in the same category, and notify
-        // them once per professional ("Te puede interesar esto").
-        await maybeCreateRecommendations(db, c);
+        await bestEffort("updateContractStatus notify", () => notify(db, otherId, "contract", `${t.note} (“${c.title}”)`));
       }
       if (args.action === "cancel") {
         // Hourly cancel auto-stops any running timer: no orphan time
@@ -8578,15 +8640,27 @@ export const Actions = {
         // UNLESS the professional is suspended, in which case the
         // contract still completes but the money stays held and the
         // client is told the release waits for reactivation.
+        // ORDER (QA B-2): the escrow release runs BEFORE the
+        // recommendations — a failure in the recommendation step must
+        // never leave a "completed" contract with its escrow retained.
         if (c.escrowStatus === "held") {
           const fresh = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, c.id)).limit(1))[0];
           if (fresh) {
             const released = await releaseEscrow(db, fresh, false);
             if (!released && (await isSuspended(db, c.professionalId))) {
-              await notify(db, c.clientId, "payment", `Confirmaste la recepción de “${c.title}”: la contratación quedó completada, pero la liquidación retenida en KYVA ESCROW seguirá en espera porque la cuenta del profesional está suspendida. Se liberará en cuanto su cuenta se reactive; si su apelación no procede, KYVA te devolverá el dinero.`);
+              await bestEffort("updateContractStatus suspended-escrow notify", () =>
+                notify(db, c.clientId, "payment", `Confirmaste la recepción de “${c.title}”: la contratación quedó completada, pero la liquidación retenida en KYVA ESCROW seguirá en espera porque la cuenta del profesional está suspendida. Se liberará en cuanto su cuenta se reactive; si su apelación no procede, KYVA te devolverá el dinero.`));
             }
           }
         }
+        // Smart recommendations: the client just finished a contract —
+        // surface OTHER professionals in the same category, and notify
+        // them once per professional ("Te puede interesar esto").
+        // Best-effort (QA B-2): recommendations are a bonus, never a
+        // reason to fail a completion whose status and escrow are
+        // already settled — and the per-contract cap (QA G-1) makes a
+        // partial batch safe to leave as is.
+        await bestEffort("updateContractStatus recommendations", () => maybeCreateRecommendations(db, c));
         // The client's first completed hire pays the referral reward
         // to both sides when the client arrived invited.
         await maybeRewardReferral(db, c.clientId);
@@ -9400,6 +9474,25 @@ export const Actions = {
         await requireVerifiedIdentity(db, args.userId);
         if (args.payerName.trim().length < 5) throw new Error("Escribe el nombre completo tal como aparece en la cuenta bancaria desde la que transferiste.");
         if (!args.proofImage) throw new Error("Sube el comprobante de tu transferencia SPEI: sin comprobante el depósito no puede verificarse.");
+        // Idempotency (QA E-OBS-1): a retry after a 500 must not open a
+        // second pending verification for the same transfer — the first
+        // proof is already on file.
+        const dupVerif = await db
+          .select()
+          .from(schema.paymentVerifications)
+          .where(and(
+            eq(schema.paymentVerifications.userId, args.userId),
+            eq(schema.paymentVerifications.kind, "wallet_deposit"),
+            eq(schema.paymentVerifications.amountMxn, args.amount),
+            eq(schema.paymentVerifications.status, "pendiente"),
+          ))
+          .orderBy(desc(schema.paymentVerifications.id))
+          .limit(1);
+        const recentVerif = dupVerif[0];
+        if (recentVerif?.createdAt && Date.now() - recentVerif.createdAt.getTime() <= 10 * 60_000) {
+          const meDup = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+          return { depositId: 0, reference: recentVerif.reference, grossMxn: args.amount, feeMxn: Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), netMxn: args.amount - Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), balance: meDup?.walletBalanceMxn ?? 0, pendingVerification: true, verificationId: recentVerif.id };
+        }
         const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
         const proofBlobKey = unguessableBlobKey("payment-proofs", args.userId, "proof");
         await ctx.blobs.put(proofBlobKey, bytes, { contentType: args.proofImage.mimeType });
@@ -9419,10 +9512,12 @@ export const Actions = {
           })
           .returning({ id: schema.paymentVerifications.id });
         const meRow = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
-        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de depósito de ${moneyFmt(args.amount)} (referencia ${reference}). Está EN VERIFICACIÓN: se acreditará a tu KYVA WALLET en cuanto KYVA confirme que el dinero llegó.`);
+        await bestEffort("depositWallet spei notify", () =>
+          notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de depósito de ${moneyFmt(args.amount)} (referencia ${reference}). Está EN VERIFICACIÓN: se acreditará a tu KYVA WALLET en cuanto KYVA confirme que el dinero llegó.`));
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "payment", `Depósito SPEI por verificar: ${moneyFmt(args.amount)} a KYVA WALLET (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`);
+          await bestEffort("depositWallet spei admin notify", () =>
+            notify(db, a.id, "payment", `Depósito SPEI por verificar: ${moneyFmt(args.amount)} a KYVA WALLET (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`));
         }
         ctx.invalidateQueries();
         return { depositId: 0, reference, grossMxn: args.amount, feeMxn: Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), netMxn: args.amount - Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), balance: meRow[0]?.walletBalanceMxn ?? 0, pendingVerification: true, verificationId: v!.id };
@@ -9430,6 +9525,25 @@ export const Actions = {
       const feeMxn = Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE);
       const netMxn = args.amount - feeMxn;
       const reference = ref("KYVA-WALLET");
+      // Idempotency (QA E-OBS-1): the deposit is credited BEFORE the
+      // confirmation notify — a retry after a 500 used to credit the
+      // same deposit twice. A matching deposit inside 10 minutes is
+      // returned as-is, with the current balance.
+      const dupDeposit = await db
+        .select()
+        .from(schema.walletDeposits)
+        .where(and(
+          eq(schema.walletDeposits.userId, args.userId),
+          eq(schema.walletDeposits.grossMxn, args.amount),
+          eq(schema.walletDeposits.method, args.method),
+        ))
+        .orderBy(desc(schema.walletDeposits.id))
+        .limit(1);
+      const recentDeposit = dupDeposit[0];
+      if (recentDeposit?.createdAt && Date.now() - recentDeposit.createdAt.getTime() <= 10 * 60_000) {
+        const meDup = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+        return { depositId: recentDeposit.id, reference: recentDeposit.reference, grossMxn: recentDeposit.grossMxn, feeMxn: recentDeposit.feeMxn, netMxn: recentDeposit.netMxn, balance: meDup?.walletBalanceMxn ?? 0, pendingVerification: false, verificationId: 0 };
+      }
       const [d] = await db
         .insert(schema.walletDeposits)
         .values({ userId: args.userId, grossMxn: args.amount, feeMxn, netMxn, method: args.method, reference })
@@ -9437,7 +9551,8 @@ export const Actions = {
       const me = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
       const balance = (me[0]?.walletBalanceMxn ?? 0) + netMxn;
       await db.update(schema.users).set({ walletBalanceMxn: balance }).where(eq(schema.users.id, args.userId));
-      await notify(db, args.userId, "payment", `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`);
+      await bestEffort("depositWallet notify", () =>
+        notify(db, args.userId, "payment", `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`));
       ctx.invalidateQueries();
       return { depositId: d!.id, reference, grossMxn: args.amount, feeMxn, netMxn, balance, pendingVerification: false, verificationId: 0 };
     },
@@ -11018,33 +11133,40 @@ export const Actions = {
           status: autoRejected ? "rejected" : "pending",
         })
         .returning({ id: schema.verifications.id });
+      // Notifications are side effects, never the main effect (QA C-1):
+      // the verification row above is already persisted — a contended
+      // notify must not turn this into a 500 that makes the user retry
+      // into a duplicated pending verification.
       if (autoRejected) {
-        await notify(db, args.userId, "verification", "Tu verificación de credenciales fue rechazada automáticamente: no adjuntaste tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla.");
+        await bestEffort("submitVerification auto-reject notify", () =>
+          notify(db, args.userId, "verification", "Tu verificación de credenciales fue rechazada automáticamente: no adjuntaste tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla."));
       } else {
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "verification", `Nueva solicitud de verificación (${args.kind === "credentials" ? "credenciales" : args.kind === "identity" ? "identidad" : "documentos"}) del usuario #${args.userId} en espera de tu revisión.`);
+          await bestEffort("submitVerification admin notify", () =>
+            notify(db, a.id, "verification", `Nueva solicitud de verificación (${args.kind === "credentials" ? "credenciales" : args.kind === "identity" ? "identidad" : "documentos"}) del usuario #${args.userId} en espera de tu revisión.`));
         }
       }
       const vUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
-      await notifyKyvaForm(ctx, db, {
-        form: "verification",
-        sourceId: v!.id,
-        subject: `[KYVA] Solicitud de verificación (${args.kind}) de ${vUser?.name ?? `usuario #${args.userId}`}${autoRejected ? " — rechazada automática (sin cédula)" : ""}`,
-        bodyText: [
-          "Se envió una solicitud de verificación KYVA VERIFIED.",
-          "",
-          `Usuario: ${vUser?.name ?? ""} (${vUser?.email ?? ""})`,
-          `Tipo: ${args.kind}`,
-          `Cédula adjunta: ${cedulaBlobKey ? "sí" : "NO"}`,
-          `Número de cédula: ${args.cedulaNumber || "—"}`,
-          autoRejected ? "Rechazo automático: verificación de credenciales sin cédula profesional adjunta." : "Quedó pendiente de revisión en KYVA ADMIN.",
-          "",
-          "Detalle:",
-          args.detail,
-        ].join("\n"),
-        replyTo: vUser?.email,
-      });
+      await bestEffort("submitVerification form email", () =>
+        notifyKyvaForm(ctx, db, {
+          form: "verification",
+          sourceId: v!.id,
+          subject: `[KYVA] Solicitud de verificación (${args.kind}) de ${vUser?.name ?? `usuario #${args.userId}`}${autoRejected ? " — rechazada automática (sin cédula)" : ""}`,
+          bodyText: [
+            "Se envió una solicitud de verificación KYVA VERIFIED.",
+            "",
+            `Usuario: ${vUser?.name ?? ""} (${vUser?.email ?? ""})`,
+            `Tipo: ${args.kind}`,
+            `Cédula adjunta: ${cedulaBlobKey ? "sí" : "NO"}`,
+            `Número de cédula: ${args.cedulaNumber || "—"}`,
+            autoRejected ? "Rechazo automático: verificación de credenciales sin cédula profesional adjunta." : "Quedó pendiente de revisión en KYVA ADMIN.",
+            "",
+            "Detalle:",
+            args.detail,
+          ].join("\n"),
+          replyTo: vUser?.email,
+        }));
       ctx.invalidateQueries();
       return { id: v!.id, status: autoRejected ? "rejected" : "pending", autoRejected };
     },
@@ -11639,13 +11761,34 @@ export const Actions = {
       if (!v) throw new Error("Verificación no encontrada.");
       // Hard rule, enforced server-side no matter what the panel sends:
       // a credentials verification can NEVER be approved without the
-      // provider's cédula profesional attached — approving one without
-      // it is converted into a rejection with the reason recorded.
+      // provider's cédula profesional attached.
       const missingCedula = v.kind === "credentials" && v.cedulaBlobKey === "";
-      const decision = args.decision === "approved" && missingCedula ? "rejected" : args.decision;
-      const reviewNote = missingCedula && args.decision === "approved"
-        ? "Rechazada: no se puede aprobar una verificación de credenciales sin la cédula profesional adjunta."
-        : v.reviewNote;
+      // QA C-2: an approval without cédula used to be silently
+      // converted into a rejection AND returned {ok:true} — the panel
+      // believed it had approved. The rejection is still recorded
+      // (status + reason), but the call now FAILS loudly so no caller
+      // can mistake it for an approval.
+      if (args.decision === "approved" && missingCedula) {
+        const note = "Rechazada: no se puede aprobar una verificación de credenciales sin la cédula profesional adjunta.";
+        await db.update(schema.verifications).set({ status: "rejected", reviewNote: note }).where(eq(schema.verifications.id, v.id));
+        await bestEffort("adminReviewVerification rejection notify", () =>
+          notify(db, v.userId, "verification", "Tu verificación de credenciales fue rechazada: falta tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla."));
+        const vUser0 = (await db.select().from(schema.users).where(eq(schema.users.id, v.userId)).limit(1))[0];
+        await logAdminAction(db, {
+          actorId: admin[0].id,
+          actorName: admin[0].name,
+          actorRole: "admin",
+          action: "verification_rejected",
+          targetType: "verification",
+          targetId: v.id,
+          targetName: vUser0?.name ?? `usuario #${v.userId}`,
+          detail: `Verificación ${v.kind} (sin cédula: la aprobación se convirtió en rechazo).`,
+        });
+        ctx.invalidateQueries();
+        throw new Error("No se puede aprobar una verificación de credenciales sin la cédula profesional adjunta. La solicitud quedó registrada como rechazada.");
+      }
+      const decision = args.decision;
+      const reviewNote = v.reviewNote;
       await db.update(schema.verifications).set({ status: decision, reviewNote }).where(eq(schema.verifications.id, v.id));
       if (decision === "approved") {
         if (v.kind === "identity") {
@@ -11654,7 +11797,8 @@ export const Actions = {
           await db.update(schema.profiles).set({ credentialsReviewed: true }).where(eq(schema.profiles.userId, v.userId));
         }
       }
-      await notify(db, v.userId, "verification", decision === "approved" ? "Tu verificación fue aprobada. Tu insignia ya aparece en tu perfil." : missingCedula ? "Tu verificación de credenciales fue rechazada: falta tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla." : "Tu verificación fue rechazada. Revisa el detalle y vuelve a enviarla.");
+      await bestEffort("adminReviewVerification notify", () =>
+        notify(db, v.userId, "verification", decision === "approved" ? "Tu verificación fue aprobada. Tu insignia ya aparece en tu perfil." : missingCedula ? "Tu verificación de credenciales fue rechazada: falta tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla." : "Tu verificación fue rechazada. Revisa el detalle y vuelve a enviarla."));
       const vUser = (await db.select().from(schema.users).where(eq(schema.users.id, v.userId)).limit(1))[0];
       await logAdminAction(db, {
         actorId: admin[0].id,
@@ -11664,7 +11808,7 @@ export const Actions = {
         targetType: "verification",
         targetId: v.id,
         targetName: vUser?.name ?? `usuario #${v.userId}`,
-        detail: `Verificación ${v.kind}${missingCedula ? " (sin cédula: la aprobación se convirtió en rechazo)" : ""}.`,
+        detail: `Verificación ${v.kind}.`,
       });
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -13165,7 +13309,7 @@ export const Actions = {
   }),
 
   adminResolveDispute: defineAction({
-    description: "KYVA ADMIN resolves a KYVA RESOLVE dispute case with a written resolution; both parties are notified. With refund: true the resolution routes the contract into the refund flow instead of moving money: status refund_requested, the full case emailed to Dilan, and the super admin decides.",
+    description: "KYVA ADMIN resolves a KYVA RESOLVE dispute case with a written resolution; both parties are notified. With refund: true the resolution routes the contract into the refund flow instead of moving money: status refund_requested, the full case emailed to Dilan, and the super admin decides. A completed contract can never be refunded (owner's rule): refund: true on one fails loudly instead of silently doing nothing.",
     request: z.object({
       adminId: z.number().int().positive(),
       disputeId: z.number().int().positive(),
@@ -13202,8 +13346,22 @@ export const Actions = {
         // does NOT move on the admin's word — the contract enters the
         // refund flow (pending, full email to Dilan, super-admin
         // decision). Dispute resolution itself stays money-neutral.
+        // QA E-2 / Dilan's rule (2026-12-08): a COMPLETED contract can
+        // NEVER be refunded, by any path. The old code silently
+        // skipped the refund routing for completed contracts and still
+        // returned {ok:true} — a success that did nothing. Refuse
+        // loudly instead, naming the state, so the admin resolves the
+        // case without a refund (or escalates) instead of believing a
+        // refund was routed.
         if (args.refund === true) {
           const fresh = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, c.id)).limit(1))[0];
+          if (fresh && !["paid", "in_progress", "delivered"].includes(fresh.status)) {
+            throw new Error(
+              fresh.status === "completed"
+                ? "Esta contratación ya está completada: un contrato completado no se puede reembolsar, ni siquiera desde KYVA RESOLVE. Resuelve el caso sin reembolso."
+                : `Esta contratación está en estado ${fresh.status}: no hay ruta de reembolso desde KYVA RESOLVE para este estado. Resuelve el caso sin reembolso.`,
+            );
+          }
           if (fresh && ["paid", "in_progress", "delivered"].includes(fresh.status)) {
             await db
               .update(schema.contracts)
@@ -13324,7 +13482,11 @@ export const Actions = {
       // resolution attempt fails the status check above.
       await db.batch([
         db.update(schema.payments).set({ status: "refunded_test" }).where(eq(schema.payments.id, pay.id)),
-        db.update(schema.contracts).set({ status: "refunded", refundFromStatus: "", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id)),
+        // The escrow is cleared too (QA B-3): a refunded contract must
+        // not keep escrowStatus "held", or deleteAccountPermanently
+        // would later refuse to delete the account over money that was
+        // already returned (same as refundHeldEscrowContract).
+        db.update(schema.contracts).set({ status: "refunded", refundFromStatus: "", escrowStatus: "none", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id)),
         // The settlement guarantee is reversed in the same atomic write:
         // a refunded contract leaves no live payout obligation behind.
         db.update(schema.payouts).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.payouts.paymentId, pay.id)),
@@ -14712,44 +14874,87 @@ export const Actions = {
       const proUser = await db.select().from(schema.users).where(eq(schema.users.id, args.professionalId)).limit(1);
       if (!proUser[0] || proUser[0].status !== "active") throw new Error("Profesional no encontrado.");
       const now = new Date();
-      const [plan] = await db
-        .insert(schema.recurringPlans)
-        .values({
-          clientId: args.clientId,
-          professionalId: args.professionalId,
-          title: args.title,
-          detail: args.detail,
-          amountMxn: args.amountMxn,
-          method: args.method,
-          status: "active",
-          nextChargeAt: new Date(now.getTime() + 30 * 864e5),
-          lastChargeAt: now,
-          chargesCount: 1,
-        })
-        .returning({ id: schema.recurringPlans.id });
       const scopeParts = [args.detail];
       if (args.includeNda) scopeParts.push("Cláusula KYVA incluida sin costo: acuerdo de confidencialidad (NDA) — ambas partes se obligan a no divulgar la información compartida durante esta contratación.");
       if (args.ipTransfer) scopeParts.push("Cláusula KYVA incluida sin costo: la propiedad intelectual del trabajo entregado se cede al cliente al confirmarse el pago.");
-      const [contractIdRow] = await db
-        .insert(schema.contracts)
-        .values({
-          clientId: args.clientId,
-          professionalId: args.professionalId,
-          title: args.title,
-          scope: scopeParts.filter(Boolean).join("\n"),
-          amount: args.amountMxn,
-          status: "pending_payment",
-          includeNda: args.includeNda,
-          ipTransfer: args.ipTransfer,
-          recurringPlanId: plan!.id,
-        })
-        .returning({ id: schema.contracts.id });
-      const contract = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, contractIdRow!.id)).limit(1))[0];
+      // Idempotency (QA E-OBS-1): the first call inserts the plan +
+      // contract and THEN settles + notifies — any failure after the
+      // inserts (a contended write, a failed notify) used to leave an
+      // active plan behind, and the natural retry created a SECOND
+      // plan and charged a second month. A retry with identical
+      // parameters inside 10 minutes RESUMES the plan it already
+      // created instead of charging again: a paid first month is
+      // returned as-is; a still-pending first month is settled now.
+      const dupPlans = await db
+        .select()
+        .from(schema.recurringPlans)
+        .where(and(
+          eq(schema.recurringPlans.clientId, args.clientId),
+          eq(schema.recurringPlans.professionalId, args.professionalId),
+          eq(schema.recurringPlans.title, args.title),
+          eq(schema.recurringPlans.detail, args.detail),
+          eq(schema.recurringPlans.amountMxn, args.amountMxn),
+          eq(schema.recurringPlans.method, args.method),
+          eq(schema.recurringPlans.status, "active"),
+        ))
+        .orderBy(desc(schema.recurringPlans.id));
+      const recentPlan = dupPlans.find((p) => p.createdAt && Date.now() - p.createdAt.getTime() <= 10 * 60_000);
+      let planId = recentPlan?.id;
+      let contract = recentPlan
+        ? (await db.select().from(schema.contracts).where(eq(schema.contracts.recurringPlanId, recentPlan.id)).orderBy(schema.contracts.id).limit(1))[0]
+        : undefined;
+      if (recentPlan && contract?.status === "paid") {
+        // First attempt already charged: return it, charge nothing.
+        const pay = (
+          await db
+            .select()
+            .from(schema.payments)
+            .where(and(eq(schema.payments.contractId, contract.id), eq(schema.payments.status, "confirmed_test")))
+            .limit(1)
+        )[0];
+        return { planId: recentPlan.id, contractId: contract.id, reference: pay?.reference ?? "", mode: contract.paymentMode ?? "escrow" };
+      }
+      if (!recentPlan) {
+        const [plan] = await db
+          .insert(schema.recurringPlans)
+          .values({
+            clientId: args.clientId,
+            professionalId: args.professionalId,
+            title: args.title,
+            detail: args.detail,
+            amountMxn: args.amountMxn,
+            method: args.method,
+            status: "active",
+            nextChargeAt: new Date(now.getTime() + 30 * 864e5),
+            lastChargeAt: now,
+            chargesCount: 1,
+          })
+          .returning({ id: schema.recurringPlans.id });
+        planId = plan!.id;
+      }
+      if (!contract) {
+        const [contractIdRow] = await db
+          .insert(schema.contracts)
+          .values({
+            clientId: args.clientId,
+            professionalId: args.professionalId,
+            title: args.title,
+            scope: scopeParts.filter(Boolean).join("\n"),
+            amount: args.amountMxn,
+            status: "pending_payment",
+            includeNda: args.includeNda,
+            ipTransfer: args.ipTransfer,
+            recurringPlanId: planId!,
+          })
+          .returning({ id: schema.contracts.id });
+        contract = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, contractIdRow!.id)).limit(1))[0];
+      }
       if (await isSuspended(db, args.professionalId)) throw new Error(SUSPENDED_PEER_MSG);
       const settled = await settleContractPayment(db, contract!, args.clientId, args.method);
-      await notify(db, args.professionalId, "contract", `Nuevo plan recurrente: “${args.title}” por ${moneyFmt(args.amountMxn)} al mes${args.detail ? ` (${args.detail})` : ""}. El primer mes ya quedó cobrado con KYVA PAY.`);
+      await bestEffort("createRecurringPlan notify", () =>
+        notify(db, args.professionalId, "contract", `Nuevo plan recurrente: “${args.title}” por ${moneyFmt(args.amountMxn)} al mes${args.detail ? ` (${args.detail})` : ""}. El primer mes ya quedó cobrado con KYVA PAY.`));
       ctx.invalidateQueries();
-      return { planId: plan!.id, contractId: contract!.id, reference: settled.reference, mode: settled.mode };
+      return { planId: planId!, contractId: contract!.id, reference: settled.reference, mode: settled.mode };
     },
   }),
 
@@ -15808,7 +16013,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
-      await seedSuccessStories(db);
+      await seedSuccessStories(db, ctx);
       let rows = await db
         .select()
         .from(schema.successStories)
@@ -15838,7 +16043,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
-      await seedSuccessStories(db);
+      await seedSuccessStories(db, ctx);
       const row = (await db.select().from(schema.successStories).where(eq(schema.successStories.id, args.storyId)).limit(1))[0];
       if (!row) return { story: null };
       // A suspended author's case is not public either: only the owner

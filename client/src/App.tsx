@@ -850,8 +850,12 @@ export function App() {
       story: t("stories.title"),
       // /ddadmin tab title follows the account: the CEO sees "CEO",
       // DÍA sees "Súper Admin". Logged out (the shared gate) keeps the
-      // area name from superlogin.title.
+      // area name from superlogin.title. The direct-load route is
+      // "superadmin-login" (QA G-2: it used to fall through to the
+      // generic slogan) — it carries the same title until the effect
+      // at :695 normalizes it to "superadmin" once the session loads.
       superadmin: !user ? t("superlogin.title") : user.email === "ceo@kyva.agency" ? "CEO" : "Súper Admin",
+      "superadmin-login": !user ? t("superlogin.title") : user.email === "ceo@kyva.agency" ? "CEO" : "Súper Admin",
       plans: t("nav.plans"),
       support: t("nav.support"),
       contact: t("nav.contact"),
