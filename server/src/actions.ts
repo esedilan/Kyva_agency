@@ -222,6 +222,11 @@ const ADMIN_USERNAME = "dilan.admin";
 // the super admin can never be suspended or deleted by anyone through
 // the panels.
 const SUPER_ADMIN_USERNAME = "dilan.ceo";
+// The assistant's own super admin account (DÍA): same door (/ddadmin),
+// same powers as the CEO's account, its own one-time activation code.
+// The name shown in the audit log is "DÍA", so its actions are always
+// distinguishable from Dilan's.
+const DIA_ADMIN_USERNAME = "dia.admin";
 const SUPER_ADMIN_SETUP_MSG =
   "La cuenta de súper admin aún no está activada. Actívala desde la ruta del súper admin (/ddadmin) con tu código de activación de un solo uso y establece ahí tu contraseña.";
 const ADMIN_SETUP_REQUIRED_MSG =
@@ -3209,6 +3214,16 @@ async function seedCatalog(db: Db) {
   // repaired: flag re-applied) idempotently on every seed run.
   const ceoId = await mkUser("Dilan", "ceo@kyva.agency", "admin", "Ciudad de México", true, LOCKED_PASSWORD_HASH, true, SUPER_ADMIN_USERNAME);
   await db.update(schema.users).set({ isSuperAdmin: true }).where(eq(schema.users.id, ceoId));
+
+  // The ASSISTANT's super admin account (DÍA): same shape as the CEO's
+  // — admin account, locked sentinel, forced one-time activation, plus
+  // the is_super_admin flag that unlocks /ddadmin — with its own
+  // internal email (dia@kyva.agency, never Dilan's) and its own
+  // activation code (dia_admin_activation_code_hash, migration 0037).
+  // Created (or repaired: flag re-applied) idempotently on every seed
+  // run, exactly like the CEO account above.
+  const diaId = await mkUser("DÍA", "dia@kyva.agency", "admin", "Ciudad de México", true, LOCKED_PASSWORD_HASH, true, DIA_ADMIN_USERNAME);
+  await db.update(schema.users).set({ isSuperAdmin: true }).where(eq(schema.users.id, diaId));
 
   const periodEnd = new Date(Date.now() + 30 * 864e5);
   const ensureSub = async (userId: number, plan: "client" | "professional") => {
@@ -10616,7 +10631,7 @@ export const Actions = {
       await logAdminAction(db, {
         actorId: admin[0].id,
         actorName: admin[0].name,
-        actorRole: "admin",
+        actorRole: admin[0].isSuperAdmin ? "super_admin" : "admin",
         action: args.status === "active" ? "user_reactivated" : "user_suspended",
         targetType: "user",
         targetId: args.userId,
@@ -13533,19 +13548,26 @@ export const Actions = {
   // is a super admin, including the caller.
 
   superAdminAuthStatus: defineAction({
-    description: "Reports the super admin door state for the /ddadmin route: the CEO's unique username and whether the account still awaits its one-time activation.",
+    description: "Reports the super admin door state for the /ddadmin route: the username of the super admin account that still awaits its one-time activation (the CEO's first, then the assistant's), and whether any super admin account still awaits activation.",
     request: z.object({}),
     response: z.object({ username: z.string(), activationRequired: z.boolean() }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
-      const rows = await db.select().from(schema.users).where(eq(schema.users.username, SUPER_ADMIN_USERNAME)).limit(1);
-      return { username: SUPER_ADMIN_USERNAME, activationRequired: !!rows[0]?.mustChangePassword };
+      // Two super admin accounts share this door (CEO + assistant DÍA);
+      // the activation form shows while EITHER still awaits activation.
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(inArray(schema.users.username, [SUPER_ADMIN_USERNAME, DIA_ADMIN_USERNAME]));
+      const pending = rows.find((r) => r.username === SUPER_ADMIN_USERNAME && r.mustChangePassword)
+        ?? rows.find((r) => r.username === DIA_ADMIN_USERNAME && r.mustChangePassword);
+      return { username: pending?.username ?? SUPER_ADMIN_USERNAME, activationRequired: !!pending };
     },
   }),
 
   superAdminActivate: defineAction({
-    description: "One-time activation of the super admin (CEO) account from the /ddadmin route: the owner presents his private one-time activation code (only its SHA-256 hash is stored; the code is consumed on use) and sets his own strong password. Works only while the account has no password yet.",
+    description: "One-time activation of a super admin account from the /ddadmin route: the CEO's account or the assistant DÍA's account. The presented code selects the account (each has its own code-hash setting; only the SHA-256 hash is stored and the code is consumed on use) and the account sets its own strong password. Works only while the account has no password yet.",
     request: z.object({
       code: z.string().trim().min(8).max(80),
       newPassword: z.string().min(12).max(72),
@@ -13555,18 +13577,31 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await ensureSeed(db);
       await enforceRateLimit(db, "platform:superadmin_activation", "superadmin_activation", 5, 60);
-      const rows = await db.select().from(schema.users).where(eq(schema.users.username, SUPER_ADMIN_USERNAME)).limit(1);
-      const u = rows[0];
-      if (!u || !u.isSuperAdmin || !u.mustChangePassword) {
-        throw new Error("La cuenta de súper admin ya está activada. Entra con tu usuario y tu contraseña.");
-      }
-      const storedHash = await getSetting(db, "superadmin_activation_code_hash");
-      if (!storedHash) {
-        throw new Error("No hay un código de activación vigente para esta cuenta. Pide uno nuevo al equipo de KYVA.");
-      }
       const presented = await sha256Hex(args.code.replace(/\s+/g, "").toUpperCase());
-      if (presented !== storedHash) {
-        await logSecurityEvent(db, u.email, "login_fail");
+      // The code itself selects the account: each super admin account
+      // has its own one-time code hash (CEO: superadmin_activation_
+      // code_hash; assistant DÍA: dia_admin_activation_code_hash).
+      // Errors stay generic — they never reveal which account a code
+      // belongs to, or whether an account exists.
+      const candidates: { username: string; codeSetting: string }[] = [
+        { username: SUPER_ADMIN_USERNAME, codeSetting: "superadmin_activation_code_hash" },
+        { username: DIA_ADMIN_USERNAME, codeSetting: "dia_admin_activation_code_hash" },
+      ];
+      let u: (typeof schema.users.$inferSelect) | undefined;
+      let codeSetting = "";
+      for (const c of candidates) {
+        const rows = await db.select().from(schema.users).where(eq(schema.users.username, c.username)).limit(1);
+        const row = rows[0];
+        if (!row || !row.isSuperAdmin || !row.mustChangePassword) continue;
+        const storedHash = await getSetting(db, c.codeSetting);
+        if (storedHash && presented === storedHash) {
+          u = row;
+          codeSetting = c.codeSetting;
+          break;
+        }
+      }
+      if (!u) {
+        await logSecurityEvent(db, "superadmin", "login_fail");
         throw new Error("Código de activación incorrecto. Revisa el código que se te entregó en privado.");
       }
       assertPasswordStrength(args.newPassword, u.email);
@@ -13575,7 +13610,10 @@ export const Actions = {
         .set({ passwordHash: await hashPassword(args.newPassword), mustChangePassword: false })
         .where(eq(schema.users.id, u.id))
         .returning();
-      await setSetting(db, "superadmin_activation_code_hash", "");
+      // One-time means one time: that account's code hash is wiped on
+      // use, so the code can never activate (or re-activate) anything
+      // again. The other account's code is untouched.
+      await setSetting(db, codeSetting, "");
       await logSecurityEvent(db, u.email, "login_ok");
       ctx.invalidateQueries();
       return { user: toUser(updated!), sessionToken: await issueSession(db, updated!.id) };
@@ -13595,7 +13633,10 @@ export const Actions = {
       const username = args.username.toLowerCase();
       const rows = await db.select().from(schema.users).where(eq(schema.users.username, username)).limit(1);
       const u = rows[0];
-      if (!u || u.accountType !== "admin" || !u.isSuperAdmin || username !== SUPER_ADMIN_USERNAME) {
+      // Both super admin accounts share this door: the CEO's
+      // (dilan.ceo) and the assistant's (dia.admin). A normal admin
+      // account is still refused here.
+      if (!u || u.accountType !== "admin" || !u.isSuperAdmin || (username !== SUPER_ADMIN_USERNAME && username !== DIA_ADMIN_USERNAME)) {
         await burnPasswordCycle(args.password);
         throw new Error("Usuario o contraseña incorrectos.");
       }

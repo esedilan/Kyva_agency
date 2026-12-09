@@ -153,8 +153,12 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   },
   {
     "name": "0036_suspension_appeals_lifetime_ban.sql",
-    "sha256": "7138512fa514842f3ee29af0163de042a786830c09a6ca188c15dc417446547e"
+    "sha256": "7ca45d2fab2d5a55bceb064555bd02c5f96fa40b48a3488de226cd4091a46fc1"
+  },
+  {
+    "name": "0037_dia_admin_activation_code.sql",
+    "sha256": "708c5ceec1041d19871a2c7ca91f482bd4561af1389f72023e3e504cd350b0a4"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 36;
+export const EXPECTED_MIGRATION_COUNT: number = 37;

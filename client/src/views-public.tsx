@@ -4571,7 +4571,7 @@ export function SuperAdminLogin({ shell }: { shell: Shell }) {
           </p>
           <div>
             <label htmlFor="super-code" className={labelCls}>{t("superlogin.code")}</label>
-            <input id="super-code" {...FIELDS.superAdminActivate.code} autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} className={inputCls} placeholder="KYVA-CEO-______-______-______" />
+            <input id="super-code" {...FIELDS.superAdminActivate.code} autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} className={inputCls} placeholder="KYVA-___-______-______-______" />
           </div>
           <div>
             <label htmlFor="super-newpw" className={labelCls}>{t("superlogin.newPw")}</label>

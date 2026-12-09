@@ -7,9 +7,13 @@
 -- permanently and its identifiers are banned for life (hashes only,
 -- never plaintext). Financial/audit rows are preserved anonymized.
 ALTER TABLE `users` ADD COLUMN `suspended_at` integer;
+--> statement-breakpoint
 ALTER TABLE `users` ADD COLUMN `suspension_reason` text DEFAULT '' NOT NULL;
+--> statement-breakpoint
 ALTER TABLE `users` ADD COLUMN `appeal_deadline_at` integer;
+--> statement-breakpoint
 ALTER TABLE `bookings` ADD COLUMN `cancel_fee_other_held` integer DEFAULT 0 NOT NULL;
+--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS `suspension_appeals` (
   `id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
   `user_id` integer,
@@ -30,6 +34,7 @@ CREATE TABLE IF NOT EXISTS `suspension_appeals` (
   `created_at` integer NOT NULL,
   `updated_at` integer NOT NULL
 );
+--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS `banned_identities` (
   `id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
   `email_hash` text DEFAULT '' NOT NULL,
