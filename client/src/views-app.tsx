@@ -9841,6 +9841,73 @@ function SuperAdminAuditLog({ superAdminId }: { superAdminId: number }) {
 // deleted, with the full history of those changes. Normal admins
 // never see it and the server refuses their calls.
 
+// CEO-only password reset for one admin account: new password +
+// confirmation, with the 12-character policy checklist live. The
+// confirmation must match before the action is ever called, and the
+// modal never shows or returns the password anywhere else. Only the
+// CEO sees the button that opens this (never on his own row), and
+// the server refuses every other caller.
+function ResetAdminPasswordModal({
+  target, pending, error, onClose, onSave,
+}: {
+  target: { id: number; name: string; username: string };
+  pending: boolean;
+  error: string;
+  onClose: () => void;
+  onSave: (newPassword: string) => void;
+}) {
+  const [pw, setPw] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [localError, setLocalError] = useState("");
+  const tooShort = pw.length > 0 && pw.length < 12;
+  const mismatch = confirm.length > 0 && pw !== confirm;
+  const canSave = pw.length >= 12 && pw === confirm && !pending;
+  const submit = () => {
+    if (pw.length < 12) { setLocalError(t("ddadmin.resetPwShort")); return; }
+    if (pw !== confirm) { setLocalError(t("ddadmin.resetPwMismatch")); return; }
+    setLocalError("");
+    onSave(pw);
+  };
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="reset-pw-title">
+      <div className="w-full max-w-md rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
+        <h3 id="reset-pw-title" className="text-lg font-extrabold text-[var(--text)]">{t("ddadmin.resetPwTitle")}</h3>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+          <span className="font-bold text-[var(--text)]">{target.name}</span>
+          {target.username ? ` (${target.username})` : ""} — {t("ddadmin.resetPwBody")}
+        </p>
+        <div className="mt-4 grid gap-3">
+          <div>
+            <label htmlFor="reset-pw-new" className={labelCls}>{t("ddadmin.resetPwNew")}</label>
+            <PasswordField id="reset-pw-new" autoComplete="new-password" value={pw} onChange={(v) => { setPw(v); setLocalError(""); }} className={inputCls} />
+          </div>
+          <PasswordChecklist password={pw} minLength={12} />
+          <div>
+            <label htmlFor="reset-pw-confirm" className={labelCls}>{t("ddadmin.resetPwConfirm")}</label>
+            <PasswordField id="reset-pw-confirm" autoComplete="new-password" value={confirm} onChange={(v) => { setConfirm(v); setLocalError(""); }} className={inputCls} />
+          </div>
+        </div>
+        {tooShort && <p className="mt-3 text-sm font-semibold text-[var(--amber)]" role="status">{t("ddadmin.resetPwShort")}</p>}
+        {mismatch && <p className="mt-3 text-sm font-semibold text-[var(--amber)]" role="status">{t("ddadmin.resetPwMismatch")}</p>}
+        {(localError || error) && (
+          <p className="mt-3 rounded-xl bg-[var(--amber-soft)] px-3 py-2 text-sm font-semibold text-[var(--amber)]" role="alert">{localError || error}</p>
+        )}
+        <div className="mt-5 flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={!canSave}
+            onClick={submit}
+            className="min-h-[45px] rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+          >
+            {pending ? t("ddadmin.resetPwSaving") : t("ddadmin.resetPwSubmit")}
+          </button>
+          <button type="button" onClick={onClose} className="min-h-[45px] rounded-xl bg-[var(--surface-2)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">{t("ddadmin.resetPwCancel")}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function SuperAdmin({ shell }: { shell: Shell }) {
   const superAdminId = shell.user!.id;
   const qc = useQueryClient();
@@ -9870,6 +9937,20 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo eliminar la cuenta."),
   });
+  // CEO-only password reset: the button only renders on other admins'
+  // rows when the signed-in super admin IS the CEO (see below), and
+  // the server refuses any other caller — including dia.admin.
+  const [resetTarget, setResetTarget] = useState<{ id: number; name: string; username: string } | null>(null);
+  const resetPw = useMutation({
+    mutationFn: async (args: { targetUserId: number; newPassword: string }) =>
+      await api.superAdminResetAdminPassword({ superAdminId, targetUserId: args.targetUserId, newPassword: args.newPassword }),
+    onSuccess: () => {
+      setResetTarget(null);
+      setNotice(t("ddadmin.resetPwDone"));
+      qc.invalidateQueries({ queryKey: ["superAdminAccounts", superAdminId] });
+      qc.invalidateQueries({ queryKey: ["superAdminAuditLog", superAdminId] });
+    },
+  });
 
   if (data.isPending) return <div className="mx-auto max-w-6xl px-4 py-10 text-sm text-[var(--dim)]">Cargando /ddadmin…</div>;
   if (data.error || !data.data) {
@@ -9885,7 +9966,7 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
   const me = data.data.accounts.find((a) => a.id === superAdminId);
   const isCeo = me?.username === "dilan.ceo";
   const roleLabel = isCeo ? "CEO" : "Súper Admin";
-  const actionLabel = (a: string) => (a === "activated" ? "Activación" : a === "deactivated" ? "Desactivación" : "Eliminación");
+  const actionLabel = (a: string) => (a === "activated" ? "Activación" : a === "deactivated" ? "Desactivación" : a === "password_reset" ? t("ddadmin.resetPwHistory") : "Eliminación");
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
       <div className="flex flex-wrap items-center gap-3">
@@ -9982,6 +10063,18 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
                 </>
               )}
               {a.isSuperAdmin && <span className="text-xs font-bold text-[var(--faint)]">Protegida: no se puede desactivar ni eliminar</span>}
+              {/* Only the CEO sees this, and never on his own row: the
+                  server refuses every other caller (including dia.admin)
+                  and refuses a self-reset. */}
+              {isCeo && a.id !== superAdminId && (
+                <button
+                  type="button"
+                  onClick={() => setResetTarget({ id: a.id, name: a.name, username: a.username })}
+                  className="rounded-lg bg-[var(--accent-soft)] px-3.5 py-2 text-xs font-bold text-[var(--accent-strong)] transition active:scale-95"
+                >
+                  {t("ddadmin.resetPw")}
+                </button>
+              )}
             </li>
           ))}
         </ul>
@@ -9995,7 +10088,7 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
           <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
             {data.data.events.map((e) => (
               <li key={e.id} className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
-                <Chip tone={e.action === "activated" ? "green" : e.action === "deleted" ? "red" : "amber"}>{actionLabel(e.action)}</Chip>
+                <Chip tone={e.action === "activated" ? "green" : e.action === "deleted" ? "red" : e.action === "password_reset" ? "blue" : "amber"}>{actionLabel(e.action)}</Chip>
                 <span className="min-w-0 flex-1 text-[var(--dim)]">
                   <span className="font-bold text-[var(--text)]">{e.targetName}</span>
                   {e.targetUsername ? ` (${e.targetUsername})` : ""} · {e.targetEmail} — por {e.actorName}
@@ -10006,6 +10099,15 @@ export function SuperAdmin({ shell }: { shell: Shell }) {
           </ul>
         )}
       </section>
+      {resetTarget && (
+        <ResetAdminPasswordModal
+          target={resetTarget}
+          pending={resetPw.isPending}
+          error={resetPw.error instanceof Error ? resetPw.error.message : ""}
+          onClose={() => { resetPw.reset(); setResetTarget(null); }}
+          onSave={(newPassword) => resetPw.mutate({ targetUserId: resetTarget.id, newPassword })}
+        />
+      )}
     </div>
   );
 }

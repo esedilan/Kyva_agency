@@ -1044,7 +1044,10 @@ export const adminAccountEvents = sqliteTable("admin_account_events", {
   targetName: text("target_name").notNull().default(""),
   targetEmail: text("target_email").notNull().default(""),
   targetUsername: text("target_username").notNull().default(""),
-  action: text("action", { enum: ["activated", "deactivated", "deleted"] }).notNull(),
+  // "password_reset" (CEO-only admin password reset, 2026-12-09) joins
+  // the list with no migration: in SQLite this column is plain TEXT
+  // (see 0018), the enum is TypeScript-only.
+  action: text("action", { enum: ["activated", "deactivated", "deleted", "password_reset"] }).notNull(),
   createdAt: ts("created_at"),
 });
 

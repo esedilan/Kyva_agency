@@ -16974,6 +16974,7 @@ export const Actions = {
         admin_activated: "Cuenta admin activada",
         admin_deactivated: "Cuenta admin desactivada",
         admin_deleted: "Cuenta admin eliminada",
+        admin_password_reset: "Contraseña de admin restablecida",
         site_text: "Texto del sitio cambiado",
         site_image: "Imagen del sitio reemplazada",
         site_hidden: "Sección oculta",
@@ -17001,7 +17002,7 @@ export const Actions = {
       // Legacy history 1: admin-account activations/deactivations/deletions.
       const accountEvents = await db.select().from(schema.adminAccountEvents).orderBy(desc(schema.adminAccountEvents.id)).limit(100);
       for (const e of accountEvents) {
-        const key = e.action === "activated" ? "admin_activated" : e.action === "deactivated" ? "admin_deactivated" : "admin_deleted";
+        const key = e.action === "activated" ? "admin_activated" : e.action === "deactivated" ? "admin_deactivated" : e.action === "password_reset" ? "admin_password_reset" : "admin_deleted";
         entries.push({
           id: `account-${e.id}`,
           actorName: e.actorName,
@@ -17168,6 +17169,76 @@ export const Actions = {
       });
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // CEO-only password reset for ADMIN accounts (no migration: the
+  // password hash column already exists). Motivated by the assistant
+  // DÍA's account (dia.admin) whose password was forgotten: there was
+  // no way to recover an admin password — changePassword needs the
+  // current password, resetPassword is email-only for non-admin
+  // accounts, and superAdminActivate only works while
+  // mustChangePassword=true (the one-time code is already consumed).
+  // ONLY the CEO account (dilan.ceo) may call this: dia.admin cannot
+  // reset anyone's password, and the CEO cannot reset his own here
+  // (changePassword is the path for that). The target keeps its status
+  // and roles; only the password hash changes and mustChangePassword
+  // is cleared, so the account signs in with the new password at once.
+  // The new password is never returned in the response.
+  superAdminResetAdminPassword: defineAction({
+    description: "CEO only: resets the password of another ADMIN account (the assistant dia.admin's forgotten password is the case that motivated this) and records the reset in the /ddadmin history. Only the CEO account (dilan.ceo) may call it — dia.admin cannot reset anyone's password, and the CEO cannot reset his own here (changePassword is the path for that). The target keeps its status and roles; only the password hash changes and mustChangePassword is cleared.",
+    request: z.object({
+      superAdminId: z.number().int().positive(),
+      targetUserId: z.number().int().positive(),
+      newPassword: z.string().min(12).max(72),
+    }),
+    response: z.object({ user: userShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.superAdminId)).limit(1))[0];
+      // Strict authorization: the caller must be the CEO account
+      // itself — admin + super admin + username exactly dilan.ceo.
+      // Any other caller (including dia.admin) gets the same generic
+      // restricted-access error.
+      if (!me || me.accountType !== "admin" || !me.isSuperAdmin || me.username !== SUPER_ADMIN_USERNAME) {
+        throw new Error("Acceso restringido al súper admin (CEO) de KYVA.");
+      }
+      // 5 resets per hour for the CEO, same window as the activation
+      // flow. Checked after authorization so a refused caller can
+      // never burn the CEO's quota.
+      await enforceRateLimit(db, `platform:superadmin_password_reset:${me.id}`, "superadmin_password_reset", 5, 60);
+      const target = (await db.select().from(schema.users).where(eq(schema.users.id, args.targetUserId)).limit(1))[0];
+      // Generic error on purpose: it never reveals whether the target
+      // exists, whether it is an admin, or whether it is the caller.
+      if (!target || target.accountType !== "admin" || target.id === me.id) {
+        throw new Error("No se pudo restablecer la contraseña de esa cuenta. Revisa la cuenta e inténtalo de nuevo.");
+      }
+      assertPasswordStrength(args.newPassword, target.email);
+      const [updated] = await db
+        .update(schema.users)
+        .set({ passwordHash: await hashPassword(args.newPassword), mustChangePassword: false })
+        .where(eq(schema.users.id, target.id))
+        .returning();
+      await db.insert(schema.adminAccountEvents).values({
+        actorId: me.id, actorName: me.name,
+        targetId: target.id, targetName: target.name, targetEmail: target.email, targetUsername: target.username,
+        action: "password_reset",
+      });
+      await logAdminAction(db, {
+        actorId: me.id,
+        actorName: me.name,
+        actorRole: "super_admin",
+        action: "admin_password_reset",
+        targetType: "admin_account",
+        targetId: target.id,
+        targetName: `${target.name} (${target.username}) · ${target.email}`,
+        detail: "Contraseña de la cuenta de administración restablecida por el CEO. La contraseña anterior dejó de funcionar.",
+      });
+      await logSecurityEvent(db, target.email, "login_ok");
+      await notifyUser(ctx, db, target.id, "account", "El CEO restableció la contraseña de tu cuenta de administración: tu contraseña anterior ya no funciona. Entra con la contraseña nueva que te entregó.", "admin", { kind: "account", subject: "Tu contraseña de KYVA ADMIN cambió", bodyText: "El CEO restableció la contraseña de tu cuenta de administración: tu contraseña anterior ya no funciona. Entra con la contraseña nueva que te entregó." });
+      ctx.invalidateQueries();
+      return { user: toUser(updated!) };
     },
   }),
 
