@@ -212,6 +212,10 @@ export const services = sqliteTable("services", {
   tiers: text("tiers").notNull().default(""),
   extras: text("extras").notNull().default(""),
   active: integer("active", { mode: "boolean" }).notNull().default(true),
+  // Soft-delete (migration 0044): the project leaves the marketplace
+  // and the owner's list, but its contracts, conversations and
+  // reviews keep working through the row. Null = not deleted.
+  deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
   createdAt: ts("created_at"),
 });
 
@@ -265,6 +269,35 @@ export const proposals = sqliteTable("proposals", {
   })
     .notNull()
     .default("sent"),
+  // PDF extra del profesional (migración 0043): un solo documento
+  // (cotización, portafolio, documento de apoyo) que el solicitante
+  // descarga desde la tarjeta de la propuesta. Los bytes viven como
+  // blob con clave imposible de adivinar; aquí solo van metadatos.
+  pdfBlobKey: text("pdf_blob_key").notNull().default(""),
+  pdfFileName: text("pdf_file_name").notNull().default(""),
+  pdfMimeType: text("pdf_mime_type").notNull().default(""),
+  pdfSizeBytes: integer("pdf_size_bytes").notNull().default(0),
+  createdAt: ts("created_at"),
+});
+
+// Archivos de contexto de una solicitud (migración 0043): hasta 5
+// por solicitud — imagen, video o PDF — que complementan la
+// descripción para que el profesional cotice con más información.
+// `kind` es "image" | "video" | "pdf" (enum a nivel de aplicación).
+// Los bytes viven como blob con clave imposible de adivinar.
+export const requestAttachments = sqliteTable("request_attachments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  requestId: integer("request_id")
+    .notNull()
+    .references(() => requests.id),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  kind: text("kind").notNull().default(""),
+  fileName: text("file_name").notNull().default(""),
+  mimeType: text("mime_type").notNull().default(""),
+  sizeBytes: integer("size_bytes").notNull().default(0),
+  blobKey: text("blob_key").notNull().default(""),
   createdAt: ts("created_at"),
 });
 
@@ -574,7 +607,7 @@ export const subscriptions = sqliteTable("subscriptions", {
   userId: integer("user_id")
     .notNull()
     .references(() => users.id),
-  plan: text("plan", { enum: ["client", "professional"] }).notNull(),
+  plan: text("plan", { enum: ["client", "professional", "company"] }).notNull(),
   status: text("status", { enum: ["active", "cancelled", "past_due"] })
     .notNull()
     .default("active"),

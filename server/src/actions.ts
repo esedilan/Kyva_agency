@@ -5,7 +5,7 @@
 // the owner expressly activates real charges.
 
 import { defineAction, definePrivilegedContracts, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import * as schema from "./schema.js";
 
 // The one host contract KYVA declares (reading the deployment's
@@ -488,7 +488,7 @@ async function refundHeldEscrowContract(db: Db, c: ContractRow): Promise<boolean
     db.update(schema.contracts).set({ status: "refunded", refundFromStatus: "", escrowStatus: "none", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id)),
     db.update(schema.payouts).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.payouts.paymentId, pay.id)),
   ]);
-  await notify(db, c.clientId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.`);
+  await notify(db, c.clientId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.`, `contract:${c.id}`);
   return true;
 }
 
@@ -925,11 +925,11 @@ async function settleContractPayment(
     })
     .where(eq(schema.contracts.id, contract.id));
   if (mode === "immediate") {
-    await notify(db, contract.professionalId, "payment", `Pago confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Puedes verla en KYVA WALLET.`);
-    await notify(db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`);
+    await notify(db, contract.professionalId, "payment", `Pago confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Puedes verla en KYVA WALLET.`, `contract:${contract.id}`);
+    await notify(db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`);
   } else {
-    await notify(db, contract.professionalId, "payment", `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.`);
-    await notify(db, payerId, "payment", `Pago protegido registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`);
+    await notify(db, contract.professionalId, "payment", `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.`, `contract:${contract.id}`);
+    await notify(db, payerId, "payment", `Pago protegido registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`);
   }
   return { paymentId: pay!.id, reference, commission, proNet, payoutId: payout!.id, payoutReference, mode, discountApplied };
 }
@@ -963,10 +963,10 @@ async function releaseEscrow(db: Db, contract: ContractRow, auto: boolean): Prom
   const net = pay.proNetMxn > 0 ? pay.proNetMxn : splitServicePayment(pay.amount).proNet;
   await notify(db, contract.professionalId, "payment", auto
     ? `KYVA ESCROW liberó tu liquidación de “${contract.title}”: pasaron 48 horas desde la entrega sin respuesta del cliente, así que tu neto de ${moneyFmt(net)} (95%) quedó GARANTIZADO a tu nombre.`
-    : `El cliente aprobó la entrega de “${contract.title}”: tu liquidación retenida de ${moneyFmt(net)} (95%) quedó GARANTIZADA a tu nombre en KYVA WALLET.`);
+    : `El cliente aprobó la entrega de “${contract.title}”: tu liquidación retenida de ${moneyFmt(net)} (95%) quedó GARANTIZADA a tu nombre en KYVA WALLET.`, `contract:${contract.id}`);
   await notify(db, contract.clientId, "payment", auto
     ? `KYVA ESCROW liberó automáticamente el pago de “${contract.title}” al cumplirse 48 horas desde la entrega sin tu respuesta. Si algo salió mal, aún puedes abrir una disputa en KYVA RESOLVE.`
-    : `Liberaste el pago protegido de “${contract.title}”: el profesional ya tiene garantizado su 95% (${moneyFmt(net)}).`);
+    : `Liberaste el pago protegido de “${contract.title}”: el profesional ya tiene garantizado su 95% (${moneyFmt(net)}).`, `contract:${contract.id}`);
   return true;
 }
 
@@ -1013,8 +1013,8 @@ async function maybeRewardReferral(db: Db, clientId: number): Promise<void> {
   await creditWallet(db, r.referrerId, REFERRAL_REWARD_MXN);
   await creditWallet(db, clientId, REFERRAL_REWARD_MXN);
   const guest = await db.select().from(schema.users).where(eq(schema.users.id, clientId)).limit(1);
-  await notify(db, r.referrerId, "referral", `¡Tu invitado ${guest[0]?.name ?? ""} completó su primera contratación en KYVA! Te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET (no son créditos: no vencen).`);
-  await notify(db, clientId, "referral", `Completaste tu primera contratación en KYVA: te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET por haber llegado con invitación. ¡Gracias por confiar en KYVA!`);
+  await notify(db, r.referrerId, "referral", `¡Tu invitado ${guest[0]?.name ?? ""} completó su primera contratación en KYVA! Te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET (no son créditos: no vencen).`, "wallet");
+  await notify(db, clientId, "referral", `Completaste tu primera contratación en KYVA: te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET por haber llegado con invitación. ¡Gracias por confiar en KYVA!`, "wallet");
 }
 
 /** Generates the account's shareable referral code on first use. */
@@ -1055,7 +1055,7 @@ async function notifyDemandSearches(db: Db, request: typeof schema.requests.$inf
     if (await isSuspended(db, s.userId)) continue;
     if (savedSearchMatchesRequest(s, request)) {
       notified.add(s.userId);
-      await notify(db, s.userId, "search_alert", `Alerta de demanda: nueva solicitud que coincide con tu búsqueda guardada — “${request.title}” (${request.category}${request.location ? `, ${request.location}` : ""}).`);
+      await notify(db, s.userId, "search_alert", `Alerta de demanda: nueva solicitud que coincide con tu búsqueda guardada — “${request.title}” (${request.category}${request.location ? `, ${request.location}` : ""}).`, `request:${request.id}`);
     }
   }
 }
@@ -1361,8 +1361,8 @@ async function maybeReverseReferralReward(db: Db, clientId: number): Promise<voi
   await db.update(schema.referrals).set({ status: "invited", rewardMxn: 0, rewardedAt: null }).where(eq(schema.referrals.id, r.id));
   await creditWallet(db, r.referrerId, -REFERRAL_REWARD_MXN);
   await creditWallet(db, clientId, -REFERRAL_REWARD_MXN);
-  await notify(db, r.referrerId, "referral", `La primera contratación de tu invitado fue reembolsada, así que la recompensa de referido de ${moneyFmt(REFERRAL_REWARD_MXN)} se retiró de tu KYVA WALLET. Si tu invitado completa otra contratación, la recompensa se acredita de nuevo.`);
-  await notify(db, clientId, "referral", `Tu contratación reembolsada era tu primera contratación completada, así que la recompensa de referido de ${moneyFmt(REFERRAL_REWARD_MXN)} se retiró de tu KYVA WALLET. Cuando completes otra contratación, la recompensa se acredita de nuevo.`);
+  await notify(db, r.referrerId, "referral", `La primera contratación de tu invitado fue reembolsada, así que la recompensa de referido de ${moneyFmt(REFERRAL_REWARD_MXN)} se retiró de tu KYVA WALLET. Si tu invitado completa otra contratación, la recompensa se acredita de nuevo.`, "wallet");
+  await notify(db, clientId, "referral", `Tu contratación reembolsada era tu primera contratación completada, así que la recompensa de referido de ${moneyFmt(REFERRAL_REWARD_MXN)} se retiró de tu KYVA WALLET. Cuando completes otra contratación, la recompensa se acredita de nuevo.`, "wallet");
 }
 
 /** Opens the refund request: ledger row + full email to Dilan + pending
@@ -1454,8 +1454,8 @@ async function openRefundRequest(
     bodyText: lines.join("\n"),
     replyTo: client[0]?.email ?? "",
   });
-  await notify(db, contract.clientId, "payment", `Tu solicitud de reembolso de “${contract.title}” quedó en revisión por el súper admin de KYVA. Dilan se pondrá en contacto con el proveedor. Te avisaremos en cuanto se decida; mientras tanto no se mueve dinero.`);
-  await notify(db, contract.professionalId, "payment", `El cliente solicitó un reembolso de “${contract.title}”. Quedó en revisión por el súper admin de KYVA: Dilan se pondrá en contacto contigo. Mientras tanto no se mueve dinero y tu liquidación se mantiene.`);
+  await notify(db, contract.clientId, "payment", `Tu solicitud de reembolso de “${contract.title}” quedó en revisión por el súper admin de KYVA. Dilan se pondrá en contacto con el proveedor. Te avisaremos en cuanto se decida; mientras tanto no se mueve dinero.`, `contract:${contract.id}`);
+  await notify(db, contract.professionalId, "payment", `El cliente solicitó un reembolso de “${contract.title}”. Quedó en revisión por el súper admin de KYVA: Dilan se pondrá en contacto contigo. Mientras tanto no se mueve dinero y tu liquidación se mantiene.`, `contract:${contract.id}`);
   return reqId;
 }
 
@@ -3289,10 +3289,14 @@ async function conversationAccess(db: Db, conv: ConvRow, senderId: number): Prom
     return { canSend: false, reason: "purchase_required", needsPlan: "" };
   }
   const plan = conv.clientId === senderId ? "client" : "professional";
-  if ((await activeSub(db, senderId, plan as "client" | "professional")) !== null) {
+  // Either side's membership opens the channel: the matching role
+  // plan, or KYVA BUSINESS, which covers both sides for companies
+  // (including a company that still holds a legacy $50 role plan).
+  if (await hasSidePlan(db, senderId, plan)) {
     return { canSend: true, reason: "membership", needsPlan: "" };
   }
-  return { canSend: false, reason: "plan_required", needsPlan: plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL" };
+  const sender = (await db.select().from(schema.users).where(eq(schema.users.id, senderId)).limit(1))[0];
+  return { canSend: false, reason: "plan_required", needsPlan: sender?.accountType === "company" ? "KYVA BUSINESS" : planDisplayName(plan) };
 }
 
 /** The user-facing rejection for a locked conversation, by side. */
@@ -3306,6 +3310,12 @@ function chatLockedError(conv: ConvRow, senderId: number, access: ChatAccess): E
         ? "Para escribirle a este proveedor primero contrata su asesoría o algún servicio de su portafolio: en cuanto tu pago se confirme, el chat se desbloquea automáticamente."
         : "Esta conversación está en solo lectura: se desbloquea cuando el cliente contrate un servicio de tu portafolio.",
     );
+  }
+  if (access.reason === "plan_required") {
+    // The plan the sender actually needs (KYVA BUSINESS is $99,
+    // the role plans $50) — named in the error, never a bare price.
+    const price = access.needsPlan === "KYVA BUSINESS" ? 99 : 50;
+    return new Error(`La mensajería privada requiere tu membresía activa. Activa ${access.needsPlan} en Planes por $${price} MXN/mes.`);
   }
   return new Error("La mensajería privada requiere tu membresía activa. Actívala en Planes por $50 MXN/mes.");
 }
@@ -3455,7 +3465,7 @@ async function chatHasPendingObligations(db: Db, conv: ConvRow): Promise<boolean
 // can only ever be hidden "for me".
 const DELETE_FOR_EVERYONE_KINDS = new Set(["text", "image", "document", "voice", "location"]);
 
-async function activeSub(db: Db, userId: number, plan: "client" | "professional") {
+async function activeSub(db: Db, userId: number, plan: "client" | "professional" | "company") {
   const rows = await db
     .select()
     .from(schema.subscriptions)
@@ -3468,6 +3478,26 @@ async function activeSub(db: Db, userId: number, plan: "client" | "professional"
     );
   const now = Date.now();
   return rows.find((r) => r.currentPeriodEnd.getTime() > now) ?? null;
+}
+
+// KYVA BUSINESS (company plan): one $99 MXN/month membership that
+// unlocks BOTH sides — the company requests and offers with a single
+// plan instead of buying the two $50 role memberships ($100/month).
+// The 95/5 commission is untouched: it lives in the single
+// commissionRate constant and splitServicePayment, with no branch by
+// account type anywhere.
+type PlanKey = "client" | "professional" | "company";
+function priceForPlan(plan: PlanKey): number {
+  return plan === "company" ? 99 : 50;
+}
+function planDisplayName(plan: PlanKey): string {
+  return plan === "client" ? "KYVA CLIENT" : plan === "professional" ? "KYVA PROFESSIONAL" : "KYVA BUSINESS";
+}
+// Either side's gate, satisfied by the matching role plan OR by the
+// company plan (which covers both sides, including companies that
+// still hold a legacy $50 role membership from before KYVA BUSINESS).
+async function hasSidePlan(db: Db, userId: number, plan: "client" | "professional"): Promise<boolean> {
+  return (await activeSub(db, userId, plan)) !== null || (await activeSub(db, userId, "company")) !== null;
 }
 
 // ---------- duplicate professional-profile guard (owner rule) ----------
@@ -4678,6 +4708,10 @@ const proposalShape = z.object({
   requestId: z.number(),
   professionalId: z.number(),
   professionalName: z.string(),
+  // Public profile id of the professional (0 when the profile was
+  // removed): the requester opens it from the proposal card with
+  // "Ver perfil" instead of guessing from the name.
+  profileId: z.number(),
   serviceName: z.string(),
   description: z.string(),
   scope: z.string(),
@@ -4689,18 +4723,25 @@ const proposalShape = z.object({
   // True when the proposing professional is suspended: the proposal
   // can be rejected but never accepted or changed.
   professionalSuspended: z.boolean(),
+  // PDF extra del profesional (migración 0043): "" when the proposal
+  // carries none. pdfUrl is the download link (blob URL).
+  pdfUrl: z.string(),
+  pdfFileName: z.string(),
+  pdfSizeBytes: z.number(),
   createdAt: z.string(),
 });
 
 type ProposalRow = typeof schema.proposals.$inferSelect;
 
-async function toProposal(db: Db, p: ProposalRow) {
+async function toProposal(db: Db, p: ProposalRow, ctx?: Ctx) {
   const pro = await db.select().from(schema.users).where(eq(schema.users.id, p.professionalId)).limit(1);
+  const profRows = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, p.professionalId)).limit(1);
   return {
     id: p.id,
     requestId: p.requestId,
     professionalId: p.professionalId,
     professionalName: pro[0]?.name ?? "",
+    profileId: profRows[0]?.id ?? 0,
     serviceName: p.serviceName,
     description: p.description,
     scope: p.scope,
@@ -4710,9 +4751,49 @@ async function toProposal(db: Db, p: ProposalRow) {
     terms: p.terms,
     status: p.status,
     professionalSuspended: pro[0]?.status === "suspended",
+    pdfUrl: p.pdfBlobKey && ctx ? await blobUrl(ctx, p.pdfBlobKey) : "",
+    pdfFileName: p.pdfFileName ?? "",
+    pdfSizeBytes: p.pdfSizeBytes ?? 0,
     createdAt: p.createdAt.toISOString(),
   };
 }
+
+// ---------- request attachments (0043) ----------
+
+const attachmentShape = z.object({
+  id: z.number(),
+  requestId: z.number(),
+  kind: z.string(),
+  fileName: z.string(),
+  mimeType: z.string(),
+  sizeBytes: z.number(),
+  url: z.string(),
+});
+
+type RequestAttachmentRow = typeof schema.requestAttachments.$inferSelect;
+
+async function toAttachment(ctx: Ctx, a: RequestAttachmentRow) {
+  return {
+    id: a.id,
+    requestId: a.requestId,
+    kind: a.kind,
+    fileName: a.fileName,
+    mimeType: a.mimeType,
+    sizeBytes: a.sizeBytes,
+    url: await blobUrl(ctx, a.blobKey),
+  };
+}
+
+/** File name for image/video uploads: same hygiene as document names — no paths, no control chars, max 120. */
+function sanitizeUploadFileName(fileName: string): string {
+  const base = fileName.split(/[\\/]/).pop()?.trim() ?? "";
+  if (!base || base.length > 120 || base === "." || base === ".." || /[\u0000-\u001f]/.test(base)) {
+    throw new Error("El nombre del archivo no es válido.");
+  }
+  return base;
+}
+
+const MAX_REQUEST_ATTACHMENTS = 5;
 
 const subscriptionShape = z.object({
   id: z.number(),
@@ -4792,7 +4873,7 @@ const CATALOG_EXPECTED: Array<{ name: string; email: string }> = [
 ];
 
 const SCHEMA_TABLES: string[] = [
-  "users", "categories", "profiles", "services", "requests", "proposals",
+  "users", "categories", "profiles", "services", "requests", "request_attachments", "proposals",
   "conversations", "messages", "favorites", "contracts", "payments",
   "payouts", "security_events", "subscriptions", "reviews",
   "notifications", "verifications", "wallet_deposits", "bookings",
@@ -4890,16 +4971,17 @@ async function expireMpPayments(db: Db): Promise<void> {
 }
 
 /** Membership activation shared by the Mercado Pago rail (mirrors `subscribe`). */
-async function activateSubscriptionMp(db: Db, userId: number, plan: "client" | "professional", method: PayMethod, reference: string) {
+async function activateSubscriptionMp(db: Db, userId: number, plan: PlanKey, method: PayMethod, reference: string) {
+  const price = priceForPlan(plan);
   await db.insert(schema.payments).values({
     userId,
     kind: "subscription",
     plan,
-    amount: 50,
+    amount: price,
     method,
     status: "confirmed_test",
     reference,
-    commissionMxn: 50,
+    commissionMxn: price,
     proNetMxn: 0,
   });
   const now = new Date();
@@ -4917,9 +4999,9 @@ async function activateSubscriptionMp(db: Db, userId: number, plan: "client" | "
   } else {
     await db
       .insert(schema.subscriptions)
-      .values({ userId, plan, status: "active", priceMxn: 50, startedAt: now, currentPeriodEnd: end });
+      .values({ userId, plan, status: "active", priceMxn: price, startedAt: now, currentPeriodEnd: end });
   }
-  await notify(db, userId, "subscription", `Tu membresía ${plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL"} pagada con Mercado Pago está activa hasta el ${end.toLocaleDateString("es-MX")}.`);
+  await notify(db, userId, "subscription", `Tu membresía ${planDisplayName(plan)} pagada con Mercado Pago está activa hasta el ${end.toLocaleDateString("es-MX")}.`, "membership");
 }
 
 /** Wallet deposit effect shared by the Mercado Pago rail (2% fee, mirrors `depositWallet`). */
@@ -4928,7 +5010,7 @@ async function applyWalletDepositMp(db: Db, userId: number, gross: number, metho
   const netMxn = gross - feeMxn;
   await db.insert(schema.walletDeposits).values({ userId, grossMxn: gross, feeMxn, netMxn, method, reference });
   await creditWallet(db, userId, netMxn);
-  await notify(db, userId, "payment", `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${reference}.`);
+  await notify(db, userId, "payment", `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${reference}.`, "wallet");
 }
 
 /**
@@ -4958,7 +5040,7 @@ async function applyMpEffects(db: Db, mp: MpRow): Promise<void> {
     if (existing.length > 0) throw new Error("Este pago ya fue registrado (protección contra pagos duplicados).");
     await settleContractPayment(db, c, mp.userId, ledgerMethod);
   } else if (mp.purpose === "subscription") {
-    const plan = mp.plan === "professional" ? "professional" : "client";
+    const plan: PlanKey = mp.plan === "professional" ? "professional" : mp.plan === "company" ? "company" : "client";
     const current = await activeSub(db, mp.userId, plan);
     if (current) throw new Error("Ya tienes esta membresía activa: el pago llegó después de otra activación. KYVA ADMIN debe revisar la devolución.");
     await activateSubscriptionMp(db, mp.userId, plan, ledgerMethod, mp.reference);
@@ -5077,8 +5159,8 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
   const paidLogs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
   const paidTotal = paidLogs.filter((l) => l.status === "paid").reduce((a, l) => a + l.totalAmountMxn, 0);
   await db.update(schema.contracts).set({ amount: paidTotal, updatedAt: now }).where(eq(schema.contracts.id, c.id));
-  await notify(db, c.professionalId, "payment", `Semana pagada (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.`);
-  await notify(db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}).`);
+  await notify(db, c.professionalId, "payment", `Semana pagada (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.`, `contract:${c.id}`);
+  await notify(db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}).`, `contract:${c.id}`);
   return { paymentId: pay!.id, reference, commission, proNet, payoutReference };
 }
 
@@ -5123,14 +5205,15 @@ async function applyPaymentVerification(db: Db, v: PaymentVerificationRow): Prom
     const netMxn = v.amountMxn - feeMxn;
     await db.insert(schema.walletDeposits).values({ userId: v.userId, grossMxn: v.amountMxn, feeMxn, netMxn, method: "spei", reference: v.reference });
     await creditWallet(db, v.userId, netMxn);
-    await notify(db, v.userId, "payment", `Depósito SPEI verificado y acreditado a tu KYVA WALLET: ${moneyFmt(v.amountMxn)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${v.reference}.`);
+    await notify(db, v.userId, "payment", `Depósito SPEI verificado y acreditado a tu KYVA WALLET: ${moneyFmt(v.amountMxn)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${v.reference}.`, "wallet");
     return;
   }
   // Subscription paid by SPEI through KYVA PAY.
-  const plan = v.plan === "professional" ? "professional" : "client";
+  const plan: PlanKey = v.plan === "professional" ? "professional" : v.plan === "company" ? "company" : "client";
+  const price = priceForPlan(plan);
   const current = await activeSub(db, v.userId, plan);
   if (current) throw new Error("El usuario ya tiene esta membresía activa: el pago llegó después de otra activación. Revisa la devolución manualmente.");
-  await db.insert(schema.payments).values({ userId: v.userId, kind: "subscription", plan, amount: 50, method: "spei", status: "confirmed_test", reference: v.reference, commissionMxn: 50, proNetMxn: 0 });
+  await db.insert(schema.payments).values({ userId: v.userId, kind: "subscription", plan, amount: price, method: "spei", status: "confirmed_test", reference: v.reference, commissionMxn: price, proNetMxn: 0 });
   const now = new Date();
   const end = new Date(now.getTime() + 30 * 864e5);
   const cancelled = await db
@@ -5141,9 +5224,9 @@ async function applyPaymentVerification(db: Db, v: PaymentVerificationRow): Prom
   if (cancelled[0]) {
     await db.update(schema.subscriptions).set({ status: "active", startedAt: now, currentPeriodEnd: end }).where(eq(schema.subscriptions.id, cancelled[0].id));
   } else {
-    await db.insert(schema.subscriptions).values({ userId: v.userId, plan, status: "active", priceMxn: 50, startedAt: now, currentPeriodEnd: end });
+    await db.insert(schema.subscriptions).values({ userId: v.userId, plan, status: "active", priceMxn: price, startedAt: now, currentPeriodEnd: end });
   }
-  await notify(db, v.userId, "subscription", `Tu membresía ${plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL"} pagada por SPEI quedó activa hasta el ${end.toLocaleDateString("es-MX")}.`);
+  await notify(db, v.userId, "subscription", `Tu membresía ${planDisplayName(plan)} pagada por SPEI quedó activa hasta el ${end.toLocaleDateString("es-MX")}.`, "membership");
 }
 
 // ---------- Fiscal data (CFDI) ----------
@@ -5581,7 +5664,7 @@ export const Actions = {
       await ensureReferralCode(db, u!.id);
       if (referrerId !== null && referrerId !== u!.id) {
         await db.insert(schema.referrals).values({ referrerId, referredId: u!.id, status: "invited" });
-        await notify(db, referrerId, "referral", `${args.name} se registró en KYVA con tu invitación. Cuando complete su primera contratación, ambos recibirán ${moneyFmt(REFERRAL_REWARD_MXN)} reales en su KYVA WALLET.`);
+        await notify(db, referrerId, "referral", `${args.name} se registró en KYVA con tu invitación. Cuando complete su primera contratación, ambos recibirán ${moneyFmt(REFERRAL_REWARD_MXN)} reales en su KYVA WALLET.`, "wallet");
       }
       await notifyKyvaForm(ctx, db, {
         form: "registration",
@@ -5945,7 +6028,7 @@ export const Actions = {
         .set({ passwordHash: await hashPassword(args.newPassword) })
         .where(eq(schema.users.id, u.id));
       await revokeSessions(db, u.id);
-      await notify(db, u.id, "security", "La contraseña de tu cuenta KYVA se cambió correctamente.");
+      await notify(db, u.id, "security", "La contraseña de tu cuenta KYVA se cambió correctamente.", "account");
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -6032,7 +6115,7 @@ export const Actions = {
         for (const a of admins) {
           await notify(db, a.id, "security", emailed
             ? `Recuperación de contraseña: ${u.name} (${u.email}) pidió restablecer su contraseña y su código de 6 dígitos ya se envió automáticamente a su correo. La solicitud queda en la cola de KYVA ADMIN como respaldo.`
-            : `Solicitud de recuperación de contraseña: ${u.name} (${u.email}) pidió restablecer su contraseña. El envío automático por correo no está disponible, así que quedó en la cola de KYVA ADMIN: verifica su identidad antes de generar su código.`);
+            : `Solicitud de recuperación de contraseña: ${u.name} (${u.email}) pidió restablecer su contraseña. El envío automático por correo no está disponible, así que quedó en la cola de KYVA ADMIN: verifica su identidad antes de generar su código.`, "admin");
         }
       }
       ctx.invalidateQueries();
@@ -6170,7 +6253,7 @@ export const Actions = {
         .update(schema.passwordResets)
         .set({ status: "cancelled", updatedAt: new Date() })
         .where(and(eq(schema.passwordResets.userId, u.id), inArray(schema.passwordResets.status, ["pending", "code_issued"])));
-      await notify(db, u.id, "security", "La contraseña de tu cuenta KYVA se restableció correctamente. Si no fuiste tú, contacta a soporte KYVA de inmediato.");
+      await notify(db, u.id, "security", "La contraseña de tu cuenta KYVA se restableció correctamente. Si no fuiste tú, contacta a soporte KYVA de inmediato.", "account");
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -6232,7 +6315,7 @@ export const Actions = {
         .update(schema.users)
         .set(args.kind === "email" ? { emailVerified: true } : { phoneVerified: true })
         .where(eq(schema.users.id, args.userId));
-      await notify(db, args.userId, "verification", args.kind === "email" ? "Tu correo quedó verificado." : "Tu teléfono quedó verificado.");
+      await notify(db, args.userId, "verification", args.kind === "email" ? "Tu correo quedó verificado." : "Tu teléfono quedó verificado.", "verification");
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -6585,7 +6668,7 @@ export const Actions = {
       }
       await setSetting(db, "google_client_id", args.clientId);
       await setSetting(db, "google_client_secret", args.clientSecret);
-      await notify(db, args.adminId, "security", "El inicio de sesión con Google quedó configurado y activo en KYVA.");
+      await notify(db, args.adminId, "security", "El inicio de sesión con Google quedó configurado y activo en KYVA.", "admin");
       await logAdminAction(db, {
         actorId: admin[0].id,
         actorName: admin[0].name,
@@ -6647,7 +6730,7 @@ export const Actions = {
       }
       await setSetting(db, "resend_api_key", args.apiKey);
       await setSetting(db, "resend_from_email", args.fromEmail);
-      await notify(db, args.adminId, "security", "El correo automático de KYVA (Resend) quedó configurado: los códigos de recuperación ya se envían solos al correo de cada cuenta.");
+      await notify(db, args.adminId, "security", "El correo automático de KYVA (Resend) quedó configurado: los códigos de recuperación ya se envían solos al correo de cada cuenta.", "admin");
       await logAdminAction(db, {
         actorId: admin[0].id,
         actorName: admin[0].name,
@@ -7004,6 +7087,7 @@ export const Actions = {
       const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1);
       const svc = await db.select().from(schema.services).where(eq(schema.services.id, args.serviceId)).limit(1);
       if (!prof[0] || !svc[0] || svc[0].profileId !== prof[0].id) throw new Error("Servicio no encontrado.");
+      if (svc[0].deletedAt) throw new Error("Este proyecto ya fue eliminado.");
       await assertAccountActive(db, args.userId);
       await db
         .update(schema.services)
@@ -7030,8 +7114,42 @@ export const Actions = {
       const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1);
       const svc = await db.select().from(schema.services).where(eq(schema.services.id, args.serviceId)).limit(1);
       if (!prof[0] || !svc[0] || svc[0].profileId !== prof[0].id) throw new Error("Servicio no encontrado.");
+      if (svc[0].deletedAt) throw new Error("Este proyecto ya fue eliminado.");
       await assertAccountActive(db, args.userId);
       await db.update(schema.services).set({ active: args.active }).where(eq(schema.services.id, args.serviceId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteService: defineAction({
+    description: "Soft-deletes one of the professional's own projects (services): it leaves the marketplace and the owner's list, but its contracts, conversations and reviews keep working. Blocked while the project has live contracts.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      serviceId: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1);
+      const svc = await db.select().from(schema.services).where(eq(schema.services.id, args.serviceId)).limit(1);
+      if (!prof[0] || !svc[0] || svc[0].profileId !== prof[0].id) throw new Error("Servicio no encontrado.");
+      if (svc[0].deletedAt) throw new Error("Este proyecto ya fue eliminado.");
+      await assertAccountActive(db, args.userId);
+      // Live contracts still need this project: pending payment,
+      // paid, in progress, delivered, refund requested or disputed.
+      // Only terminal contracts (completed / cancelled / refunded)
+      // let the project go.
+      const live = await db
+        .select({ id: schema.contracts.id })
+        .from(schema.contracts)
+        .where(and(eq(schema.contracts.serviceId, args.serviceId), inArray(schema.contracts.status, ["pending_payment", "paid", "in_progress", "delivered", "refund_requested", "disputed"])))
+        .limit(1);
+      if (live[0]) throw new Error("No se puede eliminar: este proyecto tiene contrataciones activas. Termínalas o cancélalas primero desde Mis contrataciones.");
+      await db
+        .update(schema.services)
+        .set({ deletedAt: new Date(), active: false })
+        .where(eq(schema.services.id, args.serviceId));
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -7045,7 +7163,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1);
       if (!prof[0]) return { services: [] };
-      const rows = await db.select().from(schema.services).where(eq(schema.services.profileId, prof[0].id)).orderBy(desc(schema.services.id));
+      const rows = await db.select().from(schema.services).where(and(eq(schema.services.profileId, prof[0].id), isNull(schema.services.deletedAt))).orderBy(desc(schema.services.id));
       return { services: rows.map(toService) };
     },
   }),
@@ -7099,7 +7217,7 @@ export const Actions = {
       const matches = allMatches.filter((m) => !suspendedMatch.has(m.userId));
       for (const m of matches) {
         if (m.userId !== args.clientId) {
-          await notify(db, m.userId, "request_match", `Nueva solicitud en ${args.category}: “${args.title}”.`);
+          await notify(db, m.userId, "request_match", `Nueva solicitud en ${args.category}: “${args.title}”.`, `request:${r!.id}`);
         }
       }
       // Saved-search alerts: professionals who saved a matching demand
@@ -7175,7 +7293,7 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.requests)
-        .where(eq(schema.requests.clientId, args.userId))
+        .where(and(eq(schema.requests.clientId, args.userId), ne(schema.requests.status, "removed")))
         .orderBy(desc(schema.requests.id));
       return { requests: await Promise.all(rows.map((r) => toRequest(db, r))) };
     },
@@ -7193,8 +7311,39 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.requests).where(eq(schema.requests.id, args.requestId)).limit(1);
       if (!rows[0] || rows[0].clientId !== args.userId) throw new Error("Solicitud no encontrada.");
+      if (rows[0].status === "removed") throw new Error("Esta solicitud fue eliminada y ya no se puede reabrir.");
       await assertAccountActive(db, args.userId);
       await db.update(schema.requests).set({ status: args.status }).where(eq(schema.requests.id, args.requestId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteRequest: defineAction({
+    description: "Soft-deletes one of the client's own requests (status removed): it leaves the board and the owner's list, but its proposals, conversations and contracts stay intact. Blocked while the request has live contracts.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      requestId: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.requests).where(eq(schema.requests.id, args.requestId)).limit(1);
+      if (!rows[0] || rows[0].clientId !== args.userId) throw new Error("Solicitud no encontrada.");
+      if (rows[0].status === "removed") throw new Error("Esta solicitud ya fue eliminada.");
+      await assertAccountActive(db, args.userId);
+      // Live contracts (born from an accepted proposal of this
+      // request) still need it: pending payment, paid, in progress,
+      // delivered, refund requested or disputed. Only terminal
+      // contracts (completed / cancelled / refunded) let it go.
+      const live = await db
+        .select({ id: schema.contracts.id })
+        .from(schema.contracts)
+        .innerJoin(schema.proposals, eq(schema.proposals.id, schema.contracts.proposalId))
+        .where(and(eq(schema.proposals.requestId, args.requestId), inArray(schema.contracts.status, ["pending_payment", "paid", "in_progress", "delivered", "refund_requested", "disputed"])))
+        .limit(1);
+      if (live[0]) throw new Error("No se puede eliminar: esta solicitud tiene contrataciones activas. Termínalas o cancélalas primero desde Mis contrataciones.");
+      await db.update(schema.requests).set({ status: "removed" }).where(eq(schema.requests.id, args.requestId));
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -7257,6 +7406,7 @@ export const Actions = {
       request: requestShape,
       proposals: z.array(proposalShape),
       myProposal: proposalShape.nullable(),
+      attachments: z.array(attachmentShape),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -7278,14 +7428,115 @@ export const Actions = {
         .from(schema.proposals)
         .where(eq(schema.proposals.requestId, args.requestId))
         .orderBy(desc(schema.proposals.id));
-      const all = await Promise.all(propRows.map((p) => toProposal(db, p)));
+      const all = await Promise.all(propRows.map((p) => toProposal(db, p, ctx)));
       const isOwner = args.viewerId === request.clientId;
       const mine = all.find((p) => p.professionalId === args.viewerId) ?? null;
+      const attRows = await db
+        .select()
+        .from(schema.requestAttachments)
+        .where(eq(schema.requestAttachments.requestId, args.requestId))
+        .orderBy(asc(schema.requestAttachments.id));
       return {
         request,
         proposals: isOwner ? all : [],
         myProposal: mine,
+        attachments: await Promise.all(attRows.map((r) => toAttachment(ctx, r))),
       };
+    },
+  }),
+
+  // ---------- request attachments (0043) ----------
+  // Context files on a request (image, video or PDF, max 5): the
+  // client attaches them so professionals quote with more than a
+  // description. Same storage and anti-disguise rules as chat
+  // documents — magic-byte validation, unguessable blob key — and the
+  // table only holds metadata plus that key.
+
+  uploadRequestAttachment: defineAction({
+    description: "Uploads one context file (image, video or PDF) to one of the client's own open requests. Max 5 files per request.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      requestId: z.number().int().positive(),
+      file: z.object({
+        dataBase64: z.string().min(100).max(42_000_000),
+        mimeType: z.string().min(3).max(80),
+        fileName: z.string().max(160).default(""),
+      }),
+    }),
+    response: z.object({ attachment: attachmentShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const reqRows = await db.select().from(schema.requests).where(eq(schema.requests.id, args.requestId)).limit(1);
+      const req = reqRows[0];
+      if (!req || req.clientId !== args.userId) throw new Error("Solicitud no encontrada.");
+      await assertAccountActive(db, args.userId);
+      if (req.status !== "open") throw new Error("Solo puedes agregar archivos a una solicitud abierta.");
+      const existing = await db.select().from(schema.requestAttachments).where(eq(schema.requestAttachments.requestId, args.requestId));
+      if (existing.length >= MAX_REQUEST_ATTACHMENTS) throw new Error("Esta solicitud ya tiene el máximo de 5 archivos.");
+      const mime = args.file.mimeType;
+      let kind: string;
+      let bytes: Uint8Array;
+      let fileName: string;
+      if (mime.startsWith("image/")) {
+        bytes = decodeImageUpload(args.file.dataBase64, mime);
+        kind = "image";
+        fileName = sanitizeUploadFileName(args.file.fileName || `archivo.${mime === "image/jpeg" ? "jpg" : mime === "image/png" ? "png" : "webp"}`);
+      } else if (mime.startsWith("video/")) {
+        bytes = decodeVideoUpload(args.file.dataBase64, mime);
+        kind = "video";
+        fileName = sanitizeUploadFileName(args.file.fileName || `archivo.${mime === "video/mp4" ? "mp4" : mime === "video/webm" ? "webm" : "mov"}`);
+      } else if (mime === "application/pdf") {
+        const doc = decodeDocumentUpload(args.file.dataBase64, mime, args.file.fileName || "documento.pdf");
+        bytes = doc.bytes;
+        kind = "pdf";
+        fileName = doc.fileName;
+      } else {
+        throw new Error("Solo puedes subir imágenes (JPG, PNG, WebP), videos (MP4, WebM, MOV) o PDF.");
+      }
+      const blobKey = unguessableBlobKey("request-attachments", args.userId, kind);
+      await ctx.blobs.put(blobKey, bytes, { contentType: mime });
+      const [row] = await db
+        .insert(schema.requestAttachments)
+        .values({ requestId: args.requestId, userId: args.userId, kind, fileName, mimeType: mime, sizeBytes: bytes.length, blobKey })
+        .returning();
+      ctx.invalidateQueries();
+      return { attachment: await toAttachment(ctx, row!) };
+    },
+  }),
+
+  deleteRequestAttachment: defineAction({
+    description: "Deletes one of the client's own request attachments (the unguessable blob key becomes unreachable with the row).",
+    request: z.object({
+      userId: z.number().int().positive(),
+      attachmentId: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.requestAttachments).where(eq(schema.requestAttachments.id, args.attachmentId)).limit(1);
+      const att = rows[0];
+      if (!att || att.userId !== args.userId) throw new Error("Archivo no encontrado.");
+      await assertAccountActive(db, args.userId);
+      const reqRows = await db.select().from(schema.requests).where(eq(schema.requests.id, att.requestId)).limit(1);
+      if (!reqRows[0] || reqRows[0].status !== "open") throw new Error("Solo puedes quitar archivos de una solicitud abierta.");
+      await db.delete(schema.requestAttachments).where(eq(schema.requestAttachments.id, args.attachmentId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  listRequestAttachments: defineAction({
+    description: "Lists the context files of one request, oldest first (visible to anyone who can view the request).",
+    request: z.object({ requestId: z.number().int().positive() }),
+    response: z.object({ attachments: z.array(attachmentShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.requestAttachments)
+        .where(eq(schema.requestAttachments.requestId, args.requestId))
+        .orderBy(asc(schema.requestAttachments.id));
+      return { attachments: await Promise.all(rows.map((r) => toAttachment(ctx, r))) };
     },
   }),
 
@@ -7303,6 +7554,13 @@ export const Actions = {
       deliveryTime: z.string().trim().max(80).default(""),
       deliverables: z.string().trim().max(500).default(""),
       terms: z.string().trim().max(500).default(""),
+      // Optional extra PDF (quote, portfolio, supporting document,
+      // max 10 MB): the requester downloads it from the proposal card.
+      pdf: z.object({
+        dataBase64: z.string().min(100).max(14_000_000),
+        mimeType: z.string().min(3).max(80),
+        fileName: z.string().max(160).default(""),
+      }).optional(),
     }),
     response: z.object({ id: z.number() }),
     privileged: [HostContracts.readResendEnv],
@@ -7310,7 +7568,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.professionalId);
       await enforceRateLimit(db, `user:${args.professionalId}`, "send_proposal", 20, 60);
-      const sub = await activeSub(db, args.professionalId, "professional");
+      const sub = await hasSidePlan(db, args.professionalId, "professional");
       if (!sub) throw new Error("Necesitas KYVA PROFESSIONAL activo para enviar propuestas.");
       const reqRows = await db.select().from(schema.requests).where(eq(schema.requests.id, args.requestId)).limit(1);
       const req = reqRows[0];
@@ -7325,6 +7583,19 @@ export const Actions = {
         .where(and(eq(schema.proposals.requestId, args.requestId), eq(schema.proposals.professionalId, args.professionalId)))
         .limit(1);
       if (dup.length > 0) throw new Error("Ya enviaste una propuesta a esta solicitud.");
+      let pdfBlobKey = "";
+      let pdfFileName = "";
+      let pdfMimeType = "";
+      let pdfSizeBytes = 0;
+      if (args.pdf) {
+        if (args.pdf.mimeType !== "application/pdf") throw new Error("El archivo extra de la propuesta debe ser un PDF.");
+        const doc = decodeDocumentUpload(args.pdf.dataBase64, args.pdf.mimeType, args.pdf.fileName || "documento.pdf");
+        pdfBlobKey = unguessableBlobKey("proposal-pdfs", args.professionalId, "pdf");
+        await ctx.blobs.put(pdfBlobKey, doc.bytes, { contentType: "application/pdf" });
+        pdfFileName = doc.fileName;
+        pdfMimeType = "application/pdf";
+        pdfSizeBytes = doc.bytes.length;
+      }
       const [p] = await db
         .insert(schema.proposals)
         .values({
@@ -7337,6 +7608,10 @@ export const Actions = {
           deliveryTime: args.deliveryTime,
           deliverables: args.deliverables,
           terms: args.terms,
+          pdfBlobKey,
+          pdfFileName,
+          pdfMimeType,
+          pdfSizeBytes,
         })
         .returning({ id: schema.proposals.id });
       // Notifications are side effects, never the main effect (QA B-1):
@@ -7344,7 +7619,7 @@ export const Actions = {
       // notify must not turn this into a 500 that makes the
       // professional retry into the duplicate guard.
       await bestEffort("sendProposal notify", () =>
-        notify(db, req.clientId, "proposal", `Recibiste una propuesta de $${args.price.toLocaleString("es-MX")} MXN para “${req.title}”.`));
+        notify(db, req.clientId, "proposal", `Recibiste una propuesta de $${args.price.toLocaleString("es-MX")} MXN para “${req.title}”.`, `request:${args.requestId}`));
       const proUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.professionalId)).limit(1))[0];
       const clientUser = (await db.select().from(schema.users).where(eq(schema.users.id, req.clientId)).limit(1))[0];
       await bestEffort("sendProposal form email", () =>
@@ -7389,7 +7664,7 @@ export const Actions = {
         .orderBy(desc(schema.proposals.id));
       const out = [];
       for (const p of rows) {
-        const base = await toProposal(db, p);
+        const base = await toProposal(db, p, ctx);
         const req = await db.select().from(schema.requests).where(eq(schema.requests.id, p.requestId)).limit(1);
         out.push({ ...base, requestTitle: req[0]?.title ?? "", requestStatus: req[0]?.status ?? "" });
       }
@@ -7434,13 +7709,13 @@ export const Actions = {
       }
       if (args.action === "reject") {
         await db.update(schema.proposals).set({ status: "rejected" }).where(eq(schema.proposals.id, prop.id));
-        await notify(db, prop.professionalId, "proposal", `Tu propuesta para “${req.title}” fue rechazada.`);
+        await notify(db, prop.professionalId, "proposal", `Tu propuesta para “${req.title}” fue rechazada.`, `request:${prop.requestId}`);
         ctx.invalidateQueries();
         return { contractId: null, conversationId: null };
       }
       if (args.action === "changes") {
         await db.update(schema.proposals).set({ status: "changes_requested" }).where(eq(schema.proposals.id, prop.id));
-        await notify(db, prop.professionalId, "proposal", `El cliente pidió cambios en tu propuesta para “${req.title}”. Escríbele por KYVA CONNECT.`);
+        await notify(db, prop.professionalId, "proposal", `El cliente pidió cambios en tu propuesta para “${req.title}”. Escríbele por KYVA CONNECT.`, `request:${prop.requestId}`);
         ctx.invalidateQueries();
         return { contractId: null, conversationId: null };
       }
@@ -7470,7 +7745,7 @@ export const Actions = {
         .insert(schema.conversations)
         .values({ clientId: req.clientId, professionalId: prop.professionalId, requestId: req.id, contractId: contract!.id })
         .returning({ id: schema.conversations.id });
-      await notify(db, prop.professionalId, "contract", `Tu propuesta fue aceptada: se creó la contratación “${prop.serviceName}” por $${prop.price.toLocaleString("es-MX")} MXN.`);
+      await notify(db, prop.professionalId, "contract", `Tu propuesta fue aceptada: se creó la contratación “${prop.serviceName}” por $${prop.price.toLocaleString("es-MX")} MXN.`, `contract:${contract!.id}`);
       ctx.invalidateQueries();
       return { contractId: contract!.id, conversationId: conv!.id };
     },
@@ -7553,7 +7828,7 @@ export const Actions = {
         .returning({ id: schema.conversations.id });
       await notify(db, prof[0].userId, "contract", isHourly
         ? `Nueva contratación POR HORA: “${svc[0].title}” a ${moneyFmt(svc[0].price)} por hora. Ya puedes registrar tu tiempo con el temporizador en Mis contrataciones.`
-        : `Nueva contratación directa: “${title}” por ${moneyFmt(amount)}.`);
+        : `Nueva contratación directa: “${title}” por ${moneyFmt(amount)}.`, `contract:${contract!.id}`);
       ctx.invalidateQueries();
       return { contractId: contract!.id, conversationId: conv!.id };
     },
@@ -8122,7 +8397,7 @@ export const Actions = {
       // A new message reopens an archived or deleted chat for both sides.
       await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
-      await notify(db, otherId, "message", "Tienes un mensaje nuevo en KYVA CONNECT.");
+      await notify(db, otherId, "message", "Tienes un mensaje nuevo en KYVA CONNECT.", `chat:${args.conversationId}`);
       ctx.invalidateQueries();
       return { id: m!.id };
     },
@@ -8186,7 +8461,7 @@ export const Actions = {
       // A new message reopens an archived or deleted chat for both sides.
       await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
-      await notify(db, otherId, "message", "Te enviaron una foto en KYVA CONNECT.");
+      await notify(db, otherId, "message", "Te enviaron una foto en KYVA CONNECT.", `chat:${args.conversationId}`);
       ctx.invalidateQueries();
       return { id: m!.id, imageUrl: await blobUrl(ctx, key) };
     },
@@ -8217,7 +8492,7 @@ export const Actions = {
       // A new message reopens an archived or deleted chat for both sides.
       await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
-      await notify(db, otherId, "message", "Te enviaron un documento en KYVA CONNECT.");
+      await notify(db, otherId, "message", "Te enviaron un documento en KYVA CONNECT.", `chat:${args.conversationId}`);
       ctx.invalidateQueries();
       return { id: m!.id, fileUrl: await blobUrl(ctx, key) };
     },
@@ -8248,7 +8523,7 @@ export const Actions = {
       // A new message reopens an archived or deleted chat for both sides.
       await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
-      await notify(db, otherId, "message", "Te enviaron un mensaje de voz en KYVA CONNECT.");
+      await notify(db, otherId, "message", "Te enviaron un mensaje de voz en KYVA CONNECT.", `chat:${args.conversationId}`);
       ctx.invalidateQueries();
       return { id: m!.id, audioUrl: await blobUrl(ctx, key) };
     },
@@ -8287,7 +8562,7 @@ export const Actions = {
       // A new message reopens an archived or deleted chat for both sides.
       await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
-      await notify(db, otherId, "message", `Te ofrecieron un servicio en KYVA CONNECT: “${svc[0].title}”.`);
+      await notify(db, otherId, "message", `Te ofrecieron un servicio en KYVA CONNECT: “${svc[0].title}”.`, `chat:${args.conversationId}`);
       ctx.invalidateQueries();
       return { id: m!.id };
     },
@@ -8346,7 +8621,7 @@ export const Actions = {
         .returning({ id: schema.messages.id });
       // A new message reopens an archived or deleted chat for both sides.
       await reopenConversation(db, conv.id);
-      await notify(db, conv.clientId, "contract", `Tienes un proyecto en KYVA CONNECT: “${args.title}” por $${args.amount.toLocaleString("es-MX")} MXN${deliveryDate ? `, con entrega el ${deliveryDate}` : ""}.`);
+      await notify(db, conv.clientId, "contract", `Tienes un proyecto en KYVA CONNECT: “${args.title}” por $${args.amount.toLocaleString("es-MX")} MXN${deliveryDate ? `, con entrega el ${deliveryDate}` : ""}.`, `contract:${contract!.id}`);
       ctx.invalidateQueries();
       return { id: m!.id, contractId: contract!.id };
     },
@@ -8390,7 +8665,7 @@ export const Actions = {
       // A new message reopens an archived or deleted chat for both sides.
       await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
-      await notify(db, otherId, "message", `Te compartieron una ubicación en KYVA CONNECT: “${args.label}”.`);
+      await notify(db, otherId, "message", `Te compartieron una ubicación en KYVA CONNECT: “${args.label}”.`, `chat:${args.conversationId}`);
       ctx.invalidateQueries();
       return { id: m!.id, mapsUrl };
     },
@@ -8729,10 +9004,10 @@ export const Actions = {
             status: "pendiente",
           })
           .returning({ id: schema.paymentVerifications.id });
-        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(c.amount)} por “${c.title}” (referencia ${reference}). Tu pago está EN VERIFICACIÓN: KYVA confirmará que el dinero llegó antes de liquidarlo al profesional. Te avisaremos en cuanto se apruebe.`);
+        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(c.amount)} por “${c.title}” (referencia ${reference}). Tu pago está EN VERIFICACIÓN: KYVA confirmará que el dinero llegó antes de liquidarlo al profesional. Te avisaremos en cuanto se apruebe.`, `contract:${args.contractId}`);
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(c.amount)} de la contratación “${c.title}” (referencia ${reference}). Revisa el comprobante y la identidad del pagador en KYVA ADMIN → Verificación de pagos.`);
+          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(c.amount)} de la contratación “${c.title}” (referencia ${reference}). Revisa el comprobante y la identidad del pagador en KYVA ADMIN → Verificación de pagos.`, "admin");
         }
         ctx.invalidateQueries();
         return { paymentId: 0, reference, commission: 0, proNet: 0, payoutId: 0, payoutReference: "", mode: "verification", discountApplied: 0, pendingVerification: true, verificationId: v!.id };
@@ -8867,7 +9142,7 @@ export const Actions = {
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
           await bestEffort("updateContractStatus dispute notify", () =>
-            notify(db, a.id, "dispute", `Nuevo caso KYVA RESOLVE en “${c.title}” abierto desde Mis contrataciones. Revísalo en KYVA ADMIN → KYVA RESOLVE.`));
+            notify(db, a.id, "dispute", `Nuevo caso KYVA RESOLVE en “${c.title}” abierto desde Mis contrataciones. Revísalo en KYVA ADMIN → KYVA RESOLVE.`, "admin"));
         }
       }
       const otherId = isClient ? c.professionalId : c.clientId;
@@ -8877,7 +9152,7 @@ export const Actions = {
         // money does NOT move here — only the super admin moves it.
         await openRefundRequest(ctx, db, c, args.userId, args.reason ?? "", args.evidence ?? "");
       } else {
-        await bestEffort("updateContractStatus notify", () => notify(db, otherId, "contract", `${t.note} (“${c.title}”)`));
+        await bestEffort("updateContractStatus notify", () => notify(db, otherId, "contract", `${t.note} (“${c.title}”)`, `contract:${c.id}`));
       }
       if (args.action === "cancel") {
         // Hourly cancel auto-stops any running timer: no orphan time
@@ -8899,7 +9174,7 @@ export const Actions = {
             const released = await releaseEscrow(db, fresh, false);
             if (!released && (await isSuspended(db, c.professionalId))) {
               await bestEffort("updateContractStatus suspended-escrow notify", () =>
-                notify(db, c.clientId, "payment", `Confirmaste la recepción de “${c.title}”: la contratación quedó completada, pero la liquidación retenida en KYVA ESCROW seguirá en espera porque la cuenta del profesional está suspendida. Se liberará en cuanto su cuenta se reactive; si su apelación no procede, KYVA te devolverá el dinero.`));
+                notify(db, c.clientId, "payment", `Confirmaste la recepción de “${c.title}”: la contratación quedó completada, pero la liquidación retenida en KYVA ESCROW seguirá en espera porque la cuenta del profesional está suspendida. Se liberará en cuanto su cuenta se reactive; si su apelación no procede, KYVA te devolverá el dinero.`, `contract:${c.id}`));
             }
           }
         }
@@ -8960,7 +9235,7 @@ export const Actions = {
         .insert(schema.conversations)
         .values({ clientId: args.clientId, professionalId: args.professionalId, contractId: contract!.id })
         .returning({ id: schema.conversations.id });
-      await notify(db, args.professionalId, "contract", `Nueva contratación POR HORA: “${args.title}” a ${moneyFmt(args.hourlyRateMxn)} por hora. Ya puedes registrar tu tiempo con el temporizador en Mis contrataciones.`);
+      await notify(db, args.professionalId, "contract", `Nueva contratación POR HORA: “${args.title}” a ${moneyFmt(args.hourlyRateMxn)} por hora. Ya puedes registrar tu tiempo con el temporizador en Mis contrataciones.`, `contract:${contract!.id}`);
       ctx.invalidateQueries();
       return { contractId: contract!.id, conversationId: conv!.id };
     },
@@ -9048,7 +9323,7 @@ export const Actions = {
         .insert(schema.timeEntries)
         .values({ contractId: c.id, professionalId: args.userId, startedAt: now, endedAt: null, durationSec: 0, note: args.note, source: "timer" })
         .returning({ id: schema.timeEntries.id });
-      await notify(db, c.clientId, "contract", `El profesional inició el temporizador en “${c.title}”: el tiempo ya se está registrando en vivo.`);
+      await notify(db, c.clientId, "contract", `El profesional inició el temporizador en “${c.title}”: el tiempo ya se está registrando en vivo.`, `contract:${c.id}`);
       ctx.invalidateQueries();
       return { entryId: e!.id, startedAt: now.toISOString() };
     },
@@ -9075,7 +9350,7 @@ export const Actions = {
         .set({ endedAt: now, durationSec, note: args.note || e.note, updatedAt: now })
         .where(eq(schema.timeEntries.id, e.id));
       const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, e.contractId)).limit(1))[0];
-      if (c) await notify(db, c.clientId, "contract", `El profesional detuvo el temporizador en “${c.title}”: sesión de ${Math.floor(durationSec / 3600)} h ${Math.floor((durationSec % 3600) / 60)} min registrada.`);
+      if (c) await notify(db, c.clientId, "contract", `El profesional detuvo el temporizador en “${c.title}”: sesión de ${Math.floor(durationSec / 3600)} h ${Math.floor((durationSec % 3600) / 60)} min registrada.`, `contract:${c.id}`);
       ctx.invalidateQueries();
       return { durationSec };
     },
@@ -9183,7 +9458,7 @@ export const Actions = {
         await db.update(schema.timeEntries).set({ weeklyLogId: log!.id, updatedAt: new Date() }).where(eq(schema.timeEntries.id, e.id));
       }
       const hours = (totalSeconds / 3600).toFixed(2);
-      await notify(db, c.clientId, "contract", `Registro semanal para tu aprobación: “${c.title}”, semana del ${args.weekStart} al ${weekEndOf(args.weekStart)} — ${hours} h por ${moneyFmt(totalAmountMxn)}. Revísalo en Mis contrataciones.`);
+      await notify(db, c.clientId, "contract", `Registro semanal para tu aprobación: “${c.title}”, semana del ${args.weekStart} al ${weekEndOf(args.weekStart)} — ${hours} h por ${moneyFmt(totalAmountMxn)}. Revísalo en Mis contrataciones.`, `contract:${c.id}`);
       ctx.invalidateQueries();
       return { weeklyLogId: log!.id, totalSeconds, totalAmountMxn };
     },
@@ -9209,14 +9484,14 @@ export const Actions = {
       const now = new Date();
       if (args.action === "approve") {
         await db.update(schema.weeklyLogs).set({ status: "approved", clientNote: args.note, reviewedAt: now, updatedAt: now }).where(eq(schema.weeklyLogs.id, log.id));
-        if (c) await notify(db, c.professionalId, "contract", `El cliente APROBÓ tu registro semanal de “${c.title}” (semana del ${log.weekStart}): ${moneyFmt(log.totalAmountMxn)}. Ya puede pagarlo con KYVA PAY.`);
+        if (c) await notify(db, c.professionalId, "contract", `El cliente APROBÓ tu registro semanal de “${c.title}” (semana del ${log.weekStart}): ${moneyFmt(log.totalAmountMxn)}. Ya puede pagarlo con KYVA PAY.`, `contract:${c.id}`);
       } else {
         await db.update(schema.weeklyLogs).set({ status: "changes_requested", clientNote: args.note, reviewedAt: now, updatedAt: now }).where(eq(schema.weeklyLogs.id, log.id));
         const entries = await db.select().from(schema.timeEntries).where(eq(schema.timeEntries.weeklyLogId, log.id));
         for (const e of entries) {
           await db.update(schema.timeEntries).set({ weeklyLogId: null, updatedAt: now }).where(eq(schema.timeEntries.id, e.id));
         }
-        if (c) await notify(db, c.professionalId, "contract", `El cliente pidió CAMBIOS en tu registro semanal de “${c.title}” (semana del ${log.weekStart})${args.note ? `: “${args.note}”` : ""}. Tus horas quedaron liberadas para corregirlas y reenviar.`);
+        if (c) await notify(db, c.professionalId, "contract", `El cliente pidió CAMBIOS en tu registro semanal de “${c.title}” (semana del ${log.weekStart})${args.note ? `: “${args.note}”` : ""}. Tus horas quedaron liberadas para corregirlas y reenviar.`, `contract:${c.id}`);
       }
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -9276,10 +9551,10 @@ export const Actions = {
             status: "pendiente",
           })
           .returning({ id: schema.paymentVerifications.id });
-        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(log.totalAmountMxn)} por el registro semanal del ${log.weekStart} (referencia ${reference}). Está EN VERIFICACIÓN: la semana se marcará pagada en cuanto KYVA confirme que el dinero llegó.`);
+        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(log.totalAmountMxn)} por el registro semanal del ${log.weekStart} (referencia ${reference}). Está EN VERIFICACIÓN: la semana se marcará pagada en cuanto KYVA confirme que el dinero llegó.`, `contract:${log.contractId}`);
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(log.totalAmountMxn)} de un registro semanal por hora (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`);
+          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(log.totalAmountMxn)} de un registro semanal por hora (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`, "admin");
         }
         ctx.invalidateQueries();
         return { paymentId: 0, reference, commission: 0, proNet: 0, payoutReference: "", pendingVerification: true, verificationId: v!.id };
@@ -9293,10 +9568,10 @@ export const Actions = {
   // ---------- subscriptions ----------
 
   subscribe: defineAction({
-    description: "Activates KYVA CLIENT or KYVA PROFESSIONAL ($50 MXN/month) through the KYVA PAY test checkout.",
+    description: "Activates a KYVA membership through the KYVA PAY test checkout: KYVA CLIENT or KYVA PROFESSIONAL at $50 MXN/month, KYVA BUSINESS (company accounts only, both sides) at $99 MXN/month.",
     request: z.object({
       userId: z.number().int().positive(),
-      plan: z.enum(["client", "professional"]),
+      plan: z.enum(["client", "professional", "company"]),
       method: z.enum(["card", "spei"]),
       // SPEI only (antifraud): sender name, tracking key and receipt
       // image — the membership only activates once KYVA verifies the
@@ -9311,6 +9586,14 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
+      // KYVA BUSINESS is for company accounts only: it unlocks both
+      // sides for $99, so a personal account must never buy it (it
+      // would open both role gates for the price of one role plan).
+      if (args.plan === "company") {
+        const u = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+        if (!u || u.accountType !== "company") throw new Error("KYVA BUSINESS es solo para cuentas de empresa.");
+      }
+      const price = priceForPlan(args.plan);
       const current = await activeSub(db, args.userId, args.plan);
       if (current) throw new Error("Ya tienes esta membresía activa.");
       if (args.method === "spei") {
@@ -9333,7 +9616,7 @@ export const Actions = {
             channel: "spei",
             kind: "subscription",
             plan: args.plan,
-            amountMxn: 50,
+            amountMxn: price,
             reference,
             payerName: args.payerName.trim(),
             transferKey: args.transferKey.trim(),
@@ -9341,10 +9624,10 @@ export const Actions = {
             status: "pendiente",
           })
           .returning({ id: schema.paymentVerifications.id });
-        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(50)} por tu membresía (referencia ${reference}). Está EN VERIFICACIÓN: se activará en cuanto KYVA confirme que el dinero llegó.`);
+        await notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(price)} por tu membresía (referencia ${reference}). Está EN VERIFICACIÓN: se activará en cuanto KYVA confirme que el dinero llegó.`, "membership");
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "payment", `Membresía SPEI por verificar: ${moneyFmt(50)} (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`);
+          await notify(db, a.id, "payment", `Membresía SPEI por verificar: ${moneyFmt(price)} (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`, "admin");
         }
         ctx.invalidateQueries();
         return { subscription: null, reference, pendingVerification: true, verificationId: v!.id };
@@ -9356,11 +9639,11 @@ export const Actions = {
         userId: args.userId,
         kind: "subscription",
         plan: args.plan,
-        amount: 50,
+        amount: price,
         method: args.method,
         status: "confirmed_test",
         reference,
-        commissionMxn: 50,
+        commissionMxn: price,
         proNetMxn: 0,
       });
       const now = new Date();
@@ -9382,11 +9665,11 @@ export const Actions = {
       } else {
         const [s] = await db
           .insert(schema.subscriptions)
-          .values({ userId: args.userId, plan: args.plan, status: "active", priceMxn: 50, startedAt: now, currentPeriodEnd: end })
+          .values({ userId: args.userId, plan: args.plan, status: "active", priceMxn: price, startedAt: now, currentPeriodEnd: end })
           .returning();
         sub = s!;
       }
-      await notify(db, args.userId, "subscription", `Tu membresía ${args.plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL"} está activa hasta el ${end.toLocaleDateString("es-MX")}.`);
+      await notify(db, args.userId, "subscription", `Tu membresía ${planDisplayName(args.plan)} está activa hasta el ${end.toLocaleDateString("es-MX")}.`, "membership");
       ctx.invalidateQueries();
       return { subscription: toSub(sub), reference, pendingVerification: false, verificationId: 0 };
     },
@@ -9405,7 +9688,7 @@ export const Actions = {
       await assertAccountActive(db, args.userId);
       if (!rows[0] || rows[0].userId !== args.userId) throw new Error("Membresía no encontrada.");
       await db.update(schema.subscriptions).set({ status: "cancelled" }).where(eq(schema.subscriptions.id, args.subscriptionId));
-      await notify(db, args.userId, "subscription", "Cancelaste tu membresía. Seguirá activa hasta el fin del periodo pagado y no se harán más cargos.");
+      await notify(db, args.userId, "subscription", "Cancelaste tu membresía. Seguirá activa hasta el fin del periodo pagado y no se harán más cargos.", "membership");
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -9444,6 +9727,12 @@ export const Actions = {
       const u = userRows[0];
       if (!u) throw new Error("Cuenta no encontrada.");
       if (u.accountType === "admin") throw new Error("La cuenta administradora no cambia de rol.");
+      // A company NEVER goes through role switching: its identity is
+      // both sides at once (KYVA BUSINESS), and switching would erase
+      // the company profile and services or its requests — the account
+      // itself would stop being a company. Companies use both sides
+      // from their panel instead.
+      if (u.accountType === "company") throw new Error("Las cuentas de empresa no cambian de rol: con KYVA BUSINESS usas ambos lados — solicitar y ofrecer — sin cambiar nada.");
       const target = args.targetRole;
       const source: "client" | "professional" = target === "client" ? "professional" : "client";
       // Path 1: the target role's membership is already paid — clean
@@ -9451,7 +9740,7 @@ export const Actions = {
       const targetSub = await activeSub(db, args.userId, target);
       if (targetSub) {
         await db.update(schema.users).set({ accountType: target }).where(eq(schema.users.id, args.userId));
-        await notify(db, args.userId, "account", `Ahora estás usando KYVA como ${target === "client" ? "cliente" : "profesional"}. Conservas las membresías de ambos roles y puedes cambiar cuando quieras.`);
+        await notify(db, args.userId, "account", `Ahora estás usando KYVA como ${target === "client" ? "cliente" : "profesional"}. Conservas las membresías de ambos roles y puedes cambiar cuando quieras.`, "account");
         ctx.invalidateQueries();
         return { ok: true, erased: false, deletedServices: 0, deletedRequests: 0, cancelledPlan: "" };
       }
@@ -9766,11 +10055,11 @@ export const Actions = {
           .returning({ id: schema.paymentVerifications.id });
         const meRow = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
         await bestEffort("depositWallet spei notify", () =>
-          notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de depósito de ${moneyFmt(args.amount)} (referencia ${reference}). Está EN VERIFICACIÓN: se acreditará a tu KYVA WALLET en cuanto KYVA confirme que el dinero llegó.`));
+          notify(db, args.userId, "payment", `Recibimos tu comprobante SPEI de depósito de ${moneyFmt(args.amount)} (referencia ${reference}). Está EN VERIFICACIÓN: se acreditará a tu KYVA WALLET en cuanto KYVA confirme que el dinero llegó.`, "wallet"));
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
           await bestEffort("depositWallet spei admin notify", () =>
-            notify(db, a.id, "payment", `Depósito SPEI por verificar: ${moneyFmt(args.amount)} a KYVA WALLET (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`));
+            notify(db, a.id, "payment", `Depósito SPEI por verificar: ${moneyFmt(args.amount)} a KYVA WALLET (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`, "admin"));
         }
         ctx.invalidateQueries();
         return { depositId: 0, reference, grossMxn: args.amount, feeMxn: Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), netMxn: args.amount - Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), balance: meRow[0]?.walletBalanceMxn ?? 0, pendingVerification: true, verificationId: v!.id };
@@ -9805,7 +10094,7 @@ export const Actions = {
       const balance = (me[0]?.walletBalanceMxn ?? 0) + netMxn;
       await db.update(schema.users).set({ walletBalanceMxn: balance }).where(eq(schema.users.id, args.userId));
       await bestEffort("depositWallet notify", () =>
-        notify(db, args.userId, "payment", `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`));
+        notify(db, args.userId, "payment", `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`, "wallet"));
       ctx.invalidateQueries();
       return { depositId: d!.id, reference, grossMxn: args.amount, feeMxn, netMxn, balance, pendingVerification: false, verificationId: 0 };
     },
@@ -9825,9 +10114,9 @@ export const Actions = {
       await db.update(schema.profiles).set({ payoutRequestedAt: new Date() }).where(eq(schema.profiles.id, prof.id));
       const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
       for (const a of admins) {
-        await notify(db, a.id, "payment", `Solicitud de conexión de cobros (Stripe Connect): el usuario #${args.userId} pidió vincular su cuenta de liquidación.`);
+        await notify(db, a.id, "payment", `Solicitud de conexión de cobros (Stripe Connect): el usuario #${args.userId} pidió vincular su cuenta de liquidación.`, "admin");
       }
-      await notify(db, args.userId, "payment", "Recibimos tu solicitud para conectar tus cobros con Stripe Connect. La cuenta de la plataforma ya está conectada; cuando se active el cobro real completarás tu registro seguro directamente en Stripe (KYVA nunca te pedirá tu tarjeta o cuenta bancaria por chat). Por ahora KYVA PAY sigue en modo de pruebas y no se mueve dinero real.");
+      await notify(db, args.userId, "payment", "Recibimos tu solicitud para conectar tus cobros con Stripe Connect. La cuenta de la plataforma ya está conectada; cuando se active el cobro real completarás tu registro seguro directamente en Stripe (KYVA nunca te pedirá tu tarjeta o cuenta bancaria por chat). Por ahora KYVA PAY sigue en modo de pruebas y no se mueve dinero real.", "wallet");
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -9865,7 +10154,7 @@ export const Actions = {
       userId: z.number().int().positive(),
       purpose: z.enum(["contract", "subscription", "wallet_deposit"]),
       contractId: z.number().int().positive().optional(),
-      plan: z.enum(["client", "professional"]).optional(),
+      plan: z.enum(["client", "professional", "company"]).optional(),
       amount: z.number().int().min(50).max(100000).optional(),
       mpMethod: z.enum(["card", "account", "oxxo"]),
     }),
@@ -9908,9 +10197,14 @@ export const Actions = {
         contractId = c.id;
       } else if (args.purpose === "subscription") {
         if (!args.plan) throw new Error("Falta la membresía a activar.");
+        // KYVA BUSINESS is for company accounts only (see subscribe).
+        if (args.plan === "company") {
+          const u = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+          if (!u || u.accountType !== "company") throw new Error("KYVA BUSINESS es solo para cuentas de empresa.");
+        }
         const current = await activeSub(db, args.userId, args.plan);
         if (current) throw new Error("Ya tienes esta membresía activa.");
-        amountMxn = 50;
+        amountMxn = priceForPlan(args.plan);
         plan = args.plan;
       } else {
         if (!args.amount) throw new Error("Escribe el monto del depósito.");
@@ -9969,7 +10263,7 @@ export const Actions = {
         ctx.invalidateQueries();
         return { mpPaymentId: mp.id, reference, status: "confirmed_test", amountMxn, oxxoTicket: "", expiresAt: "" };
       }
-      await notify(db, args.userId, "payment", `Tu ficha de pago OXXO (entorno de pruebas) quedó generada: ${moneyFmt(amountMxn)} con la referencia ${mp.oxxoTicket}. Vence el ${expiresAt!.toLocaleString("es-MX")}; tu pago queda pendiente hasta que se confirme el depósito en tienda.`);
+      await notify(db, args.userId, "payment", `Tu ficha de pago OXXO (entorno de pruebas) quedó generada: ${moneyFmt(amountMxn)} con la referencia ${mp.oxxoTicket}. Vence el ${expiresAt!.toLocaleString("es-MX")}; tu pago queda pendiente hasta que se confirme el depósito en tienda.`, "payments");
       ctx.invalidateQueries();
       return {
         mpPaymentId: mp.id,
@@ -10029,10 +10323,10 @@ export const Actions = {
         })
         .returning({ id: schema.paymentVerifications.id });
       await db.update(schema.mpPayments).set({ status: "en_verificacion", updatedAt: new Date() }).where(eq(schema.mpPayments.id, mp.id));
-      await notify(db, args.userId, "payment", `Recibimos tu comprobante de pago en OXXO de ${moneyFmt(mp.amountMxn)} (referencia ${mp.reference}). Está EN VERIFICACIÓN: KYVA confirmará que el efectivo llegó antes de aplicar tu pago. Verificación #${v!.id}.`);
+      await notify(db, args.userId, "payment", `Recibimos tu comprobante de pago en OXXO de ${moneyFmt(mp.amountMxn)} (referencia ${mp.reference}). Está EN VERIFICACIÓN: KYVA confirmará que el efectivo llegó antes de aplicar tu pago. Verificación #${v!.id}.`, "payments");
       const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
       for (const a of admins) {
-        await notify(db, a.id, "payment", `Pago en OXXO por verificar: ${moneyFmt(mp.amountMxn)} (referencia ${mp.reference}, ficha ${mp.oxxoTicket}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`);
+        await notify(db, a.id, "payment", `Pago en OXXO por verificar: ${moneyFmt(mp.amountMxn)} (referencia ${mp.reference}, ficha ${mp.oxxoTicket}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`, "admin");
       }
       ctx.invalidateQueries();
       return { ok: true as const, status: "en_verificacion" };
@@ -10096,10 +10390,10 @@ export const Actions = {
         const [row] = await db.insert(schema.identityVerifications).values({ userId: args.userId, ...values }).returning({ id: schema.identityVerifications.id });
         id = row!.id;
       }
-      await notify(db, args.userId, "verification", "Recibimos tu documento de identidad: está EN REVISIÓN. En cuanto KYVA lo apruebe podrás pagar por SPEI, OXXO y Mercado Pago. Si algo no coincide, te diremos qué corregir.");
+      await notify(db, args.userId, "verification", "Recibimos tu documento de identidad: está EN REVISIÓN. En cuanto KYVA lo apruebe podrás pagar por SPEI, OXXO y Mercado Pago. Si algo no coincide, te diremos qué corregir.", "verification");
       const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
       for (const a of admins) {
-        await notify(db, a.id, "verification", `Nueva identidad por verificar (antifraude): usuario #${args.userId} subió su ${args.docType === "ine" ? "credencial de elector (INE)" : "documento oficial"}. Revísala en KYVA ADMIN → Identidades antifraude.`);
+        await notify(db, a.id, "verification", `Nueva identidad por verificar (antifraude): usuario #${args.userId} subió su ${args.docType === "ine" ? "credencial de elector (INE)" : "documento oficial"}. Revísala en KYVA ADMIN → Identidades antifraude.`, "admin");
       }
       const idUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
       await notifyKyvaForm(ctx, db, {
@@ -10293,9 +10587,9 @@ export const Actions = {
         .where(eq(schema.identityVerifications.id, r.id));
       if (args.decision === "verificada") {
         await db.update(schema.profiles).set({ identityVerified: true }).where(eq(schema.profiles.userId, r.userId));
-        await notify(db, r.userId, "verification", "Tu identidad quedó VERIFICADA: ya puedes pagar por SPEI, OXXO y Mercado Pago. Tu documento queda resguardado como evidencia legal antifraude de tus operaciones.");
+        await notify(db, r.userId, "verification", "Tu identidad quedó VERIFICADA: ya puedes pagar por SPEI, OXXO y Mercado Pago. Tu documento queda resguardado como evidencia legal antifraude de tus operaciones.", "verification");
       } else {
-        await notify(db, r.userId, "verification", `Tu verificación de identidad fue rechazada: ${args.note.trim()} Corrige el dato o vuelve a subir tu documento en Mi cuenta → Verificación de identidad.`);
+        await notify(db, r.userId, "verification", `Tu verificación de identidad fue rechazada: ${args.note.trim()} Corrige el dato o vuelve a subir tu documento en Mi cuenta → Verificación de identidad.`, "verification");
       }
       await logAdminAction(db, {
         actorId: admin[0].id,
@@ -10420,10 +10714,13 @@ export const Actions = {
         .update(schema.paymentVerifications)
         .set({ status: args.decision, reviewNote: args.note.trim(), reviewedBy: args.adminId, reviewedAt: new Date(), updatedAt: new Date() })
         .where(eq(schema.paymentVerifications.id, v.id));
+      // Destination of the notification: the operation the payment
+      // belongs to (contract / wallet deposit / membership).
+      const vLink = v.kind === "contract" && v.contractId ? `contract:${v.contractId}` : v.kind === "wallet_deposit" ? "wallet" : "membership";
       if (args.decision === "verificado") {
-        await notify(db, v.userId, "payment", `Tu pago por ${v.channel === "oxxo" ? "OXXO" : "SPEI"} de ${moneyFmt(v.amountMxn)} (referencia ${v.reference}) quedó VERIFICADO: el dinero se confirmó y tu operación ya se aplicó. Gracias por pagar con comprobante: así KYVA se mantiene libre de fraude.`);
+        await notify(db, v.userId, "payment", `Tu pago por ${v.channel === "oxxo" ? "OXXO" : "SPEI"} de ${moneyFmt(v.amountMxn)} (referencia ${v.reference}) quedó VERIFICADO: el dinero se confirmó y tu operación ya se aplicó. Gracias por pagar con comprobante: así KYVA se mantiene libre de fraude.`, vLink);
       } else {
-        await notify(db, v.userId, "payment", `Tu pago por ${v.channel === "oxxo" ? "OXXO" : "SPEI"} de ${moneyFmt(v.amountMxn)} (referencia ${v.reference}) NO pudo verificarse: ${args.note.trim()} Revisa tu comprobante y vuelve a enviarlo; tu operación sigue pendiente y no se aplicó ningún cargo.`);
+        await notify(db, v.userId, "payment", `Tu pago por ${v.channel === "oxxo" ? "OXXO" : "SPEI"} de ${moneyFmt(v.amountMxn)} (referencia ${v.reference}) NO pudo verificarse: ${args.note.trim()} Revisa tu comprobante y vuelve a enviarlo; tu operación sigue pendiente y no se aplicó ningún cargo.`, vLink);
       }
       await logAdminAction(db, {
         actorId: admin[0].id,
@@ -10684,10 +10981,10 @@ export const Actions = {
       }
       const proFiscal = (await db.select().from(schema.fiscalProfiles).where(eq(schema.fiscalProfiles.userId, c.professionalId)).limit(1))[0];
       const emisorConfigured = fiscalComplete(proFiscal);
-      await notify(db, c.professionalId, "invoice", `El cliente de “${c.title}” solicitó su factura (CFDI) por ${moneyFmt(pay.amount)}. Emítela desde Facturación${emisorConfigured ? "" : ": primero configura tus datos fiscales y tu certificado CSD"}.`);
+      await notify(db, c.professionalId, "invoice", `El cliente de “${c.title}” solicitó su factura (CFDI) por ${moneyFmt(pay.amount)}. Emítela desde Facturación${emisorConfigured ? "" : ": primero configura tus datos fiscales y tu certificado CSD"}.`, `contract:${c.id}`);
       const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
       for (const a of admins) {
-        await notify(db, a.id, "invoice", `Nueva solicitud de factura (CFDI) por ${moneyFmt(pay.amount)} en “${c.title}”. Está en el panel de facturación de KYVA ADMIN.`);
+        await notify(db, a.id, "invoice", `Nueva solicitud de factura (CFDI) por ${moneyFmt(pay.amount)} en “${c.title}”. Está en el panel de facturación de KYVA ADMIN.`, "admin");
       }
       const invClient = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
       await notifyKyvaForm(ctx, db, {
@@ -10811,7 +11108,7 @@ export const Actions = {
           updatedAt: new Date(),
         })
         .where(eq(schema.invoices.id, inv.id));
-      await notify(db, inv.clientId, "invoice", `Tu factura (CFDI) de la contratación ya fue emitida por ${moneyFmt(inv.totalMxn)} con el folio de prueba ${folio}. Cuando el PAC del emisor esté conectado, el folio fiscal del SAT acompañará al XML y PDF.`);
+      await notify(db, inv.clientId, "invoice", `Tu factura (CFDI) de la contratación ya fue emitida por ${moneyFmt(inv.totalMxn)} con el folio de prueba ${folio}. Cuando el PAC del emisor esté conectado, el folio fiscal del SAT acompañará al XML y PDF.`, `contract:${inv.contractId}`);
       ctx.invalidateQueries();
       return { ok: true as const, folio };
     },
@@ -10844,7 +11141,7 @@ export const Actions = {
         .set({ status: "cancelled", cancelReason: args.reason, cancelledAt: new Date(), updatedAt: new Date() })
         .where(eq(schema.invoices.id, inv.id));
       const otherId = inv.clientId === args.userId ? inv.professionalId : inv.clientId;
-      await notify(db, otherId, "invoice", `La factura de la contratación fue cancelada. Motivo: ${args.reason}`);
+      await notify(db, otherId, "invoice", `La factura de la contratación fue cancelada. Motivo: ${args.reason}`, `contract:${inv.contractId}`);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -10891,7 +11188,7 @@ export const Actions = {
       }
       await setSetting(db, "mp_access_token", args.accessToken);
       await setSetting(db, "mp_public_key", args.publicKey);
-      await notify(db, args.adminId, "security", "Las credenciales de Mercado Pago quedaron guardadas. El cobro sigue en modo de pruebas hasta que actives expresamente el cobro en vivo.");
+      await notify(db, args.adminId, "security", "Las credenciales de Mercado Pago quedaron guardadas. El cobro sigue en modo de pruebas hasta que actives expresamente el cobro en vivo.", "admin");
       await logAdminAction(db, {
         actorId: admin[0].id,
         actorName: admin[0].name,
@@ -10948,7 +11245,7 @@ export const Actions = {
       await setSetting(db, "pac_provider", args.provider);
       await setSetting(db, "pac_api_key", args.apiKey);
       await setSetting(db, "pac_environment", args.environment);
-      await notify(db, args.adminId, "security", `El PAC «${args.provider}» quedó configurado (${args.environment === "production" ? "producción" : "pruebas"}). El timbrado real se activa cuando cada emisor tenga su CSD cargado.`);
+      await notify(db, args.adminId, "security", `El PAC «${args.provider}» quedó configurado (${args.environment === "production" ? "producción" : "pruebas"}). El timbrado real se activa cuando cada emisor tenga su CSD cargado.`, "admin");
       await logAdminAction(db, {
         actorId: admin[0].id,
         actorName: admin[0].name,
@@ -11127,7 +11424,7 @@ export const Actions = {
           imageKeys: imageKeys.length > 0 ? JSON.stringify(imageKeys) : "",
         })
         .returning({ id: schema.reviews.id });
-      await notify(db, c.professionalId, "review", `Recibiste una reseña por “${c.title}”.`);
+      await notify(db, c.professionalId, "review", `Recibiste una reseña por “${c.title}”.`, `contract:${c.id}`);
       ctx.invalidateQueries();
       return { id: r!.id };
     },
@@ -11244,6 +11541,24 @@ export const Actions = {
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const db = ctx.db<typeof schema>();
       await db.update(schema.notifications).set({ read: true }).where(eq(schema.notifications.userId, args.userId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  markNotificationRead: defineAction({
+    description: "Marks ONE notification as read (tapping it in the notification center). Only the owner's own row can be marked.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      notificationId: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.notifications)
+        .set({ read: true })
+        .where(and(eq(schema.notifications.id, args.notificationId), eq(schema.notifications.userId, args.userId)));
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -11392,12 +11707,12 @@ export const Actions = {
       // into a duplicated pending verification.
       if (autoRejected) {
         await bestEffort("submitVerification auto-reject notify", () =>
-          notify(db, args.userId, "verification", "Tu verificación de credenciales fue rechazada automáticamente: no adjuntaste tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla."));
+          notify(db, args.userId, "verification", "Tu verificación de credenciales fue rechazada automáticamente: no adjuntaste tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla.", "verification"));
       } else {
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
           await bestEffort("submitVerification admin notify", () =>
-            notify(db, a.id, "verification", `Nueva solicitud de verificación (${args.kind === "credentials" ? "credenciales" : args.kind === "identity" ? "identidad" : "documentos"}) del usuario #${args.userId} en espera de tu revisión.`));
+            notify(db, a.id, "verification", `Nueva solicitud de verificación (${args.kind === "credentials" ? "credenciales" : args.kind === "identity" ? "identidad" : "documentos"}) del usuario #${args.userId} en espera de tu revisión.`, "admin"));
         }
       }
       const vUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
@@ -12034,7 +12349,7 @@ export const Actions = {
         const note = "Rechazada: no se puede aprobar una verificación de credenciales sin la cédula profesional adjunta.";
         await db.update(schema.verifications).set({ status: "rejected", reviewNote: note }).where(eq(schema.verifications.id, v.id));
         await bestEffort("adminReviewVerification rejection notify", () =>
-          notify(db, v.userId, "verification", "Tu verificación de credenciales fue rechazada: falta tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla."));
+          notify(db, v.userId, "verification", "Tu verificación de credenciales fue rechazada: falta tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla.", "verification"));
         const vUser0 = (await db.select().from(schema.users).where(eq(schema.users.id, v.userId)).limit(1))[0];
         await logAdminAction(db, {
           actorId: admin[0].id,
@@ -12060,7 +12375,7 @@ export const Actions = {
         }
       }
       await bestEffort("adminReviewVerification notify", () =>
-        notify(db, v.userId, "verification", decision === "approved" ? "Tu verificación fue aprobada. Tu insignia ya aparece en tu perfil." : missingCedula ? "Tu verificación de credenciales fue rechazada: falta tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla." : "Tu verificación fue rechazada. Revisa el detalle y vuelve a enviarla."));
+        notify(db, v.userId, "verification", decision === "approved" ? "Tu verificación fue aprobada. Tu insignia ya aparece en tu perfil." : missingCedula ? "Tu verificación de credenciales fue rechazada: falta tu cédula profesional. Adjunta la imagen de tu cédula y vuelve a enviarla." : "Tu verificación fue rechazada. Revisa el detalle y vuelve a enviarla.", "verification"));
       const vUser = (await db.select().from(schema.users).where(eq(schema.users.id, v.userId)).limit(1))[0];
       await logAdminAction(db, {
         actorId: admin[0].id,
@@ -12093,7 +12408,7 @@ export const Actions = {
       const prof = rows[0];
       if (!prof) throw new Error("Perfil profesional no encontrado.");
       await db.update(schema.profiles).set({ isVip: args.vip }).where(eq(schema.profiles.id, prof.id));
-      await notify(db, prof.userId, "verification", args.vip ? "KYVA ADMIN te otorgó la distinción KYVA VIP. Ya aparece en tu perfil y en tus tarjetas del marketplace." : "Tu distinción KYVA VIP fue retirada por KYVA ADMIN.");
+      await notify(db, prof.userId, "verification", args.vip ? "KYVA ADMIN te otorgó la distinción KYVA VIP. Ya aparece en tu perfil y en tus tarjetas del marketplace." : "Tu distinción KYVA VIP fue retirada por KYVA ADMIN.", "verification");
       const vipOwner = (await db.select().from(schema.users).where(eq(schema.users.id, prof.userId)).limit(1))[0];
       await logAdminAction(db, {
         actorId: admin[0].id,
@@ -12165,7 +12480,7 @@ export const Actions = {
           .where(eq(schema.users.id, args.userId));
         const released = await releaseHeldCancelFees(db, args.userId);
         if (released > 0) {
-          await notify(db, args.userId, "payment", `Tu cuenta fue reactivada y se te acreditaron ${moneyFmt(released)} en tu KYVA WALLET: eran tarifas de cancelación retenidas mientras tu cuenta estaba suspendida.`);
+          await notify(db, args.userId, "payment", `Tu cuenta fue reactivada y se te acreditaron ${moneyFmt(released)} en tu KYVA WALLET: eran tarifas de cancelación retenidas mientras tu cuenta estaba suspendida.`, "wallet");
         }
         // A pending suspension appeal is closed as approved: the admin
         // reactivated the account directly, which IS the appeal outcome.
@@ -12185,7 +12500,7 @@ export const Actions = {
       // delivered to a suspended account (see notify()).
       await notify(db, args.userId, "suspension", args.status === "active"
         ? "Tu cuenta fue reactivada por KYVA ADMIN: ya puedes iniciar sesión y usar la plataforma de nuevo con normalidad."
-        : `Tu cuenta fue suspendida por KYVA ADMIN${args.reason.trim() ? `: ${args.reason.trim()}` : ""}. Tienes 30 días para apelar desde tu cuenta: si tu apelación sale a tu favor, tus chats y todo lo que tenías se restablecerán como los dejaste; si no apelas en 30 días o tu apelación no procede, tu cuenta se eliminará de forma permanente y quedarás vetado de por vida.`);
+        : `Tu cuenta fue suspendida por KYVA ADMIN${args.reason.trim() ? `: ${args.reason.trim()}` : ""}. Tienes 30 días para apelar desde tu cuenta: si tu apelación sale a tu favor, tus chats y todo lo que tenías se restablecerán como los dejaste; si no apelas en 30 días o tu apelación no procede, tu cuenta se eliminará de forma permanente y quedarás vetado de por vida.`, "account");
       await logAdminAction(db, {
         actorId: admin[0].id,
         actorName: admin[0].name,
@@ -12285,7 +12600,7 @@ export const Actions = {
         .returning({ id: schema.suspensionAppeals.id });
       const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
       for (const ad of admins) {
-        await notify(db, ad.id, "appeal", `Nueva apelación de suspensión de ${u.name} (${u.email}). Revísala en KYVA ADMIN → Apelaciones.`);
+        await notify(db, ad.id, "appeal", `Nueva apelación de suspensión de ${u.name} (${u.email}). Revísala en KYVA ADMIN → Apelaciones.`, "admin");
       }
       ctx.invalidateQueries();
       return { appealId: a!.id };
@@ -12557,9 +12872,9 @@ export const Actions = {
             .where(eq(schema.users.id, u.id));
           const released = await releaseHeldCancelFees(db, u.id);
           if (released > 0) {
-            await notify(db, u.id, "payment", `Tu apelación salió a tu favor y se te acreditaron ${moneyFmt(released)} en tu KYVA WALLET: eran tarifas de cancelación retenidas mientras tu cuenta estaba suspendida.`);
+            await notify(db, u.id, "payment", `Tu apelación salió a tu favor y se te acreditaron ${moneyFmt(released)} en tu KYVA WALLET: eran tarifas de cancelación retenidas mientras tu cuenta estaba suspendida.`, "wallet");
           }
-          await notify(db, u.id, "suspension", `Tu apelación salió A TU FAVOR: tu cuenta fue reactivada y tus chats y todo lo que tenías se restablecieron como los dejaste. Bienvenido de vuelta a KYVA.${note ? ` Nota de KYVA ADMIN: ${note}` : ""}`);
+          await notify(db, u.id, "suspension", `Tu apelación salió A TU FAVOR: tu cuenta fue reactivada y tus chats y todo lo que tenías se restablecieron como los dejaste. Bienvenido de vuelta a KYVA.${note ? ` Nota de KYVA ADMIN: ${note}` : ""}`, "account");
           action = "appeal_approved";
         } else {
           // Rejection = permanent deletion + lifetime ban. Held escrow
@@ -13042,7 +13357,7 @@ export const Actions = {
       if (!req || req.clientId !== args.userId) throw new Error("Solo el dueño de la solicitud puede comparar sus propuestas.");
       const items = [];
       for (const p of rows) {
-        const base = await toProposal(db, p);
+        const base = await toProposal(db, p, ctx);
         const profRows = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, p.professionalId)).limit(1);
         const prof = profRows[0];
         const { rating, reviewCount } = await ratingFor(db, p.professionalId);
@@ -13118,7 +13433,7 @@ export const Actions = {
           status: "pending",
         })
         .returning({ id: schema.bookings.id });
-      await notify(db, args.professionalId, "booking", `Nueva cita agendada para tu asesoría “${contract.title}”: ${args.date} a las ${args.time} (${args.durationMin} min, ${args.modality === "remoto" ? "virtual" : "presencial"}). Confírmala en tu Agenda.`);
+      await notify(db, args.professionalId, "booking", `Nueva cita agendada para tu asesoría “${contract.title}”: ${args.date} a las ${args.time} (${args.durationMin} min, ${args.modality === "remoto" ? "virtual" : "presencial"}). Confírmala en tu Agenda.`, "bookings");
       const bookClient = (await db.select().from(schema.users).where(eq(schema.users.id, args.clientId)).limit(1))[0];
       await notifyKyvaForm(ctx, db, {
         form: "booking",
@@ -13191,8 +13506,8 @@ export const Actions = {
         // stamp is NOT set: the reminder fires after reactivation.
         if (client?.status === "suspended" || pro?.status === "suspended") continue;
         const when = `${b.date} a las ${b.time}`;
-        await notify(db, b.clientId, "booking", `Recordatorio de tu cita con ${pro?.name ?? "tu profesional"}: ${when} (${b.durationMin} min, ${b.modality === "remoto" ? "virtual" : "presencial"}).`);
-        await notify(db, b.professionalId, "booking", `Recordatorio de tu cita con ${client?.name ?? "tu cliente"}: ${when} (${b.durationMin} min, ${b.modality === "remoto" ? "virtual" : "presencial"}).`);
+        await notify(db, b.clientId, "booking", `Recordatorio de tu cita con ${pro?.name ?? "tu profesional"}: ${when} (${b.durationMin} min, ${b.modality === "remoto" ? "virtual" : "presencial"}).`, "bookings");
+        await notify(db, b.professionalId, "booking", `Recordatorio de tu cita con ${client?.name ?? "tu cliente"}: ${when} (${b.durationMin} min, ${b.modality === "remoto" ? "virtual" : "presencial"}).`, "bookings");
         await db.update(schema.bookings).set({ reminderSentAt: new Date() }).where(eq(schema.bookings.id, b.id));
         sent++;
       }
@@ -13301,7 +13616,7 @@ export const Actions = {
       if (args.action === "confirm") {
         if (b.professionalId !== args.userId) throw new Error("Solo el profesional puede confirmar la cita.");
         await db.update(schema.bookings).set({ status: "confirmed", updatedAt: new Date() }).where(eq(schema.bookings.id, b.id));
-        await notify(db, otherId, "booking", `Tu cita del ${b.date} a las ${b.time} fue confirmada. Te recordaremos antes de la sesión.`);
+        await notify(db, otherId, "booking", `Tu cita del ${b.date} a las ${b.time} fue confirmada. Te recordaremos antes de la sesión.`, "bookings");
       } else if (args.action === "cancel") {
         // The cancellation fee settles through KYVA WALLET in the
         // same operation: $100 leave the canceller's wallet, $80
@@ -13331,10 +13646,10 @@ export const Actions = {
         const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
         await notify(db, otherId, "booking", otherSuspended
           ? `${me?.name ?? "La otra parte"} canceló la cita del ${b.date} a las ${b.time}.`
-          : `${me?.name ?? "La otra parte"} canceló la cita del ${b.date} a las ${b.time}. Por la cancelación se te acreditaron ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} en tu KYVA WALLET (el 80% de la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)}; el 20% restante es de KYVA).`);
+          : `${me?.name ?? "La otra parte"} canceló la cita del ${b.date} a las ${b.time}. Por la cancelación se te acreditaron ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} en tu KYVA WALLET (el 80% de la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)}; el 20% restante es de KYVA).`, "bookings");
         await notify(db, args.userId, "booking", otherSuspended
           ? `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET. Los ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} de la otra parte quedaron RETENIDOS porque su cuenta está suspendida: se le acreditarán si su cuenta se reactiva.`
-          : `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET — ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} para la otra parte y ${moneyFmt(BOOKING_CANCEL_FEE_PLATFORM_MXN)} para KYVA.`);
+          : `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET — ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} para la otra parte y ${moneyFmt(BOOKING_CANCEL_FEE_PLATFORM_MXN)} para KYVA.`, "bookings");
       } else {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(args.date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(args.time)) {
           throw new Error("Para reprogramar indica la nueva fecha y hora.");
@@ -13342,7 +13657,7 @@ export const Actions = {
         assertBookingFuture(args.date, args.time);
         await assertBookingSlot(db, b.professionalId, args.date, args.time, b.durationMin, b.id);
         await db.update(schema.bookings).set({ status: "rescheduled", date: args.date, time: args.time, reminderSentAt: null, updatedAt: new Date() }).where(eq(schema.bookings.id, b.id));
-        await notify(db, otherId, "booking", `La cita fue reprogramada al ${args.date} a las ${args.time}.`);
+        await notify(db, otherId, "booking", `La cita fue reprogramada al ${args.date} a las ${args.time}.`, "bookings");
       }
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -13393,7 +13708,7 @@ export const Actions = {
       await assertAccountActive(db, args.userId);
       const [t] = await db.insert(schema.projectTasks).values({ contractId: c.id, authorId: args.userId, title: args.title }).returning({ id: schema.projectTasks.id });
       const otherId = c.clientId === args.userId ? c.professionalId : c.clientId;
-      await notify(db, otherId, "workspace", `Nueva tarea en “${c.title}”: ${args.title}`);
+      await notify(db, otherId, "workspace", `Nueva tarea en “${c.title}”: ${args.title}`, `contract:${c.id}`);
       ctx.invalidateQueries();
       return { id: t!.id };
     },
@@ -13439,7 +13754,7 @@ export const Actions = {
         .values({ contractId: c.id, authorId: args.userId, title: args.title, note: args.note, status: "delivered" })
         .returning({ id: schema.projectDeliverables.id });
       const otherId = c.clientId === args.userId ? c.professionalId : c.clientId;
-      await notify(db, otherId, "workspace", `Nuevo entregable en “${c.title}”: ${args.title}. Revísalo en el espacio de trabajo.`);
+      await notify(db, otherId, "workspace", `Nuevo entregable en “${c.title}”: ${args.title}. Revísalo en el espacio de trabajo.`, `contract:${c.id}`);
       ctx.invalidateQueries();
       return { id: d!.id };
     },
@@ -13463,7 +13778,7 @@ export const Actions = {
       await db.update(schema.projectDeliverables).set({ status: args.status, updatedAt: new Date() }).where(eq(schema.projectDeliverables.id, d.id));
       await notify(db, c.professionalId, "workspace", args.status === "approved"
         ? `El cliente aprobó el entregable “${d.title}” de “${c.title}”.`
-        : `El cliente pidió cambios en el entregable “${d.title}” de “${c.title}”.`);
+        : `El cliente pidió cambios en el entregable “${d.title}” de “${c.title}”.`, `contract:${c.id}`);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -13499,7 +13814,7 @@ export const Actions = {
         .returning({ id: schema.disputes.id });
       await db.update(schema.contracts).set({ status: "disputed", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id));
       const otherId = c.clientId === args.userId ? c.professionalId : c.clientId;
-      await notify(db, otherId, "dispute", `Se abrió un caso KYVA RESOLVE en “${c.title}”. El equipo KYVA revisará los acuerdos y el historial.`);
+      await notify(db, otherId, "dispute", `Se abrió un caso KYVA RESOLVE en “${c.title}”. El equipo KYVA revisará los acuerdos y el historial.`, `contract:${c.id}`);
       const reporterU = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
       await notifyKyvaForm(ctx, db, {
         form: "dispute",
@@ -13632,8 +13947,8 @@ export const Actions = {
             await openRefundRequest(ctx, db, fresh, d.reporterId, `Decisión de KYVA RESOLVE: ${args.resolution}`, "");
           }
         }
-        await notify(db, c.clientId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`);
-        await notify(db, c.professionalId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`);
+        await notify(db, c.clientId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`, `contract:${c.id}`);
+        await notify(db, c.professionalId, "dispute", `KYVA RESOLVE emitió una resolución en “${c.title}”: ${args.resolution}`, `contract:${c.id}`);
       }
       await logAdminAction(db, {
         actorId: admin[0].id,
@@ -13704,8 +14019,8 @@ export const Actions = {
               ]
             : []),
         ]);
-        await notify(db, c.clientId, "payment", `KYVA revisó tu solicitud de reembolso de “${c.title}” y no procedió: ${args.note} La contratación continúa en su estado anterior y no se movió dinero. Si no estás de acuerdo, puedes abrir una disputa en KYVA RESOLVE.`);
-        await notify(db, c.professionalId, "payment", `KYVA revisó la solicitud de reembolso de “${c.title}” y no procedió: ${args.note} La contratación continúa sin cambios y tu liquidación se mantiene.`);
+        await notify(db, c.clientId, "payment", `KYVA revisó tu solicitud de reembolso de “${c.title}” y no procedió: ${args.note} La contratación continúa en su estado anterior y no se movió dinero. Si no estás de acuerdo, puedes abrir una disputa en KYVA RESOLVE.`, `contract:${c.id}`);
+        await notify(db, c.professionalId, "payment", `KYVA revisó la solicitud de reembolso de “${c.title}” y no procedió: ${args.note} La contratación continúa sin cambios y tu liquidación se mantiene.`, `contract:${c.id}`);
               await logAdminAction(db, {
         actorId: admin.id,
         actorName: admin.name,
@@ -13764,8 +14079,8 @@ export const Actions = {
       // If this was the client's only completed hire, the referral
       // reward ($100 each side) was unearned and is reversed.
       await maybeReverseReferralReward(db, c.clientId);
-      await notify(db, c.clientId, "payment", `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${money(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó.${discount > 0 ? ` Tu descuento de referido de ${money(discount)} no se devuelve: lo cubrió KYVA y nunca lo pagaste.` : ""} Motivo registrado: ${args.note}`);
-      await notify(db, c.professionalId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(refundable)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}`);
+      await notify(db, c.clientId, "payment", `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${money(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó.${discount > 0 ? ` Tu descuento de referido de ${money(discount)} no se devuelve: lo cubrió KYVA y nunca lo pagaste.` : ""} Motivo registrado: ${args.note}`, `contract:${c.id}`);
+      await notify(db, c.professionalId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(refundable)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}`, `contract:${c.id}`);
             await logAdminAction(db, {
         actorId: admin.id,
         actorName: admin.name,
@@ -13913,7 +14228,7 @@ export const Actions = {
         .returning({ id: schema.suspensionAppeals.id });
       const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
       for (const ad of admins) {
-        await notify(db, ad.id, "appeal", `Nueva apelación de VETO de ${args.fullName.trim()} (${email}). Revísala en KYVA ADMIN → Apelaciones.`);
+        await notify(db, ad.id, "appeal", `Nueva apelación de VETO de ${args.fullName.trim()} (${email}). Revísala en KYVA ADMIN → Apelaciones.`, "admin");
       }
       ctx.invalidateQueries();
       return { appealId: a!.id };
@@ -13990,7 +14305,7 @@ export const Actions = {
           : args.kind === "sponsorship"
             ? `Nueva solicitud de patrocinio (${tier}, ${amountMxn.toLocaleString("es-MX")} MXN/mes): ${args.name}${args.organization ? ` · ${args.organization}` : ""}. Revísala en KYVA ADMIN → Patrocinios y colaboraciones.`
             : `Nueva propuesta de colaboración de ${args.name}${args.organization ? ` · ${args.organization}` : ""}. Revísala en KYVA ADMIN → Patrocinios y colaboraciones.`;
-      for (const a of admins) await notify(db, a.id, "support", note);
+      for (const a of admins) await notify(db, a.id, "support", note, "admin");
       await notifyKyvaForm(ctx, db, {
         form: "support",
         sourceId: 0,
@@ -14650,7 +14965,7 @@ export const Actions = {
         });
         await notify(db, args.userId, "verification", passed
           ? `Aprobaste la prueba de habilidad de ${args.category} con ${score}/100. Tu nivel de verificación subió: ahora es “${level || "habilidad"}”.`
-          : `Tu resultado en la prueba de habilidad de ${args.category} fue ${score}/100 (se aprueba con ${SKILL_TEST_PASS_SCORE}). Puedes intentarlo de nuevo cuando quieras.`);
+          : `Tu resultado en la prueba de habilidad de ${args.category} fue ${score}/100 (se aprueba con ${SKILL_TEST_PASS_SCORE}). Puedes intentarlo de nuevo cuando quieras.`, "verification");
       }
       const stUser = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
       await notifyKyvaForm(ctx, db, {
@@ -15217,7 +15532,7 @@ export const Actions = {
       if (await isSuspended(db, args.professionalId)) throw new Error(SUSPENDED_PEER_MSG);
       const settled = await settleContractPayment(db, contract!, args.clientId, args.method);
       await bestEffort("createRecurringPlan notify", () =>
-        notify(db, args.professionalId, "contract", `Nuevo plan recurrente: “${args.title}” por ${moneyFmt(args.amountMxn)} al mes${args.detail ? ` (${args.detail})` : ""}. El primer mes ya quedó cobrado con KYVA PAY.`));
+        notify(db, args.professionalId, "contract", `Nuevo plan recurrente: “${args.title}” por ${moneyFmt(args.amountMxn)} al mes${args.detail ? ` (${args.detail})` : ""}. El primer mes ya quedó cobrado con KYVA PAY.`, `contract:${contract!.id}`));
       ctx.invalidateQueries();
       return { planId: planId!, contractId: contract!.id, reference: settled.reference, mode: settled.mode };
     },
@@ -15326,8 +15641,13 @@ export const Actions = {
       if (plan.status !== "active") throw new Error("Este plan ya está cancelado.");
       await db.update(schema.recurringPlans).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.recurringPlans.id, plan.id));
       const otherId = plan.clientId === args.userId ? plan.professionalId : plan.clientId;
-      await notify(db, otherId, "contract", `El plan recurrente “${plan.title}” fue cancelado: no se harán más cargos mensuales. El mes ya pagado se mantiene sin cambios.`);
-      await notify(db, args.userId, "contract", `Cancelaste el plan recurrente “${plan.title}”. No se harán más cargos; el mes en curso ya pagado se mantiene.`);
+      // Destination: the latest contract of this recurring plan (the
+      // plan itself lives under Mis contrataciones); the contracts
+      // list when there is none yet.
+      const planContracts = await db.select().from(schema.contracts).where(eq(schema.contracts.recurringPlanId, plan.id)).orderBy(desc(schema.contracts.id)).limit(1);
+      const planLink = planContracts[0] ? `contract:${planContracts[0].id}` : "contracts";
+      await notify(db, otherId, "contract", `El plan recurrente “${plan.title}” fue cancelado: no se harán más cargos mensuales. El mes ya pagado se mantiene sin cambios.`, planLink);
+      await notify(db, args.userId, "contract", `Cancelaste el plan recurrente “${plan.title}”. No se harán más cargos; el mes en curso ya pagado se mantiene.`, planLink);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -15414,7 +15734,7 @@ export const Actions = {
         .where(and(eq(schema.payments.userId, args.userId), eq(schema.payments.kind, "subscription"), eq(schema.payments.status, "confirmed_test")));
       for (const p of subs) {
         agg(monthKey(p.createdAt)).subscriptionsPaid += p.amount;
-        entries.push({ date: p.createdAt.toISOString(), kind: "Membresía KYVA", concept: p.plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL", gross: p.amount, commission: 0, net: -p.amount, reference: p.reference });
+        entries.push({ date: p.createdAt.toISOString(), kind: "Membresía KYVA", concept: planDisplayName(p.plan as PlanKey), gross: p.amount, commission: 0, net: -p.amount, reference: p.reference });
       }
       // Referral credits (real wallet money, both directions of the row).
       const refs = await db
@@ -15524,7 +15844,7 @@ export const Actions = {
       await db.update(schema.profiles).set({ isPro: args.isPro }).where(eq(schema.profiles.id, prof.id));
       await notify(db, prof.userId, "verification", args.isPro
         ? "KYVA ADMIN te incluyó en la curaduría KYVA PRO. Tu insignia PRO se muestra mientras mantengas tu cédula comprobada y tu prueba de habilidad aprobada."
-        : "KYVA ADMIN retiró tu curaduría KYVA PRO. Tu nivel de verificación sigue siendo el que marcan tu cédula, tu prueba de habilidad y tu desempeño.");
+        : "KYVA ADMIN retiró tu curaduría KYVA PRO. Tu nivel de verificación sigue siendo el que marcan tu cédula, tu prueba de habilidad y tu desempeño.", "verification");
       const proOwner = (await db.select().from(schema.users).where(eq(schema.users.id, prof.userId)).limit(1))[0];
       await logAdminAction(db, {
         actorId: admin[0].id,
@@ -15955,7 +16275,7 @@ export const Actions = {
       });
       await notify(db, target.id, "account", args.status === "active"
         ? "El súper admin (CEO) reactivó tu cuenta de administración: ya puedes entrar a KYVA ADMIN de nuevo."
-        : "El súper admin (CEO) desactivó tu cuenta de administración: ya no puedes entrar a KYVA ADMIN. Si crees que es un error, contacta al CEO.");
+        : "El súper admin (CEO) desactivó tu cuenta de administración: ya no puedes entrar a KYVA ADMIN. Si crees que es un error, contacta al CEO.", "admin");
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -16478,7 +16798,7 @@ export const Actions = {
       if (verdict.status === "flagged") {
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "moderation", `Un caso de éxito quedó en revisión por la moderación automática: “${args.title}”. Revísalo en KYVA STORIES → Moderación.`);
+          await notify(db, a.id, "moderation", `Un caso de éxito quedó en revisión por la moderación automática: “${args.title}”. Revísalo en KYVA STORIES → Moderación.`, "admin");
         }
       }
       // Tag notification: only when the case is actually PUBLISHED.
@@ -16616,7 +16936,7 @@ export const Actions = {
       if (!story || story.status !== "flagged") throw new Error("Este caso ya no está en revisión.");
       if (args.decision === "approved") {
         await db.update(schema.successStories).set({ status: "published", moderationStatus: "passed", moderationReason: "" }).where(eq(schema.successStories.id, story.id));
-        await notify(db, story.userId, "moderation", `KYVA ADMIN aprobó tu caso de éxito “${story.title}”: ya está publicado en KYVA STORIES.`);
+        await notify(db, story.userId, "moderation", `KYVA ADMIN aprobó tu caso de éxito “${story.title}”: ya está publicado en KYVA STORIES.`, `story:${story.id}`);
         // A flagged case notifies its tagged client only now, when it
         // is actually visible — never while hidden in review.
         if (story.taggedClientId) {
@@ -16629,7 +16949,7 @@ export const Actions = {
         }
       } else {
         await db.update(schema.successStories).set({ status: "rejected", moderationStatus: "blocked", moderationReason: story.moderationReason || "Rechazado por KYVA ADMIN en revisión manual." }).where(eq(schema.successStories.id, story.id));
-        await notify(db, story.userId, "moderation", `KYVA ADMIN no aprobó tu caso de éxito “${story.title}”. Motivo de la moderación automática: ${story.moderationReason || "contenido no apto para el feed"}.`);
+        await notify(db, story.userId, "moderation", `KYVA ADMIN no aprobó tu caso de éxito “${story.title}”. Motivo de la moderación automática: ${story.moderationReason || "contenido no apto para el feed"}.`, `story:${story.id}`);
       }
       await logAdminAction(db, {
         actorId: admin.id,
@@ -16700,7 +17020,7 @@ export const Actions = {
       await reopenConversation(db, conv.id);
       await db.update(schema.calls).set({ messageId: msg!.id }).where(eq(schema.calls.id, call!.id));
       const other = (await db.select().from(schema.users).where(eq(schema.users.id, otherId)).limit(1))[0];
-      await notify(db, otherId, "call", args.kind === "video" ? "Te están llamando por video en KYVA CONNECT." : "Te están llamando por voz en KYVA CONNECT.");
+      await notify(db, otherId, "call", args.kind === "video" ? "Te están llamando por video en KYVA CONNECT." : "Te están llamando por voz en KYVA CONNECT.", `chat:${args.conversationId}`);
       ctx.invalidateQueries();
       return {
         callId: call!.id,

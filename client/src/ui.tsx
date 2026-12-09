@@ -1,6 +1,6 @@
 // KYVA shared UI kit: brand mark, monogram avatars, badges, formatting.
 
-import { useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
 BookOpen, Briefcase, Calculator, Camera, Compass, Flower2, Hammer, HeartPulse,
 Home, MapPin, Megaphone, PartyPopper, PenTool, Scale, Sparkles, Truck, Code2, Star,
@@ -8,6 +8,7 @@ BadgeCheck, ShieldCheck, MailCheck, PhoneCall, FileCheck2, Check, CircleDashed,
 Crown, TriangleAlert, Building2, ChevronLeft, ChevronRight, Eye, EyeOff, Share2,
 HardHat, PawPrint, Dumbbell, Music, Languages, PenLine, UtensilsCrossed,
 HeartHandshake, Car, Leaf, Shield, Shirt, Palette, Users, Sprout, Gamepad2,
+FileText, Paperclip, Play, Trash2, X, Download, Copy,
 } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -37,6 +38,95 @@ export const fmtDate = (iso: string) =>
 
 export const fmtDateTime = (iso: string) =>
   new Date(iso).toLocaleString(locale(), { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+
+/** Copies text to the clipboard; returns true on success. Falls back to a hidden textarea for browsers without the async clipboard API. */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/** Small copy button with "Copied" feedback for 2 seconds. `tone="onDark"` is for use on dark surfaces (navy code box, OXXO slip header). */
+export function CopyButton({ text, label, className = "", tone = "default" }: { text: string; label: string; className?: string; tone?: "default" | "onDark" }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={async () => {
+        if (await copyText(text)) {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 2000);
+        }
+      }}
+      className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-bold transition active:scale-95 ${
+        tone === "onDark"
+          ? "border-white/30 bg-white/10 text-white hover:border-white/60"
+          : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:border-[var(--accent)]"
+      } ${className}`}
+    >
+      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+      {copied ? t("common.copied") : label}
+    </button>
+  );
+}
+
+/**
+ * The plan flow stepper (1 Elige tu plan → 2 Método de pago →
+ * 3 Confirmación). Shown on Plans (step 1), Checkout (step 2) and
+ * the confirmation screen (step 3) so the user always knows where
+ * they are and what comes next.
+ */
+export function PlanFlowStepper({ step }: { step: 1 | 2 | 3 }) {
+  const steps = [t("planflow.step1"), t("planflow.step2"), t("planflow.step3")];
+  return (
+    <ol className="flex flex-wrap items-center gap-2" aria-label={`${t("planflow.step1")} · ${t("planflow.step2")} · ${t("planflow.step3")}`}>
+      {steps.map((label, i) => {
+        const n = i + 1;
+        const done = n < step;
+        const current = n === step;
+        return (
+          <li key={label} className="flex items-center gap-2">
+            {i > 0 && <span aria-hidden="true" className="h-px w-4 bg-[var(--border)] sm:w-8" />}
+            <span
+              aria-current={current ? "step" : undefined}
+              className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-extrabold ${
+                current
+                  ? "bg-[var(--navy)] text-white"
+                  : done
+                    ? "bg-[var(--green-soft)] text-[#14704f]"
+                    : "bg-[var(--surface-2)] text-[var(--faint)]"
+              }`}
+            >
+              <span className="grid h-5 w-5 place-items-center rounded-full bg-white/20 text-[11px]">{done ? <Check size={12} aria-hidden="true" /> : n}</span>
+              {label}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** Human-readable file size: "820 KB" / "2.4 MB" (decimal units, es-MX locale). */
+export const fmtSize = (bytes: number) =>
+  bytes >= 1_000_000
+    ? `${(bytes / 1_000_000).toLocaleString(locale(), { maximumFractionDigits: 1 })} MB`
+    : `${Math.max(1, Math.round(bytes / 1_000))} KB`;
 
 // Los cambios de contenido dentro de una ruta (paso de asistente, pantalla de
 // éxito) deben devolver al lector arriba: el botón de enviar vive abajo, así
@@ -257,7 +347,7 @@ export function Stars({ value, size = 14 }: { value: number; size?: number }) {
   );
 }
 
-export function Chip({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "blue" | "green" | "amber" | "red" }) {
+export function Chip({ children, tone = "neutral", onClick, label }: { children: ReactNode; tone?: "neutral" | "blue" | "green" | "amber" | "red"; onClick?: () => void; label?: string }) {
   const tones: Record<string, string> = {
     neutral: "bg-[var(--surface-2)] text-[var(--dim)]",
     blue: "bg-[var(--accent-soft)] text-[var(--accent-strong)]",
@@ -265,6 +355,15 @@ export function Chip({ children, tone = "neutral" }: { children: ReactNode; tone
     amber: "bg-[var(--amber-soft)] text-[var(--amber)]",
     red: "bg-[var(--red-soft)] text-[var(--red)]",
   };
+  // With onClick the chip is a button (explore filter); without it
+  // it stays the plain status span every other screen uses.
+  if (onClick) {
+    return (
+      <button type="button" onClick={onClick} aria-label={label} className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold transition hover:ring-2 hover:ring-[var(--accent)]/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] active:scale-95 ${tones[tone]}`}>
+        {children}
+      </button>
+    );
+  }
   return (
     <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${tones[tone]}`}>
       {children}
@@ -450,6 +549,154 @@ export function EmptyState({ title, body, children }: { title: string; body: str
       <p className="text-base font-bold text-[var(--text)]">{title}</p>
       <p className="mx-auto mt-1 max-w-md text-sm text-[var(--dim)]">{body}</p>
       {children && <div className="mt-4 flex flex-wrap justify-center gap-2">{children}</div>}
+    </div>
+  );
+}
+
+/**
+ * File picker for request attachments (image / video / PDF, max `max`
+ * files, 5 by default). The parent owns the File list: `onAdd`
+ * receives the newly chosen files (the parent uploads them or keeps
+ * them pending until the request exists), `onRemove` removes one by
+ * index. Image previews are object URLs revoked when the list changes.
+ */
+export function AttachmentPicker({
+  files, onAdd, onRemove, max = 5, disabled = false, error = "", count,
+}: {
+  files: File[];
+  onAdd: (files: File[]) => void;
+  onRemove: (index: number) => void;
+  max?: number;
+  disabled?: boolean;
+  error?: string;
+  // Files already stored on the server (EditRequestForm uploads
+  // immediately): shown in the counter instead of `files.length`.
+  count?: number;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const shown = count ?? files.length;
+  const remaining = max - shown;
+  const previews = useMemo(
+    () => files.map((f) => (f.type.startsWith("image/") ? URL.createObjectURL(f) : "")),
+    [files],
+  );
+  useEffect(() => () => {
+    previews.forEach((u) => u && URL.revokeObjectURL(u));
+  }, [previews]);
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          disabled={disabled || remaining <= 0}
+          onClick={() => inputRef.current?.click()}
+          className="inline-flex min-h-[45px] items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm font-bold text-[var(--text)] transition hover:border-[var(--accent)] disabled:opacity-50"
+        >
+          <Paperclip size={16} aria-hidden="true" />
+          {t("req.attachAdd")} ({shown}/{max})
+        </button>
+        <span className="text-xs text-[var(--dim)]">{t("req.attachHint")}</span>
+      </div>
+      <input
+        ref={inputRef}
+        type="file"
+        accept="image/*,video/*,application/pdf"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) onAdd(Array.from(e.target.files));
+          e.target.value = "";
+        }}
+      />
+      {files.length > 0 ? (
+        <ul className="mt-2.5 grid gap-2 sm:grid-cols-2">
+          {files.map((f, i) => (
+            <li key={`${f.name}-${i}`} className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2">
+              {previews[i] ? (
+                <img src={previews[i]} alt="" className="h-10 w-10 shrink-0 rounded-lg object-cover" />
+              ) : (
+                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-[var(--surface)] text-[var(--dim)]">
+                  {f.type.startsWith("video/") ? <Play size={16} aria-hidden="true" /> : <FileText size={16} aria-hidden="true" />}
+                </span>
+              )}
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-xs font-bold text-[var(--text)]">{f.name}</span>
+                <span className="block text-[11px] text-[var(--dim)]">{fmtSize(f.size)}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => onRemove(i)}
+                aria-label={`${t("common.remove")} ${f.name}`}
+                className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]"
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {error ? <p role="alert" className="mt-2 text-xs font-semibold text-[var(--red)]">{error}</p> : null}
+    </div>
+  );
+}
+
+export type RequestAttachment = ApiResponse<typeof api, "getRequest">["attachments"][number];
+
+/**
+ * Read-only gallery of a request's context files (image / video /
+ * PDF). Images open full-size in a new tab, videos play inline, PDFs
+ * download. With `canDelete` the owner can also remove a file.
+ */
+export function AttachmentGallery({
+  attachments, onDelete, canDelete = false,
+}: {
+  attachments: RequestAttachment[];
+  onDelete?: (id: number) => void;
+  canDelete?: boolean;
+}) {
+  if (attachments.length === 0) return null;
+  return (
+    <div className="mt-4">
+      <p className="text-sm font-extrabold text-[var(--text)]">{t("req.attachments")} ({attachments.length})</p>
+      <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
+        {attachments.map((a) => (
+          <div key={a.id} className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface-2)]">
+            {a.kind === "image" ? (
+              <a href={a.url} target="_blank" rel="noreferrer" aria-label={`${t("req.attachOpen")}: ${a.fileName}`}>
+                <img src={a.url} alt={a.fileName} className="max-h-56 w-full object-cover" loading="lazy" />
+              </a>
+            ) : a.kind === "video" ? (
+              <video src={a.url} controls preload="metadata" className="max-h-56 w-full bg-black" />
+            ) : (
+              <a href={a.url} target="_blank" rel="noreferrer" download={a.fileName} className="flex items-center gap-3 px-4 py-3.5">
+                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[var(--red-soft)] text-[var(--red)]"><FileText size={18} aria-hidden="true" /></span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-bold text-[var(--text)]">{a.fileName}</span>
+                  <span className="block text-xs text-[var(--dim)]">PDF · {fmtSize(a.sizeBytes)}</span>
+                </span>
+                <Download size={16} className="shrink-0 text-[var(--dim)]" aria-hidden="true" />
+              </a>
+            )}
+            {a.kind !== "pdf" || canDelete ? (
+              <div className="flex items-center justify-between gap-2 px-3 py-2">
+                {a.kind === "pdf" ? (
+                  <span className="min-w-0 truncate text-xs font-semibold text-[var(--dim)]">{fmtSize(a.sizeBytes)}</span>
+                ) : (
+                  <>
+                    <span className="min-w-0 truncate text-xs font-semibold text-[var(--dim)]">{a.fileName} · {fmtSize(a.sizeBytes)}</span>
+                    <a href={a.url} target="_blank" rel="noreferrer" className="shrink-0 text-xs font-bold text-[var(--accent)]">{t("req.attachOpen")}</a>
+                  </>
+                )}
+                {canDelete && onDelete ? (
+                  <button type="button" onClick={() => onDelete(a.id)} className="inline-flex shrink-0 items-center gap-1 text-xs font-bold text-[var(--red)]">
+                    <Trash2 size={13} aria-hidden="true" /> {t("common.remove")}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -785,8 +1032,20 @@ export function useParallax(speed = 0.12) {
       });
     };
     onScroll();
+    // The window never scrolls in this shell: the page scrolls inside
+    // the fixed SDK root ([data-generated-space-root]), and element
+    // scroll events do not reliably bubble to the window on mobile —
+    // so the listener goes on the container itself, with a
+    // capture-phase window listener as a second net (same pattern as
+    // the header scroll handler in App.tsx). Listening to the window
+    // alone left the offset stuck at 0, so the cover never moved.
+    const scroller = document.querySelector<HTMLElement>("[data-generated-space-root]");
+    if (scroller) scroller.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("scroll", onScroll, { passive: true, capture: true });
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => {
+      if (scroller) scroller.removeEventListener("scroll", onScroll);
+      window.removeEventListener("scroll", onScroll, { capture: true });
       window.removeEventListener("scroll", onScroll);
       cancelAnimationFrame(raf);
     };

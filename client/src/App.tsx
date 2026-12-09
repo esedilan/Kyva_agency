@@ -25,7 +25,7 @@ RequestDetail, RequestsBoard, SuperAdminLogin, SupportPage, SuspendedAccount, Te
 } from "./views-public";
 import {
 Account, Accounting, Admin, Billing, Bookings, Chat, Checkout, Contracts, Dashboard, Favorites,
-Membership, MyPayments, Notifications, ProfileEdit, PublishRequest, SuperAdmin,
+Membership, MyPayments, Notifications, ProfileEdit, PublishProject, PublishRequest, SuperAdmin,
 Verification, WalletView,
 } from "./views-app";
 import { AiMatch } from "./views-new";
@@ -703,14 +703,29 @@ export function App() {
   // memberships — or none — the switch is free and instant.
   const [roleSwitchTarget, setRoleSwitchTarget] = useState<"client" | "professional" | null>(null);
   const hasActivePlan = useCallback(
-    (plan: "client" | "professional") =>
-      (session.data?.subscriptions ?? []).some(
-        (s) => s.plan === plan && s.status === "active" && new Date(s.currentPeriodEnd).getTime() > Date.now(),
-      ),
+    (plan: "client" | "professional" | "company") => {
+      const subs = session.data?.subscriptions ?? [];
+      const active = (p: string) =>
+        subs.some((s) => s.plan === p && s.status === "active" && new Date(s.currentPeriodEnd).getTime() > Date.now());
+      // KYVA BUSINESS covers both sides: a company with it active
+      // passes the client gate and the professional gate alike.
+      if (plan === "company") return active("company");
+      return active(plan) || active("company");
+    },
     [session.data],
   );
   const switchMode = useCallback(
     (target: "client" | "professional") => {
+      // Companies never go through the role-switch dialog: their
+      // account IS both sides (KYVA BUSINESS), so flipping the view
+      // is free and erases nothing — the server rejects switchRole
+      // for them outright.
+      if (user?.accountType === "company") {
+        setMode(target);
+        setMenuOpen(false);
+        go({ name: "dashboard" });
+        return;
+      }
       if (target !== mode && user && user.accountType !== "admin" && hasActivePlan(mode) && !hasActivePlan(target)) {
         setMenuOpen(false);
         setRoleSwitchTarget(target);
@@ -1075,7 +1090,7 @@ export function App() {
                                 <span className="block truncate text-xs font-medium text-white/70">{user.email}</span>
                                 <span className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">
                                   <ShieldCheck size={11} aria-hidden="true" />
-                                  {user.accountType === "admin" ? "KYVA ADMIN" : mode === "client" ? t("mode.client") : t("mode.professional")}
+                                  {user.accountType === "admin" ? "KYVA ADMIN" : user.accountType === "company" ? "KYVA BUSINESS" : mode === "client" ? t("mode.client") : t("mode.professional")}
                                 </span>
                               </span>
                             </div>
@@ -1104,6 +1119,20 @@ export function App() {
                           </div>
 
                           <div className="px-2 py-1">
+                            {user.accountType === "company" && (
+                              <>
+                                <button type="button" role="menuitem" onClick={() => go({ name: "publish" })} className="flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left text-sm font-semibold text-[var(--text)] transition hover:bg-[var(--surface-2)] active:scale-[0.99]">
+                                  <PlusCircle size={17} className="shrink-0 text-[var(--dim)]" aria-hidden="true" /> {t("menu.publishRequest")}
+                                  <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-extrabold tracking-wide text-[var(--accent-strong)]">SOLICITUD</span>
+                                  <ChevronDown size={14} className="ml-auto -rotate-90 text-[var(--faint)]" aria-hidden="true" />
+                                </button>
+                                <button type="button" role="menuitem" onClick={() => go({ name: "publishProject" })} className="flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left text-sm font-semibold text-[var(--text)] transition hover:bg-[var(--surface-2)] active:scale-[0.99]">
+                                  <Briefcase size={17} className="shrink-0 text-[var(--dim)]" aria-hidden="true" /> {t("menu.publishProject")}
+                                  <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-extrabold tracking-wide text-[var(--accent-strong)]">PROYECTO</span>
+                                  <ChevronDown size={14} className="ml-auto -rotate-90 text-[var(--faint)]" aria-hidden="true" />
+                                </button>
+                              </>
+                            )}
                             {[
                               { label: t("menu.bookings"), Icon: CalendarClock, r: { name: "bookings" } as Route },
                               { label: t("menu.favorites"), Icon: Heart, r: { name: "favorites" } as Route },
@@ -1178,7 +1207,7 @@ export function App() {
         {route.name === "aimatch" && <AiMatch shell={shell} />}
         {route.name === "stories" && <SuccessStories shell={shell} />}
         {route.name === "story" && <StoryDetail shell={shell} storyId={route.storyId} />}
-        {route.name === "explore" && <Explore shell={shell} initialQuery={route.query ?? ""} initialCategory={route.category ?? ""} focus={route.focus} key={`${route.query ?? ""}|${route.category ?? ""}|${route.focus ?? ""}`} />}
+        {route.name === "explore" && <Explore shell={shell} initialQuery={route.query ?? ""} initialCategory={route.category ?? ""} initialSubcategory={route.subcategory ?? ""} focus={route.focus} key={`${route.query ?? ""}|${route.category ?? ""}|${route.subcategory ?? ""}|${route.focus ?? ""}`} />}
         {route.name === "professional" && <ProfessionalPage shell={shell} profileId={route.profileId} />}
         {route.name === "requests" && <RequestsBoard shell={shell} initialCategory={route.category ?? ""} />}
         {route.name === "request" && <RequestDetail shell={shell} requestId={route.requestId} />}
@@ -1193,10 +1222,17 @@ export function App() {
         {route.name === "ban-appeal" && <BanAppeal shell={shell} />}
         {route.name === "forgot" && <ForgotPassword shell={shell} />}
         {route.name === "register" && <Register shell={shell} />}
-        {route.name === "publish" && <PublishRequest shell={shell} />}
+        {/* The bare "publish" route respects the current role: a
+            professional in professional mode gets the project form,
+            a client (or a company in client mode) the request form.
+            Companies reach each form explicitly from their panel
+            (see the company switcher), never through this bare route
+            alone. */}
+        {route.name === "publish" && (shell.mode === "professional" ? <PublishProject shell={shell} /> : <PublishRequest shell={shell} />)}
+        {route.name === "publishProject" && (user ? <PublishProject shell={shell} /> : <Login shell={shell} />)}
         {route.name === "dashboard" && (user ? <Dashboard shell={shell} /> : <Login shell={shell} />)}
         {route.name === "chat" && (user ? <Chat shell={shell} conversationId={route.conversationId} /> : <Login shell={shell} />)}
-        {route.name === "contracts" && (user ? <Contracts shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "contracts" && (user ? <Contracts shell={shell} contractId={route.contractId} /> : <Login shell={shell} />)}
         {route.name === "bookings" && (user ? <Bookings shell={shell} /> : <Login shell={shell} />)}
         {route.name === "payments" && (user ? <MyPayments shell={shell} /> : <Login shell={shell} />)}
         {route.name === "wallet" && (user ? <WalletView shell={shell} /> : <Login shell={shell} />)}
@@ -1238,6 +1274,9 @@ export function App() {
               <li><button type="button" onClick={() => go({ name: "explore" })} className="py-1 text-white/80 hover:text-white">{t("footer.explore")}</button></li>
               <li><button type="button" onClick={() => go({ name: "requests" })} className="py-1 text-white/80 hover:text-white">{t("footer.requests")}</button></li>
               <li><button type="button" onClick={() => go({ name: "publish" })} className="py-1 text-white/80 hover:text-white">{t("footer.publish")}</button></li>
+              {user?.accountType === "company" && (
+                <li><button type="button" onClick={() => go({ name: "publishProject" })} className="py-1 text-white/80 hover:text-white">{t("footer.publishProject")}</button></li>
+              )}
               <li><button type="button" onClick={() => go({ name: "plans" })} className="py-1 text-white/80 hover:text-white">{t("footer.plans")}</button></li>
               <li><button type="button" onClick={() => go({ name: "stories" })} className="py-1 text-white/80 hover:text-white">{t("nav.stories")}</button></li>
             </ul>

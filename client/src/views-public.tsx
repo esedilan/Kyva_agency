@@ -4,15 +4,16 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, BellRing, Bookmark, Building2, CalendarClock, Check, Clock, CreditCard, Crown, Eye, FileCheck2, FileText, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
-Mail, MapPin, Megaphone, MessageCircle, Play, PlusCircle, RefreshCw, Repeat, Scale, Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Users, Wallet, X, Zap,
+ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, BellRing, Bookmark, Building2, CalendarClock, Check, Clock, CreditCard, Crown, Download, Eye, FileCheck2, FileText, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
+Mail, MapPin, Megaphone, MessageCircle, Paperclip, Play, PlusCircle, RefreshCw, Repeat, Scale, Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Users, Wallet, X, Zap,
 } from "lucide-react";
+import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, clearSessionToken, storeSessionToken, type ApiResponse } from "./api";
 import type { Shell } from "./types";
 import {
-Avatar, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, LevelBadge, Logo, PasswordChecklist, PasswordField, ShareButtons, availabilityInfo, modalityLabel,
+Avatar, AttachmentGallery, AttachmentPicker, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, LevelBadge, Logo, PasswordChecklist, PasswordField, PlanFlowStepper, ShareButtons, availabilityInfo, modalityLabel,
 ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel, passwordMeetsPolicy,
-VerifiedBadges, fmtDate, money, moneyShort, useParallax, useTopOnSwap, COUNTRIES, placeLabel, type Profile
+VerifiedBadges, fmtDate, fmtSize, money, moneyShort, useParallax, useTopOnSwap, COUNTRIES, placeLabel, type Profile
 } from "./ui";
 import { categoryImage, heroPros, phone3d, shield3d } from "./catimg";
 import { cmsHidden, cmsImage, cmsText } from "./cms";
@@ -247,7 +248,7 @@ export function Landing({ shell }: { shell: Shell }) {
                 <button
                   type="button"
                   onClick={() => shell.go({ name: "publish" })}
-                  className="hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-bold text-[var(--accent)] transition hover:bg-[var(--accent-soft)] sm:inline-flex"
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-xs font-bold text-[var(--accent)] transition hover:bg-[var(--accent-soft)]"
                 >
                   <PlusCircle size={15} aria-hidden="true" /> {t("hero.publish")}
                 </button>
@@ -312,7 +313,7 @@ export function Landing({ shell }: { shell: Shell }) {
             </button>
             <button
               type="button"
-              onClick={() => (shell.user ? shell.go({ name: "profileEdit" }) : shell.go({ name: "register" }))}
+              onClick={() => (shell.user ? shell.go({ name: "publishProject" }) : shell.go({ name: "register" }))}
               className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-extrabold text-[var(--text)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] active:scale-95"
             >
               {t("hero.offerServices")}
@@ -1228,11 +1229,11 @@ function RecommendationsPanel({ shell }: { shell: Shell }) {
   );
 }
 
-export function Explore({ shell, initialQuery = "", initialCategory = "", focus }: { shell: Shell; initialQuery?: string; initialCategory?: string; focus?: "professionals" }) {
+export function Explore({ shell, initialQuery = "", initialCategory = "", initialSubcategory = "", focus }: { shell: Shell; initialQuery?: string; initialCategory?: string; initialSubcategory?: string; focus?: "professionals" }) {
   const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
   const [query, setQuery] = useState(initialQuery);
   const [category, setCategory] = useState(initialCategory);
-  const [subcategory, setSubcategory] = useState("");
+  const [subcategory, setSubcategory] = useState(initialSubcategory);
   const [country, setCountry] = useState("");
   const [location, setLocation] = useState("");
   const [modality, setModality] = useState<"" | "presencial" | "remoto" | "ambos">("");
@@ -1825,8 +1826,14 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
     : null;
 
   return (
-    <div className="pb-10">
-      {/* CINEMATIC HERO — Fever-style full-bleed detail header */}
+    <div className="pb-28">
+      {/* CINEMATIC HERO — Fever-style full-bleed detail header.
+          The top bar and the bottom content live in ONE flex column with
+          a min-height (never a fixed height): the old layout used a
+          fixed-height spacer plus two absolute blocks, so on short
+          phones the stats row + headline did not fit the 380px box and
+          the text was cut. In flow, the hero grows instead of clipping.
+          (Same pattern as the request detail hero.) */}
       <section className="relative overflow-hidden" aria-label={`Portada de ${displayName}`}>
         <div
           ref={coverParallax.ref}
@@ -1841,10 +1848,9 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
             style={{ transform: `translateY(${coverParallax.offset}px)` }}
           />
         </div>
-        <div className="relative h-[54vh] max-h-[560px] min-h-[380px] w-full" aria-hidden="true" />
         <div className="absolute inset-0 bg-gradient-to-t from-[#090d13]/88 via-[#090d13]/28 to-[#090d13]/35" aria-hidden="true" />
-        <div className="absolute inset-x-0 top-0">
-          <div className="mx-auto flex max-w-6xl items-center justify-between px-4 pt-4">
+        <div className="relative flex min-h-[380px] flex-col justify-between sm:min-h-[54vh]">
+          <div className="mx-auto flex w-full max-w-6xl items-center justify-between px-4 pt-4">
             <button
               type="button"
               onClick={() => shell.go({ name: "explore" })}
@@ -1853,7 +1859,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               <ArrowLeft size={16} aria-hidden="true" /> {t("detail.back")}
             </button>
             <div className="flex items-center gap-2">
-              <span className="glass-chip hidden rounded-full px-3 py-2 text-xs font-extrabold sm:inline-flex">{profile.category}</span>
+              <button type="button" onClick={() => shell.go({ name: "explore", category: profile.category })} aria-label={`${t("cats.explore")}: ${profile.category}`} className="glass-chip inline-flex cursor-pointer items-center rounded-full px-3 py-2 text-xs font-extrabold transition hover:ring-2 hover:ring-white/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white active:scale-95">{profile.category}</button>
               {profile.isCompany && (
                 <span className="glass-chip hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-extrabold sm:inline-flex">
                   <Building2 size={13} aria-hidden="true" /> {t("common.company")}
@@ -1877,15 +1883,13 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               )}
             </div>
           </div>
-        </div>
         <div
-          className="absolute inset-x-0 bottom-0"
+          className="mx-auto w-full max-w-6xl px-4 pb-6 pt-6 sm:pb-8"
           style={{
             transform: `translateY(${Math.round(coverParallax.offset * 0.45)}px)`,
             opacity: Math.max(0, 1 - coverParallax.offset / 150),
           }}
         >
-          <div className="mx-auto max-w-6xl px-4 pb-6 sm:pb-8">
             <div className="blur-in flex flex-wrap items-center gap-2" style={{ animationDelay: "0.1s" }}>
               <span className="glass-chip inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">
                 <span className={`h-1.5 w-1.5 rounded-full ${live.pulse ? "dot-ring" : ""}`} style={{ background: live.dot }} aria-hidden="true" />
@@ -1910,7 +1914,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   )}
                 </h1>
                 {profile.businessName && <p className="blur-in mt-1 text-sm font-semibold text-white/70" style={{ animationDelay: "0.3s" }}>{profile.ownerName}</p>}
-                <p className="blur-in mt-1.5 line-clamp-2 max-w-2xl text-[15px] font-medium leading-snug text-white/85 sm:text-base" style={{ animationDelay: "0.34s" }}>{profile.headline}</p>
+                <p className="blur-in mt-1.5 max-w-2xl text-[15px] font-medium leading-snug text-white/85 sm:text-base" style={{ animationDelay: "0.34s" }}>{profile.headline}</p>
               </div>
             </div>
             <div className="blur-in mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px] font-semibold text-white/85" style={{ animationDelay: "0.42s" }}>
@@ -1935,7 +1939,7 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                 </button>
               )}
             </div>
-          </div>
+        </div>
         </div>
       </section>
       <div className="mx-auto max-w-6xl px-4">
@@ -1989,7 +1993,9 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
             <Reveal>
               <h3 className="mt-7 text-sm font-extrabold uppercase tracking-wide text-[var(--faint)]">Especialidades</h3>
               <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {profile.specialties.map((s) => <Chip key={s} tone="blue">{s}</Chip>)}
+                {profile.specialties.map((s) => (
+                  <Chip key={s} tone="blue" onClick={() => shell.go({ name: "explore", category: profile.category, subcategory: s })} label={`${t("cats.explore")}: ${s}`}>{s}</Chip>
+                ))}
               </div>
             </Reveal>
           )}
@@ -2033,8 +2039,8 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
             </Reveal>
           )}
 
-          <Reveal>
-            <h2 className="mt-10 text-lg font-extrabold text-[var(--text)]">{t("portfolio.title")}</h2>
+          <Reveal className="scroll-mt-[72px]">
+            <h2 className="mt-10 scroll-mt-[72px] text-lg font-extrabold text-[var(--text)]">{t("portfolio.title")}</h2>
             <p className="mt-1 text-sm text-[var(--dim)]">{t("detail.chooseService")}</p>
           </Reveal>
           {services.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">{t("detail.noServicesYet")}</p>}
@@ -2042,74 +2048,80 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
             {services.map((s, i) => {
               const selected = selectedService?.id === s.id;
               const st = statsByService.get(s.id);
+              // Card as a vertical stack, not a squeezed two-column row:
+              // the old layout put title + chip + price + radio in one
+              // flex row, so on a 390px phone the title got ~94px and
+              // wrapped to 4 lines while the chip floated at its middle
+              // and the radio sat at the card's vertical center. Now
+              // the title has its own full-width row (clamped to 2
+              // lines), the chip its own row below, and price + radio
+              // share the bottom row with the radio pinned to the top.
               const inner = (
                 <>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-2">
-                      <span className="font-extrabold leading-snug text-[var(--text)]">{s.title}</span>
-                      <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">{s.billingType === "hourly" ? t("detail.hourly") : t("detail.fixedPrice")}</span>
+                  <span className="block font-extrabold leading-snug text-[var(--text)] line-clamp-2">{s.title}</span>
+                  <span className="mt-1.5 inline-flex shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">{s.billingType === "hourly" ? t("detail.hourly") : t("detail.fixedPrice")}</span>
+                  {s.description && <span className="mt-1 line-clamp-2 block text-sm leading-relaxed text-[var(--dim)]">{s.description}</span>}
+                  {/* Calificación EN VIVO de ESTE servicio: nace solo
+                      de las reseñas de contrataciones que contrataron
+                      este servicio exacto. */}
+                  {st ? (
+                    <span className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+                      <Stars value={st.rating} size={12} />
+                      <span className="font-extrabold text-[var(--text)]">{st.rating.toFixed(1)}</span>
+                      <span className="font-semibold text-[var(--faint)]">· {st.reviewCount} {st.reviewCount === 1 ? "reseña" : "reseñas"} de este servicio</span>
+                      <span className="inline-flex items-center gap-1 font-bold text-[var(--green)]"><span className="dot-ring h-1.5 w-1.5 rounded-full bg-[var(--green)]" aria-hidden="true" /> En vivo</span>
                     </span>
-                    {s.description && <span className="mt-1 line-clamp-2 block text-sm leading-relaxed text-[var(--dim)]">{s.description}</span>}
-                    {/* Calificación EN VIVO de ESTE servicio: nace solo
-                        de las reseñas de contrataciones que contrataron
-                        este servicio exacto. */}
-                    {st ? (
-                      <span className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
-                        <Stars value={st.rating} size={12} />
-                        <span className="font-extrabold text-[var(--text)]">{st.rating.toFixed(1)}</span>
-                        <span className="font-semibold text-[var(--faint)]">· {st.reviewCount} {st.reviewCount === 1 ? "reseña" : "reseñas"} de este servicio</span>
-                        <span className="inline-flex items-center gap-1 font-bold text-[var(--green)]"><span className="dot-ring h-1.5 w-1.5 rounded-full bg-[var(--green)]" aria-hidden="true" /> En vivo</span>
-                      </span>
-                    ) : (
-                      <span className="mt-2 block text-xs font-semibold text-[var(--faint)]">Sin reseñas de este servicio todavía</span>
-                    )}
-                    {s.deliveryTime && (
-                      <span className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[var(--faint)]">
-                        <Clock size={12} aria-hidden="true" /> {s.deliveryTime}
-                      </span>
-                    )}
-                    {/* Paquetes por nivel y extras con sus precios reales:
-                        antes solo se mostraba el conteo ("N paquetes · N
-                        extras"); el detalle y la compra estaban en el
-                        modal de pago. Ahora el visitante ve cada nivel y
-                        cada extra con su precio antes de elegir. */}
-                    {(s.tiers.length > 0 || s.extras.length > 0) && (
-                      <span className="mt-2 block space-y-1">
-                        {s.tiers.map((tier) => (
-                          <span key={`${tier.name}-${tier.price}`} className="flex items-center justify-between gap-2 text-xs">
-                            <span className="font-bold text-[var(--text)]">{tier.name}</span>
-                            <span className="shrink-0 font-extrabold text-[var(--accent)]">{money(tier.price)}</span>
-                          </span>
-                        ))}
-                        {s.extras.map((extra) => (
-                          <span key={`${extra.name}-${extra.price}`} className="flex items-center justify-between gap-2 text-xs">
-                            <span className="font-semibold text-[var(--dim)]">+ {extra.name}</span>
-                            <span className="shrink-0 font-bold text-[var(--text)]">{money(extra.price)}</span>
-                          </span>
-                        ))}
-                      </span>
-                    )}
-                  </span>
-                  <span className="shrink-0 text-right">
-                    <span className="block text-lg font-extrabold leading-none text-[var(--text)]">{moneyShort(s.price)}{s.billingType === "hourly" ? <span className="text-xs font-bold text-[var(--faint)]">{t("detail.perHour")}</span> : null}</span>
-                    <span className="mt-1 block text-[10px] font-bold uppercase tracking-wide text-[var(--faint)]">MXN</span>
-                    {isOwn && (
-                      <span className="mt-2 block">
-                        <ShareButtons text={`${t("share.serviceText")}: "${s.title}" — ${money(s.price)} · ${displayName} en KYVA AGENCY`} />
+                  ) : (
+                    <span className="mt-2 block text-xs font-semibold text-[var(--faint)]">Sin reseñas de este servicio todavía</span>
+                  )}
+                  {s.deliveryTime && (
+                    <span className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[var(--faint)]">
+                      <Clock size={12} aria-hidden="true" /> {s.deliveryTime}
+                    </span>
+                  )}
+                  {/* Paquetes por nivel y extras con sus precios reales:
+                      antes solo se mostraba el conteo ("N paquetes · N
+                      extras"); el detalle y la compra estaban en el
+                      modal de pago. Ahora el visitante ve cada nivel y
+                      cada extra con su precio antes de elegir. */}
+                  {(s.tiers.length > 0 || s.extras.length > 0) && (
+                    <span className="mt-2 block space-y-1">
+                      {s.tiers.map((tier) => (
+                        <span key={`${tier.name}-${tier.price}`} className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-[var(--text)]">{tier.name}</span>
+                          <span className="shrink-0 font-extrabold text-[var(--accent)]">{money(tier.price)}</span>
+                        </span>
+                      ))}
+                      {s.extras.map((extra) => (
+                        <span key={`${extra.name}-${extra.price}`} className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-[var(--dim)]">+ {extra.name}</span>
+                          <span className="shrink-0 font-bold text-[var(--text)]">{money(extra.price)}</span>
+                        </span>
+                      ))}
+                    </span>
+                  )}
+                  <span className="mt-3 flex items-start justify-between gap-3">
+                    <span className="text-left">
+                      <span className="block text-lg font-extrabold leading-none text-[var(--text)]">{moneyShort(s.price)}{s.billingType === "hourly" ? <span className="text-xs font-bold text-[var(--faint)]">{t("detail.perHour")}</span> : null}</span>
+                      <span className="mt-1 block text-[10px] font-bold uppercase tracking-wide text-[var(--faint)]">MXN</span>
+                    </span>
+                    {!isOwn && (
+                      <span
+                        className={`grid h-6 w-6 shrink-0 place-items-center self-start rounded-full border-2 transition ${selected ? "border-[var(--accent)] bg-[var(--accent)] text-white" : "border-[var(--border)] text-transparent"}`}
+                        aria-hidden="true"
+                      >
+                        <Check size={13} strokeWidth={3.5} />
                       </span>
                     )}
                   </span>
-                  {!isOwn && (
-                    <span
-                      className={`grid h-6 w-6 shrink-0 place-items-center self-center rounded-full border-2 transition ${selected ? "border-[var(--accent)] bg-[var(--accent)] text-white" : "border-[var(--border)] text-transparent"}`}
-                      aria-hidden="true"
-                    >
-                      <Check size={13} strokeWidth={3.5} />
+                  {isOwn && (
+                    <span className="mt-2 block">
+                      <ShareButtons text={`${t("share.serviceText")}: "${s.title}" — ${money(s.price)} · ${displayName} en KYVA AGENCY`} />
                     </span>
                   )}
                 </>
               );
-              const cls = "glass option-card kyva-rise flex w-full items-start gap-3.5 rounded-[24px] p-5 text-left";
+              const cls = "glass option-card kyva-rise block w-full rounded-[24px] p-5 text-left";
               return isOwn ? (
                 <div key={s.id} className={cls} style={{ animationDelay: `${i * 70}ms` }}>{inner}</div>
               ) : (
@@ -2795,6 +2807,49 @@ function EditRequestForm({ shell, request }: { shell: Shell; request: RequestDat
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar."),
   });
+  // Attachments (0043): the owner adds files from this editor; they
+  // upload immediately and appear in the request gallery at once.
+  const atts = useQuery({
+    queryKey: ["request-attachments", request.id],
+    queryFn: () => api.listRequestAttachments({ requestId: request.id }),
+    enabled: open,
+  });
+  const [attachError, setAttachError] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const uploadFiles = async (files: File[]) => {
+    const existing = atts.data?.attachments.length ?? 0;
+    if (existing + files.length > 5) {
+      setAttachError(t("req.attachTooMany"));
+      return;
+    }
+    setUploading(true);
+    setAttachError("");
+    let failed = 0;
+    for (const f of files) {
+      try {
+        const enc = await fileToBase64(f);
+        await api.uploadRequestAttachment({
+          userId: shell.user!.id,
+          requestId: request.id,
+          file: { dataBase64: enc.dataBase64, mimeType: f.type, fileName: f.name },
+        });
+      } catch {
+        failed += 1;
+      }
+    }
+    setUploading(false);
+    if (failed > 0) setAttachError(t("req.attachUploadFail"));
+    qc.invalidateQueries({ queryKey: ["request-attachments", request.id] });
+    qc.invalidateQueries({ queryKey: ["request", request.id] });
+  };
+  const delAtt = useMutation({
+    mutationFn: async (attachmentId: number) => await api.deleteRequestAttachment({ userId: shell.user!.id, attachmentId }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["request-attachments", request.id] });
+      qc.invalidateQueries({ queryKey: ["request", request.id] });
+    },
+    onError: (e) => setAttachError(e instanceof Error ? e.message : t("req.attachUploadFail")),
+  });
   const inp = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
   const lbl = "text-sm font-bold text-[var(--text)]";
   if (request.status !== "open") return null;
@@ -2885,6 +2940,23 @@ function EditRequestForm({ shell, request }: { shell: Shell; request: RequestDat
               <input id="er-date" {...FIELDS.updateRequest.desiredDate} value={form.desiredDate} onChange={(e) => setForm({ ...form, desiredDate: e.target.value })} className={inp} />
             </div>
           </div>
+          <div>
+            <p className={lbl}>{t("req.attachments")}</p>
+            <p className="mt-0.5 text-xs text-[var(--dim)]">{t("req.attachHint")}</p>
+            <div className="mt-2">
+              <AttachmentPicker
+                files={[]}
+                onAdd={(fs) => { void uploadFiles(fs); }}
+                onRemove={() => {}}
+                max={5}
+                count={atts.data?.attachments.length ?? 0}
+                disabled={uploading}
+                error={attachError}
+              />
+            </div>
+            {uploading && <p className="mt-2 text-xs font-semibold text-[var(--dim)]">{t("req.attachUploading")}</p>}
+            <AttachmentGallery attachments={atts.data?.attachments ?? []} canDelete onDelete={(id) => delAtt.mutate(id)} />
+          </div>
           <button type="submit" disabled={save.isPending} className="justify-self-start rounded-xl bg-[var(--green)] px-5 py-3 text-sm font-bold text-white disabled:opacity-50">
             {save.isPending ? (shell.lang === "en" ? "Saving…" : "Guardando…") : (shell.lang === "en" ? "Save changes" : "Guardar cambios")}
           </button>
@@ -2901,10 +2973,14 @@ function EditRequestForm({ shell, request }: { shell: Shell; request: RequestDat
 function RequestStatusControl({ shell, request }: { shell: Shell; request: RequestData }) {
   const qc = useQueryClient();
   const [notice, setNotice] = useState("");
+  // Closing is reversible and deleting is forever: the confirm copy
+  // says so explicitly, so the owner never confuses the two.
+  const [confirm, setConfirm] = useState<"closed" | "open" | null>(null);
   const setStatus = useMutation({
     mutationFn: async (status: "open" | "closed") =>
       await api.setRequestStatus({ userId: shell.user!.id, requestId: request.id, status }),
     onSuccess: (_r, status) => {
+      setConfirm(null);
       setNotice(status === "closed"
         ? (shell.lang === "en" ? "Request closed: it no longer appears on the board and accepts no new proposals." : "Solicitud cerrada: ya no aparece en el tablero y no acepta propuestas nuevas.")
         : (shell.lang === "en" ? "Request reopened: it is back on the board." : "Solicitud reabierta: volvió al tablero."));
@@ -2926,15 +3002,29 @@ function RequestStatusControl({ shell, request }: { shell: Shell; request: Reque
   return (
     <div className="mt-4 flex flex-wrap items-center gap-3">
       {request.status === "open" ? (
-        <button type="button" disabled={setStatus.isPending} onClick={() => setStatus.mutate("closed")} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--red)] disabled:opacity-50">
+        <button type="button" disabled={setStatus.isPending} onClick={() => setConfirm("closed")} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--red)] disabled:opacity-50">
           {shell.lang === "en" ? "Close request" : "Cerrar solicitud"}
         </button>
       ) : (
-        <button type="button" disabled={setStatus.isPending} onClick={() => setStatus.mutate("open")} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
+        <button type="button" disabled={setStatus.isPending} onClick={() => setConfirm("open")} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
           {shell.lang === "en" ? "Reopen request" : "Reabrir solicitud"}
         </button>
       )}
       {notice && <p className="text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      {confirm && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="req-status-title">
+          <div className="w-full max-w-md rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
+            <h3 id="req-status-title" className="text-lg font-extrabold text-[var(--text)]">{confirm === "closed" ? t("myreq.closeTitle") : t("myreq.reopenTitle")}</h3>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{confirm === "closed" ? t("myreq.closeBody") : t("myreq.reopenBody")}</p>
+            <div className="mt-5 flex flex-wrap gap-2">
+              <button type="button" disabled={setStatus.isPending} onClick={() => setStatus.mutate(confirm)} className="min-h-[45px] rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-60">
+                {setStatus.isPending ? "Guardando…" : confirm === "closed" ? t("myreq.closeYes") : t("myreq.reopenYes")}
+              </button>
+              <button type="button" onClick={() => setConfirm(null)} className="min-h-[45px] rounded-xl bg-[var(--surface-2)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">{t("myreq.deleteCancel")}</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -2950,10 +3040,19 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
   });
   const [notice, setNotice] = useState("");
   const [form, setForm] = useState({ serviceName: "", description: "", scope: "", price: "", deliveryTime: "", deliverables: "", terms: "" });
+  // Optional extra PDF on the proposal (quote, portfolio, supporting
+  // document, max 10 MB): the requester downloads it from the card.
+  const [pdfFile, setPdfFile] = useState<File | null>(null);
+  const [pdfError, setPdfError] = useState("");
 
   const send = useMutation({
-    mutationFn: async () =>
-      await api.sendProposal({
+    mutationFn: async () => {
+      let pdf: { dataBase64: string; mimeType: string; fileName: string } | undefined;
+      if (pdfFile) {
+        const enc = await fileToBase64(pdfFile);
+        pdf = { dataBase64: enc.dataBase64, mimeType: pdfFile.type, fileName: pdfFile.name };
+      }
+      return await api.sendProposal({
         professionalId: shell.user!.id,
         requestId,
         serviceName: form.serviceName,
@@ -2963,10 +3062,14 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
         deliveryTime: form.deliveryTime,
         deliverables: form.deliverables,
         terms: form.terms,
-      }),
+        pdf,
+      });
+    },
     onSuccess: () => {
       setNotice("Tu propuesta fue enviada. El cliente la verá junto con las demás y podrá aceptarla o pedir cambios.");
       setForm({ serviceName: "", description: "", scope: "", price: "", deliveryTime: "", deliverables: "", terms: "" });
+      setPdfFile(null);
+      setPdfError("");
       qc.invalidateQueries({ queryKey: ["request", requestId] });
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo enviar la propuesta."),
@@ -2997,14 +3100,26 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
 
   // KYVA COMPARE — neutral side-by-side of 2–4 selected proposals.
   const [compareSel, setCompareSel] = useState<number[]>([]);
+  const [compareNote, setCompareNote] = useState("");
   const compare = useMutation({
     mutationFn: async () => await api.compareProposals({ userId: shell.user!.id, proposalIds: compareSel }),
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo comparar."),
   });
   const cmpItems = compare.data?.items ?? [];
   type CmpItem = (typeof cmpItems)[number];
-  const toggleCompare = (id: number) =>
-    setCompareSel((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev.length >= 4 ? prev : [...prev, id]));
+  const toggleCompare = (id: number) => {
+    if (compareSel.includes(id)) {
+      setCompareNote("");
+      setCompareSel(compareSel.filter((x) => x !== id));
+    } else if (compareSel.length >= 4) {
+      // The 4-proposal cap used to fail silently; the user now sees why
+      // the fifth checkbox does nothing.
+      setCompareNote(t("compare.cap"));
+    } else {
+      setCompareNote("");
+      setCompareSel([...compareSel, id]);
+    }
+  };
 
   if (data.isPending) {
     return (
@@ -3024,7 +3139,7 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
   }
   if (data.error || !data.data) return <div className="mx-auto max-w-4xl px-4 py-10"><EmptyState title="Solicitud no disponible" body="Esta solicitud ya no está publicada." /></div>;
 
-  const { request, proposals, myProposal } = data.data;
+  const { request, proposals, myProposal, attachments } = data.data;
   const isOwner = shell.user?.id === request.clientId;
   const canPropose = shell.user && !isOwner && shell.hasPlan("professional") && !myProposal && request.status === "open" && !request.clientSuspended;
   const suspendedClientBanner = request.clientSuspended ? (
@@ -3042,7 +3157,13 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
   return (
     <div className="pb-10">
       {suspendedClientBanner}
-      {/* CINEMATIC HERO — Fever-style full-bleed detail header */}
+      {/* CINEMATIC HERO — Fever-style full-bleed detail header.
+          The top bar and the bottom content live in ONE flex column with a
+          min-height (never a fixed height): on short viewports the hero used
+          to be exactly 300px while top bar + chips + title + meta needed
+          ~308px, so the two absolute blocks collided and the chips covered
+          "Volver" / "Solicitud abierta". In flow, the hero grows instead of
+          overlapping. */}
       <section className="relative overflow-hidden" aria-label={request.title}>
         <div
           ref={heroParallax.ref}
@@ -3057,21 +3178,20 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
             style={{ transform: `translateY(${heroParallax.offset}px)` }}
           />
         </div>
-        <div className="relative h-[42vh] max-h-[440px] min-h-[300px] w-full" aria-hidden="true" />
         <div className="absolute inset-0 bg-gradient-to-t from-[#090d13]/88 via-[#090d13]/30 to-[#090d13]/35" aria-hidden="true" />
-        <div className="absolute inset-x-0 top-0">
-          <div className="mx-auto flex max-w-6xl items-center justify-between px-4 pt-4">
+        <div className="relative flex min-h-[300px] flex-col justify-between sm:min-h-[42vh]">
+          <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-2 px-4 pt-4">
             <button
               type="button"
               onClick={() => shell.go({ name: "requests" })}
-              className="glass-chip inline-flex items-center gap-1.5 rounded-full py-2 pl-2.5 pr-4 text-[13px] font-extrabold transition active:scale-95"
+              className="glass-chip inline-flex shrink-0 items-center gap-1.5 rounded-full py-2 pl-2.5 pr-4 text-[13px] font-extrabold transition active:scale-95"
             >
               <ArrowLeft size={16} aria-hidden="true" /> {t("detail.back")}
             </button>
-            <span className="flex items-center gap-2">
-              <span className="glass-chip inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-xs font-extrabold">
-                <span className={`h-1.5 w-1.5 rounded-full ${request.status === "open" ? "dot-ring bg-[#20a47a]" : "bg-[#8b949e]"}`} aria-hidden="true" />
-                {statusLabel}
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="glass-chip inline-flex min-w-0 items-center gap-1.5 rounded-full px-3 py-2 text-xs font-extrabold">
+                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${request.status === "open" ? "dot-ring bg-[#20a47a]" : "bg-[#8b949e]"}`} aria-hidden="true" />
+                <span className="min-w-0 truncate">{statusLabel}</span>
               </span>
               <ShareButtons
                 variant="icon"
@@ -3079,18 +3199,20 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
               />
             </span>
           </div>
-        </div>
-        <div
-          className="absolute inset-x-0 bottom-0"
-          style={{
-            transform: `translateY(${Math.round(heroParallax.offset * 0.45)}px)`,
-            opacity: Math.max(0, 1 - heroParallax.offset / 140),
-          }}
-        >
-          <div className="mx-auto max-w-6xl px-4 pb-6 sm:pb-8">
+          <div
+            className="mx-auto w-full max-w-6xl px-4 pb-6 pt-6 sm:pb-8"
+            style={{
+              transform: `translateY(${Math.round(heroParallax.offset * 0.45)}px)`,
+              opacity: Math.max(0, 1 - heroParallax.offset / 140),
+            }}
+          >
             <div className="blur-in flex flex-wrap gap-1.5" style={{ animationDelay: "0.1s" }}>
-              <span className="glass-chip rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">{request.category}</span>
-              {request.specialty && <span className="glass-chip rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">{request.specialty}</span>}
+              {/* Category and specialty are buttons: one tap narrows
+                  the marketplace to that category / specialty.
+                  Modality and urgency stay static: they describe
+                  this request, they are not filters. */}
+              <button type="button" onClick={() => shell.go({ name: "explore", category: request.category })} aria-label={`${t("cats.explore")}: ${request.category}`} className="glass-chip cursor-pointer rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide transition hover:ring-2 hover:ring-white/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white active:scale-95">{request.category}</button>
+              {request.specialty && <button type="button" onClick={() => shell.go({ name: "explore", category: request.category, subcategory: request.specialty })} aria-label={`${t("cats.explore")}: ${request.specialty}`} className="glass-chip cursor-pointer rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide transition hover:ring-2 hover:ring-white/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white active:scale-95">{request.specialty}</button>}
               <span className="glass-chip rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">{modalityLabel(request.modality)}</span>
               {request.urgency === "alta" && <span className="glass-chip rounded-full px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide">{urgencyLabel(request.urgency)}</span>}
             </div>
@@ -3108,6 +3230,7 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
         <article className="glass order-2 min-w-0 rounded-[30px] p-6 sm:p-8 lg:order-1">
           <h2 className="text-base font-extrabold text-[var(--text)]">{shell.lang === "en" ? "What the client needs" : "Lo que necesita el cliente"}</h2>
           <p className="mt-2.5 whitespace-pre-line text-[15px] leading-relaxed text-[var(--text)]">{request.description}</p>
+          <AttachmentGallery attachments={attachments} />
           {notice && <p className="glass mt-4 rounded-3xl px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
         </article>
 
@@ -3171,6 +3294,7 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
               </button>
             </div>
           )}
+          {compareNote && <p role="status" className="mt-2 text-sm font-semibold text-[var(--amber)]">{compareNote}</p>}
           {compare.data && (
             <div className="glass mt-4 overflow-x-auto rounded-[24px] p-4" role="region" aria-label={t("compare.title")}>
               <p className="text-sm font-extrabold text-[var(--text)]">{t("compare.title")}</p>
@@ -3257,6 +3381,16 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
                   {p.deliverables && <div><dt className="font-bold text-[var(--text)]">Entregables</dt><dd className="text-[var(--dim)]">{p.deliverables}</dd></div>}
                   {p.terms && <div><dt className="font-bold text-[var(--text)]">Condiciones</dt><dd className="text-[var(--dim)]">{p.terms}</dd></div>}
                 </dl>
+                {p.pdfUrl && (
+                  <a href={p.pdfUrl} target="_blank" rel="noreferrer" download={p.pdfFileName || undefined} className="mt-3 flex items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 transition hover:border-[var(--accent)]">
+                    <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[var(--red-soft)] text-[var(--red)]"><FileText size={18} aria-hidden="true" /></span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-bold text-[var(--text)]">{p.pdfFileName || "PDF adjunto"}</span>
+                      <span className="block text-xs text-[var(--dim)]">PDF · {fmtSize(p.pdfSizeBytes)}</span>
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-1.5 text-sm font-bold text-[var(--accent)]"><Download size={15} aria-hidden="true" /> {t("req.pdfDownload")}</span>
+                  </a>
+                )}
                 <div className="mt-4 flex flex-wrap items-center gap-2">
                   <Chip tone={p.status === "accepted" ? "green" : p.status === "rejected" ? "neutral" : p.status === "changes_requested" ? "amber" : "blue"}>
                     {p.status === "accepted" ? "Aceptada" : p.status === "rejected" ? "Rechazada" : p.status === "changes_requested" ? "Cambios solicitados" : "Enviada"}
@@ -3272,6 +3406,11 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
                   {(p.status === "sent" || p.status === "changes_requested" || p.status === "accepted") && (
                     <button type="button" disabled={chatWith.isPending} onClick={() => chatWith.mutate(p.professionalId)} className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-bold text-[var(--accent)]">
                       <MessageCircle size={15} aria-hidden="true" /> Conversar
+                    </button>
+                  )}
+                  {p.profileId > 0 && (
+                    <button type="button" onClick={() => shell.go({ name: "professional", profileId: p.profileId })} className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-bold text-[var(--accent)]">
+                      <Eye size={15} aria-hidden="true" /> {t("req.viewProfile")}
                     </button>
                   )}
                 </div>
@@ -3345,6 +3484,43 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
                 <input id="pp-terms" {...FIELDS.sendProposal.terms} value={form.terms} onChange={(e) => setForm({ ...form, terms: e.target.value })} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]" placeholder="Ej. Anticipo del 50%" />
               </div>
             </div>
+            <div>
+              <p className="text-sm font-bold text-[var(--text)]">{t("req.pdfAttach")}</p>
+              <p className="mt-0.5 text-xs text-[var(--dim)]">{t("req.pdfAttachHint")}</p>
+              <div className="mt-2">
+                {pdfFile ? (
+                  <div className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2">
+                    <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-[var(--red-soft)] text-[var(--red)]"><FileText size={16} aria-hidden="true" /></span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-xs font-bold text-[var(--text)]">{pdfFile.name}</span>
+                      <span className="block text-[11px] text-[var(--dim)]">PDF · {fmtSize(pdfFile.size)}</span>
+                    </span>
+                    <button type="button" onClick={() => { setPdfFile(null); setPdfError(""); }} aria-label={`${t("common.remove")} ${pdfFile.name}`} className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--dim)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]">
+                      <X size={15} aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <label className="inline-flex min-h-[45px] cursor-pointer items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm font-bold text-[var(--text)] transition hover:border-[var(--accent)]">
+                    <Paperclip size={16} aria-hidden="true" /> {t("req.pdfAttach")}
+                    <input
+                      type="file"
+                      accept="application/pdf"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!f) return;
+                        if (f.type !== "application/pdf") { setPdfError(t("req.pdfOnly")); return; }
+                        if (f.size > 10_000_000) { setPdfError(t("req.pdfTooBig")); return; }
+                        setPdfError("");
+                        setPdfFile(f);
+                      }}
+                    />
+                  </label>
+                )}
+                {pdfError && <p role="alert" className="mt-2 text-xs font-semibold text-[var(--red)]">{pdfError}</p>}
+              </div>
+            </div>
             <p className="text-xs text-[var(--faint)]">Al concretarse la contratación, recibes el 95% del precio acordado; KYVA retiene una comisión transparente del 5%, visible en el desglose antes de pagar.</p>
             <button type="submit" disabled={send.isPending} className="justify-self-start rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white transition hover:bg-[#1f639a]">
               {send.isPending ? "Enviando…" : "Enviar propuesta"}
@@ -3412,15 +3588,17 @@ function SplitBar() {
 
 export function Plans({ shell }: { shell: Shell }) {
   const plans: Array<{
-    key: "client" | "professional";
+    key: "client" | "professional" | "company";
     name: string;
     tagline: string;
+    price: number;
     items: string[];
   }> = [
     {
       key: "client",
       name: "KYVA CLIENT",
       tagline: "Para quien contrata servicios",
+      price: 50,
       items: [
         "Navegación y consulta de perfiles siempre gratuitas",
         "Publicación gratuita de solicitudes",
@@ -3434,6 +3612,7 @@ export function Plans({ shell }: { shell: Shell }) {
       key: "professional",
       name: "KYVA PROFESSIONAL",
       tagline: "Para quien ofrece servicios",
+      price: 50,
       items: [
         "Perfil profesional y publicación de servicios",
         "Presencia en el marketplace y buscador",
@@ -3443,17 +3622,38 @@ export function Plans({ shell }: { shell: Shell }) {
         "Recepción de pagos con KYVA PAY y KYVA WALLET",
       ],
     },
+    {
+      key: "company",
+      name: "KYVA BUSINESS",
+      tagline: "Para empresas: solicita y ofrece con una sola membresía",
+      price: 99,
+      items: [
+        "Todo lo de KYVA CLIENT y KYVA PROFESSIONAL",
+        "Publica solicitudes y proyectos con la misma cuenta",
+        "Perfil de empresa con distintivo de Empresa",
+        "Mensajería privada KYVA CONNECT en ambos lados",
+        "Gestión de contrataciones y pagos con KYVA PAY",
+        "Reputación verificable y estadísticas",
+      ],
+    },
   ];
-  const heroCta = (key: "client" | "professional", name: string, primary: boolean) =>
+  const heroCta = (key: "client" | "professional" | "company", name: string, price: number, primary: boolean) =>
     shell.hasPlan(key) ? (
       <span key={key} className="inline-flex items-center gap-2 rounded-full bg-white/12 px-5 py-3 text-sm font-extrabold text-white ring-1 ring-white/25">
         <BadgeCheck size={16} className="text-[#3ddc97]" aria-hidden="true" /> {name} activa
+      </span>
+    ) : key === "company" && shell.user && shell.user.accountType !== "company" ? (
+      // KYVA BUSINESS is for company accounts only (the server
+      // rejects it for personal accounts): show the rule instead of
+      // a button that would fail at checkout.
+      <span key={key} className="inline-flex items-center gap-2 rounded-full bg-white/10 px-5 py-3 text-sm font-extrabold text-white/70 ring-1 ring-white/25">
+        {name} · solo cuentas de empresa
       </span>
     ) : (
       <button
         key={key}
         type="button"
-        onClick={() => (shell.requireAuth() ? shell.go({ name: "checkout", kind: "plan", plan: key, title: name, amount: 50 }) : undefined)}
+        onClick={() => (shell.requireAuth() ? shell.go({ name: "checkout", kind: "plan", plan: key, title: name, amount: price }) : undefined)}
         className={`rounded-full px-5 py-3 text-sm font-extrabold transition active:scale-95 ${primary ? "bg-[var(--accent)] text-white shadow-[0_14px_30px_rgba(36,107,253,0.5)] hover:opacity-90" : "bg-white/10 text-white ring-1 ring-white/30 backdrop-blur hover:bg-white/20"}`}
       >
         Activar {name}
@@ -3461,6 +3661,7 @@ export function Plans({ shell }: { shell: Shell }) {
     );
   return (
     <div className="mx-auto max-w-6xl px-4 pb-10 pt-6 sm:pt-8">
+      <div className="mb-5"><PlanFlowStepper step={1} /></div>
       {/* PLANS HERO — a navy stage with the same visual language as the
           home hero and AI MATCH: breathing orbit glow, a rotating conic
           sheen, blur-in display type, the two real membership passes
@@ -3476,12 +3677,12 @@ export function Plans({ shell }: { shell: Shell }) {
               <Sparkles size={13} className="text-[#7fb0ff]" aria-hidden="true" /> Membresías KYVA · Sin permanencia
             </p>
             <h1 id="plans-h" className="font-display mt-5 uppercase">
-              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "140ms" }}>{cmsText("plans.hero.line1", "Dos roles.")}</span>
+              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "140ms" }}>{cmsText("plans.hero.line1", "Tres planes.")}</span>
               <span className="serif-accent blur-in my-1 block pl-1 text-[26px] text-[#9fc2ff] sm:text-4xl" style={{ animationDelay: "240ms" }}>{cmsText("plans.hero.line2", "un solo")}</span>
               <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "320ms" }}>{cmsText("plans.hero.line3", "Ecosistema")}<span className="text-[#4384ff]">.</span></span>
             </h1>
             <p className="blur-in mt-4 max-w-lg text-[15px] leading-relaxed text-white/70" style={{ animationDelay: "400ms" }}>
-              {cmsText("plans.hero.sub", "Dos membresías independientes para contratar y para ofrecer servicios: chat privado KYVA CONNECT, propuestas sin créditos, pagos con KYVA PAY y reputación verificable, desde el primer día.")}
+              {cmsText("plans.hero.sub", "Tres membresías para contratar y para ofrecer servicios: chat privado KYVA CONNECT, propuestas sin créditos, pagos con KYVA PAY y reputación verificable, desde el primer día. Las empresas usan KYVA BUSINESS y hacen ambas cosas con una sola membresía.")}
             </p>
             <div className="blur-in mt-6 flex flex-wrap items-end gap-x-5 gap-y-2" style={{ animationDelay: "470ms" }}>
               <p className="leading-none">
@@ -3489,12 +3690,13 @@ export function Plans({ shell }: { shell: Shell }) {
                 <span className="ml-2 text-sm font-bold text-white/60">/ mes por rol</span>
               </p>
               <p className="pb-1 text-xs font-semibold leading-snug text-white/50">
-                Comisión transparente del 5% solo<br />cuando se concreta una contratación.
+                Comisión transparente del 5% solo<br />cuando se concreta una contratación.<br />KYVA BUSINESS: {money(99)} / mes, ambos lados.
               </p>
             </div>
             <div className="blur-in mt-7 flex flex-wrap gap-3" style={{ animationDelay: "540ms" }}>
-              {heroCta("client", "KYVA CLIENT", true)}
-              {heroCta("professional", "KYVA PROFESSIONAL", false)}
+              {heroCta("client", "KYVA CLIENT", 50, true)}
+              {heroCta("professional", "KYVA PROFESSIONAL", 50, false)}
+              {heroCta("company", "KYVA BUSINESS", 99, false)}
             </div>
             <p className="blur-in mt-4 text-xs font-medium text-white/45" style={{ animationDelay: "600ms" }}>
               Explorar el marketplace y publicar solicitudes siempre es gratis.
@@ -3575,16 +3777,16 @@ export function Plans({ shell }: { shell: Shell }) {
           Tienes dos opciones, siempre explicadas antes de confirmar: <strong className="font-bold text-[var(--text)]">1)</strong> pagar
           también la membresía del otro rol y conservar todo, o <strong className="font-bold text-[var(--text)]">2)</strong> cambiar
           gratis, con lo cual los datos de tu rol anterior (tu perfil de proveedor y tus servicios, o tus solicitudes abiertas)
-          se borran de forma permanente y no podrán recuperarse.
+          se borran de forma permanente y no podrán recuperarse. Las empresas usan KYVA BUSINESS ($99 MXN/mes) con ambos lados incluidos y no cambian de rol.
         </p>
       </div>
-      <div className="mt-8 grid gap-5 md:grid-cols-2">
+      <div className="mt-8 grid gap-5 md:grid-cols-2 lg:grid-cols-3">
         {plans.map((p) => {
           const active = shell.hasPlan(p.key);
           return (
             <div key={p.key} className="flex flex-col rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-7">
               <p className="text-xs font-extrabold tracking-[0.22em] text-[var(--accent)]">{p.name}</p>
-              <p className="mt-3 text-4xl font-extrabold text-[var(--text)]">{money(50)} <span className="text-base font-bold text-[var(--faint)]">/ mes</span></p>
+              <p className="mt-3 text-4xl font-extrabold text-[var(--text)]">{money(p.price)} <span className="text-base font-bold text-[var(--faint)]">/ mes</span></p>
               <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{p.tagline}</p>
               <ul className="mt-5 flex-1 space-y-2.5 text-sm font-medium text-[var(--text)]">
                 {p.items.map((i) => (
@@ -3595,10 +3797,14 @@ export function Plans({ shell }: { shell: Shell }) {
                 <p className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-sm font-bold text-[#14704f]">
                   <BadgeCheck size={17} aria-hidden="true" /> Tu membresía está activa
                 </p>
+              ) : p.key === "company" && shell.user && shell.user.accountType !== "company" ? (
+                <p className="mt-6 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm font-bold text-[var(--dim)]">
+                  Solo para cuentas de empresa: crea tu cuenta como empresa para activar KYVA BUSINESS.
+                </p>
               ) : (
                 <button
                   type="button"
-                  onClick={() => (shell.requireAuth() ? shell.go({ name: "checkout", kind: "plan", plan: p.key, title: p.name, amount: 50 }) : undefined)}
+                  onClick={() => (shell.requireAuth() ? shell.go({ name: "checkout", kind: "plan", plan: p.key, title: p.name, amount: p.price }) : undefined)}
                   className="mt-6 rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:bg-[#1f639a]"
                 >
                   Activar {p.name}
@@ -3611,7 +3817,7 @@ export function Plans({ shell }: { shell: Shell }) {
       </div>
       <div className="mt-8 grid gap-4 sm:grid-cols-3">
         {[
-          { Icon: ShieldCheck, t: "Sin patrones engañosos", d: "El precio es el precio: $50 MXN al mes. La vigencia se muestra siempre en tu panel." },
+          { Icon: ShieldCheck, t: "Sin patrones engañosos", d: "El precio es el precio: $50 MXN al mes por rol, $99 para empresas. La vigencia se muestra siempre en tu panel." },
           { Icon: CreditCard, t: "Tarjeta, SPEI, Mercado Pago y OXXO", d: "Paga tu membresía y tus contrataciones con tarjeta, transferencia SPEI, Mercado Pago o en OXXO dentro de KYVA PAY. Después de una contratación completada puedes pedir tu CFDI." },
           { Icon: Zap, t: "Activa al instante", d: "En el entorno de pruebas la activación es inmediata; tus comprobantes quedan en Mis pagos." },
         ].map(({ Icon, t, d }) => (
@@ -3632,6 +3838,13 @@ export function Plans({ shell }: { shell: Shell }) {
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
           Comparte tu código de referido: cuando tu invitado complete su primera contratación, ambos reciben $100 MXN reales en su KYVA WALLET. Tu invitado además paga $100 MXN menos en esa primera contratación, y KYVA cubre la diferencia. Tu código está en tu panel, en la sección de referidos.
         </p>
+        <button
+          type="button"
+          onClick={() => shell.go(shell.user ? { name: "dashboard" } : { name: "register" })}
+          className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 active:scale-95"
+        >
+          {t("referrals.viewCode")}
+        </button>
       </div>
 
       {/* KYVA BUSINESS — company accounts are live: a company registers,
@@ -3646,7 +3859,6 @@ export function Plans({ shell }: { shell: Shell }) {
           <div>
             <p className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-extrabold tracking-[0.22em] text-[var(--accent)]">KYVA BUSINESS</span>
-              <span className="rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-[11px] font-extrabold text-[#14704f]">{t("plans.businessSoon")}</span>
             </p>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("plans.businessBody")}</p>
             <ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5 text-sm font-semibold text-[var(--text)]">

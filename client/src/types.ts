@@ -8,11 +8,12 @@ export type Route =
   | { name: "aimatch" }
   | { name: "stories" }
   | { name: "story"; storyId: number }
-  | { name: "explore"; query?: string; category?: string; focus?: "professionals" }
+  | { name: "explore"; query?: string; category?: string; subcategory?: string; focus?: "professionals" }
   | { name: "professional"; profileId: number }
   | { name: "requests"; category?: string }
   | { name: "request"; requestId: number }
   | { name: "publish" }
+  | { name: "publishProject" }
   | { name: "plans" }
   | { name: "support" }
   | { name: "contact" }
@@ -29,7 +30,7 @@ export type Route =
   | { name: "register" }
   | { name: "dashboard" }
   | { name: "chat"; conversationId?: number }
-  | { name: "contracts" }
+  | { name: "contracts"; contractId?: number }
   | { name: "payments" }
   | { name: "wallet" }
   | { name: "accounting" }
@@ -41,7 +42,7 @@ export type Route =
       name: "checkout";
       kind: "contract" | "plan";
       contractId?: number;
-      plan?: "client" | "professional";
+      plan?: "client" | "professional" | "company";
       title: string;
       amount: number;
     }
@@ -61,7 +62,7 @@ export interface Shell {
   /** Returns true when signed in; otherwise routes to login and returns false. */
   requireAuth: () => boolean;
   setUser: (u: SessionUser | null, sessionToken?: string) => void;
-  hasPlan: (plan: "client" | "professional") => boolean;
+  hasPlan: (plan: "client" | "professional" | "company") => boolean;
   top: () => void;
   /** Appearance preference: auto follows the OS; persisted + account-synced. */
   theme: ThemePref;

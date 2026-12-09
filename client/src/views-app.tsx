@@ -5,15 +5,15 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, Archive, BadgeCheck, Barcode, Bell, Bookmark, Briefcase, CalendarClock, Camera, Check, CheckCircle2, ChevronDown, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Download, Eye, EyeOff, FileArchive, FileCheck2, FileSpreadsheet, FileText,
+ArrowLeft, ArrowLeftRight, ArrowRight, Archive, BadgeCheck, Barcode, Bell, Bookmark, Briefcase, Building2, CalendarClock, Camera, Check, CheckCircle2, ChevronDown, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Download, Eye, EyeOff, FileArchive, FileCheck2, FileSpreadsheet, FileText,
 GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MapPin, MessageCircle, Mic, MoreHorizontal, Paperclip, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import type { Shell } from "./types";
 import {
-Avatar, Chip, EmptyState, FIELDS, LevelBadge, PasswordChecklist, PasswordField, RatingSummary, ShareButtons, Stars, VerifiedBadges,
-contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort, useTopOnSwap,
+Avatar, AttachmentPicker, Chip, EmptyState, FIELDS, LevelBadge, PasswordChecklist, PasswordField, PlanFlowStepper, CopyButton, RatingSummary, ShareButtons, Stars, VerifiedBadges,
+contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort, placeLabel, useTopOnSwap,
 passwordMeetsPolicy, proposalStatus, urgencyLabel, COUNTRIES,
 } from "./ui";
 import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody, rewrapChatKeyBackup } from "./e2ee";
@@ -43,7 +43,11 @@ export function PublishRequest({ shell }: { shell: Shell }) {
   const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
   const [step, setStep] = useState(1);
   const [error, setError] = useState("");
-  const [done, setDone] = useState<{ id: number; matched: number } | null>(null);
+  const [done, setDone] = useState<{ id: number; matched: number; uploadFailed: number } | null>(null);
+  // Files picked in step 2 (image / video / PDF, max 5): the request
+  // does not exist yet, so they upload right after it is created.
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [attachError, setAttachError] = useState("");
   const [form, setForm] = useState({
     title: "", category: "", specialty: "", description: "", budget: "",
     location: "", country: "México", modality: "ambos" as "presencial" | "remoto" | "ambos",
@@ -67,7 +71,25 @@ export function PublishRequest({ shell }: { shell: Shell }) {
         urgency: form.urgency,
         desiredDate: form.desiredDate,
       }),
-    onSuccess: (r) => setDone({ id: r.id, matched: r.matchedProfessionals }),
+    onSuccess: async (r) => {
+      // The request exists now: upload the files picked in step 2.
+      // A failed file does not block the publish — the done screen
+      // says which ones failed and how to add them later.
+      let failed = 0;
+      for (const f of pendingFiles) {
+        try {
+          const enc = await fileToBase64(f);
+          await api.uploadRequestAttachment({
+            userId: shell.user!.id,
+            requestId: r.id,
+            file: { dataBase64: enc.dataBase64, mimeType: f.type, fileName: f.name },
+          });
+        } catch {
+          failed += 1;
+        }
+      }
+      setDone({ id: r.id, matched: r.matchedProfessionals, uploadFailed: failed });
+    },
     onError: (e) => setError(e instanceof Error ? e.message : "No se pudo publicar la solicitud."),
   });
 
@@ -129,11 +151,14 @@ export function PublishRequest({ shell }: { shell: Shell }) {
       <div className="mx-auto max-w-xl px-4 py-12">
         <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
           <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[var(--green-soft)] text-[var(--green)]"><Check size={28} aria-hidden="true" /></span>
-          <h1 className="mt-4 text-2xl font-extrabold text-[var(--text)]">¡Solicitud publicada!</h1>
+          <h1 className="mt-4 text-2xl font-extrabold text-[var(--text)]">{t("publishRequest.success")}</h1>
           <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
             Tu solicitud ya aparece en el marketplace y {done.matched > 0 ? `avisamos a ${done.matched} profesionales de esta categoría` : "los profesionales de la categoría podrán encontrarla"}.
             Cuando lleguen propuestas, te notificaremos para que las compares.
           </p>
+          {done.uploadFailed > 0 && (
+            <p className="mt-3 rounded-lg bg-[var(--amber-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--amber)]" role="status">{t("req.attachPendingFail")}</p>
+          )}
           <div className="mt-6 flex flex-wrap justify-center gap-2.5">
             <button type="button" onClick={() => shell.go({ name: "request", requestId: done.id })} className="rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white">Ver mi solicitud</button>
             <button type="button" onClick={() => shell.go({ name: "dashboard" })} className="rounded-xl border border-[var(--border)] px-5 py-3 text-sm font-bold text-[var(--text)]">Ir a mi panel</button>
@@ -143,11 +168,15 @@ export function PublishRequest({ shell }: { shell: Shell }) {
     );
   }
 
-  const steps = ["Categoría", "Tu necesidad", "Presupuesto y detalles", "Vista previa"];
+  const steps = [t("publishRequest.step1"), t("publishRequest.step2"), t("publishRequest.step3"), t("publishRequest.step4")];
 
   return (
     <div className="mx-auto max-w-2xl px-4 py-8">
-      <PageTitle title="Publicar una solicitud" sub="Gratis, siempre. Describe tu necesidad y recibe propuestas de profesionales." />
+      <PageTitle title={t("publishRequest.title")} sub={t("publishRequest.sub")} />
+      {/* Persistent role chip: this form is always a REQUEST, never a
+          project — the chip says so from the start, in both languages,
+          and names the real role (company accounts post requests too). */}
+      <p className="mt-3"><span className="inline-flex rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">{shell.user?.accountType === "company" ? t("publishRequest.roleChipCompany") : t("publishRequest.roleChip")}</span></p>
       <ol className="mt-6 flex flex-wrap gap-2" aria-label="Progreso">
         {steps.map((s, i) => (
           <li key={s} className={`rounded-full px-3.5 py-1.5 text-xs font-extrabold ${step === i + 1 ? "bg-[var(--navy)] text-white" : step > i + 1 ? "bg-[var(--green-soft)] text-[#14704f]" : "bg-[var(--surface-2)] text-[var(--faint)]"}`}>
@@ -240,7 +269,7 @@ export function PublishRequest({ shell }: { shell: Shell }) {
       >
         {step === 1 && (
           <fieldset>
-            <legend className="text-lg font-extrabold text-[var(--text)]">¿Qué categoría describe tu necesidad?</legend>
+            <legend className="text-lg font-extrabold text-[var(--text)]">{t("publishRequest.categoryLegend")}</legend>
             <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3">
               {boot.data?.categories.map((c) => (
                 <button
@@ -255,7 +284,7 @@ export function PublishRequest({ shell }: { shell: Shell }) {
               ))}
             </div>
             <div className="mt-4">
-              <label htmlFor="pub-specialty" className={labelCls}>Especialidad (opcional)</label>
+              <label htmlFor="pub-specialty" className={labelCls}>{t("publishRequest.specialtyLabel")}</label>
               <input id="pub-specialty" {...FIELDS.createRequest.specialty} value={form.specialty} onChange={(e) => setForm({ ...form, specialty: e.target.value })} placeholder="Ej. Derecho familiar, Ansiedad, Tiendas en línea" className={inputCls} />
               {(boot.data?.categories.find((c) => c.name === form.category)?.subcategories.length ?? 0) > 0 && (
                 <div className="mt-2 flex flex-wrap gap-1.5">
@@ -279,13 +308,35 @@ export function PublishRequest({ shell }: { shell: Shell }) {
         {step === 2 && (
           <div className="grid gap-4">
             <div>
-              <label htmlFor="pub-title" className={labelCls}>Título de tu solicitud</label>
+              <label htmlFor="pub-title" className={labelCls}>{t("publishRequest.titleLabel")}</label>
               <input id="pub-title" {...FIELDS.createRequest.title} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="Ej. Necesito un abogado de arrendamiento para un conflicto con mi arrendador" className={inputCls} />
             </div>
             <div>
-              <label htmlFor="pub-desc" className={labelCls}>Describe tu necesidad</label>
+              <label htmlFor="pub-desc" className={labelCls}>{t("publishRequest.descLabel")}</label>
               <textarea id="pub-desc" {...FIELDS.createRequest.description} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} rows={5} placeholder="Explica tu situación, qué esperas del servicio y cualquier detalle importante. No compartas documentos personales ni datos sensibles en la publicación." className={inputCls} />
               <p className="mt-1.5 text-xs text-[var(--faint)]">Tu publicación es pública: no incluyas datos personales sensibles. Los documentos se comparten después, dentro de la conversación privada.</p>
+            </div>
+            <div>
+              <AttachmentPicker
+                files={pendingFiles}
+                onAdd={(fs) => {
+                  const valid: File[] = [];
+                  let tooBig = false;
+                  for (const f of fs) {
+                    const limit = f.type.startsWith("image/") ? 6_000_000 : f.type.startsWith("video/") ? 30_000_000 : f.type === "application/pdf" ? 10_000_000 : 0;
+                    if (!limit || f.size > limit) { tooBig = true; continue; }
+                    valid.push(f);
+                  }
+                  const overflow = pendingFiles.length + valid.length > 5;
+                  if (overflow) setAttachError(t("req.attachTooMany"));
+                  else if (tooBig) setAttachError(t("req.attachTooBig"));
+                  else setAttachError("");
+                  setPendingFiles([...pendingFiles, ...valid].slice(0, 5));
+                }}
+                onRemove={(i) => setPendingFiles((prev) => prev.filter((_, x) => x !== i))}
+                max={5}
+                error={attachError}
+              />
             </div>
           </div>
         )}
@@ -293,22 +344,22 @@ export function PublishRequest({ shell }: { shell: Shell }) {
         {step === 3 && (
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="pub-budget" className={labelCls}>Presupuesto estimado (MXN)</label>
+              <label htmlFor="pub-budget" className={labelCls}>{t("publishRequest.budgetLabel")}</label>
               <input id="pub-budget" {...FIELDS.createRequest.budget} type="number" inputMode="numeric" value={form.budget} onChange={(e) => setForm({ ...form, budget: e.target.value })} placeholder="0 = a cotizar" className={inputCls} />
             </div>
             <div>
-              <label htmlFor="pub-location" className={labelCls}>Ubicación</label>
+              <label htmlFor="pub-location" className={labelCls}>{t("publishRequest.locationLabel")}</label>
               <input id="pub-location" {...FIELDS.createRequest.location} value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} placeholder="Ciudad, Estado" className={inputCls} />
             </div>
             <div>
-              <label htmlFor="pub-country" className={labelCls}>País</label>
+              <label htmlFor="pub-country" className={labelCls}>{t("publishRequest.countryLabel")}</label>
               <select id="pub-country" {...FIELDS.createRequest.country} value={form.country} onChange={(e) => setForm({ ...form, country: e.target.value })} className={inputCls}>
                 {COUNTRIES.map((c) => <option key={c} value={c}>{c}</option>)}
               </select>
               <p className="mt-1 text-xs text-[var(--faint)]">Puedes publicar desde cualquier país: los profesionales de todo el mundo verán tu solicitud.</p>
             </div>
             <div>
-              <label htmlFor="pub-modality" className={labelCls}>Modalidad</label>
+              <label htmlFor="pub-modality" className={labelCls}>{t("publishRequest.modalityLabel")}</label>
               <select id="pub-modality" value={form.modality} onChange={(e) => setForm({ ...form, modality: e.target.value as typeof form.modality })} className={inputCls}>
                 <option value="ambos">Presencial o remoto</option>
                 <option value="presencial">Presencial</option>
@@ -316,7 +367,7 @@ export function PublishRequest({ shell }: { shell: Shell }) {
               </select>
             </div>
             <div>
-              <label htmlFor="pub-urgency" className={labelCls}>Urgencia</label>
+              <label htmlFor="pub-urgency" className={labelCls}>{t("publishRequest.urgencyLabel")}</label>
               <select id="pub-urgency" value={form.urgency} onChange={(e) => setForm({ ...form, urgency: e.target.value as typeof form.urgency })} className={inputCls}>
                 <option value="baja">Sin prisa</option>
                 <option value="media">Normal</option>
@@ -324,7 +375,7 @@ export function PublishRequest({ shell }: { shell: Shell }) {
               </select>
             </div>
             <div>
-              <label htmlFor="pub-date" className={labelCls}>Fecha deseada (opcional)</label>
+              <label htmlFor="pub-date" className={labelCls}>{t("publishRequest.dateLabel")}</label>
               <input id="pub-date" {...FIELDS.createRequest.desiredDate} value={form.desiredDate} onChange={(e) => setForm({ ...form, desiredDate: e.target.value })} placeholder="Ej. Antes del 20 de enero" className={inputCls} />
             </div>
           </div>
@@ -332,7 +383,7 @@ export function PublishRequest({ shell }: { shell: Shell }) {
 
         {step === 4 && (
           <div>
-            <h2 className="text-lg font-extrabold text-[var(--text)]">Vista previa</h2>
+            <h2 className="text-lg font-extrabold text-[var(--text)]">{t("publishRequest.previewTitle")}</h2>
             <p className="mt-1 text-sm text-[var(--dim)]">Así verán tu solicitud los profesionales:</p>
             <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-5">
               <div className="flex flex-wrap gap-1.5">
@@ -343,6 +394,9 @@ export function PublishRequest({ shell }: { shell: Shell }) {
               </div>
               <p className="mt-3 text-lg font-extrabold leading-snug text-[var(--text)]">{form.title}</p>
               <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-[var(--dim)]">{form.description}</p>
+              {pendingFiles.length > 0 && (
+                <p className="mt-2 text-sm text-[var(--dim)]">{t("req.attachments")}: {pendingFiles.map((f) => f.name).join(", ")}</p>
+              )}
               <p className="mt-3 border-t border-[var(--border)] pt-3 text-sm">
                 <span className="font-semibold text-[var(--faint)]">Presupuesto: </span>
                 <span className="font-extrabold text-[var(--text)]">{Number(form.budget || 0) > 0 ? money(Number(form.budget)) : "A cotizar"}</span>
@@ -380,10 +434,149 @@ export function PublishRequest({ shell }: { shell: Shell }) {
             </button>
           ) : (
             <button type="submit" disabled={create.isPending} className="rounded-xl bg-[var(--green)] px-5 py-2.5 text-sm font-bold text-white">
-              {create.isPending ? "Publicando…" : "Publicar solicitud gratis"}
+              {create.isPending ? "Publicando…" : t("publishRequest.submit")}
             </button>
           )}
         </div>
+      </form>
+    </div>
+  );
+}
+
+// ---------------- Publish a project (provider / company) ----------------
+
+// The project publish flow lives on its OWN route (publishProject),
+// extracted from ProfileEdit: one screen, one noun, one job. A
+// project is a service in the data model, but the user never sees
+// the word "servicio" here. Category / location / modality are
+// inherited read-only from the profile — createService takes no
+// category — and the portfolio field is pending server-side (there
+// is no portfolio column on services; work samples live on the
+// profile's PORTFOLIO module, linked from the note below).
+export function PublishProject({ shell }: { shell: Shell }) {
+  const userId = shell.user?.id ?? 0;
+  const qc = useQueryClient();
+  const [svc, setSvc] = useState({ title: "", description: "", price: "", deliveryTime: "", billingType: "fixed" as "fixed" | "hourly" });
+  const [svcTiers, setSvcTiers] = useState<TierDraft[]>([]);
+  const [svcExtras, setSvcExtras] = useState<ExtraDraft[]>([]);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState<{ id: number } | null>(null);
+  const profile = shell.profile;
+
+  const create = useMutation({
+    mutationFn: async () =>
+      await api.createService({ userId, title: svc.title, description: svc.description, price: Number(svc.price || 0), billingType: svc.billingType, deliveryTime: svc.deliveryTime, tiers: svc.billingType === "hourly" ? [] : tiersToApi(svcTiers), extras: svc.billingType === "hourly" ? [] : extrasToApi(svcExtras) }),
+    onSuccess: (r) => { setDone({ id: r.id }); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo publicar el proyecto."),
+  });
+
+  if (!shell.user) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-12">
+        <EmptyState title="Inicia sesión para publicar" body="Publicar un proyecto es gratis. Solo necesitas tu cuenta KYVA y tu perfil profesional.">
+          <button type="button" onClick={() => shell.go({ name: "login" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Iniciar sesión</button>
+          <button type="button" onClick={() => shell.go({ name: "register" })} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Crear cuenta gratis</button>
+        </EmptyState>
+      </div>
+    );
+  }
+
+  if (!profile) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-12">
+        <EmptyState title="Aún no tienes perfil profesional" body="Crea tu perfil para publicar proyectos: categoría, ubicación y modalidad se heredan de él.">
+          <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Crear mi perfil profesional</button>
+        </EmptyState>
+      </div>
+    );
+  }
+
+  if (done) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-12">
+        <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+          <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[var(--green-soft)] text-[var(--green)]"><Check size={28} aria-hidden="true" /></span>
+          <h1 className="mt-4 text-2xl font-extrabold text-[var(--text)]">{t("publishProject.success")}</h1>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("publishProject.successBody")}</p>
+          <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+            <button type="button" onClick={() => shell.go({ name: "professional", profileId: profile.id })} className="rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white">{t("publishProject.viewProject")}</button>
+            <button type="button" onClick={() => shell.go({ name: "dashboard" })} className="rounded-xl border border-[var(--border)] px-5 py-3 text-sm font-bold text-[var(--text)]">{t("publishProject.goDashboard")}</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-auto max-w-2xl px-4 py-8">
+      <PageTitle title={t("publishProject.title")} sub={t("publishProject.sub")} />
+      {/* Persistent role chip: this form is always a PROJECT, never a
+          request — the chip says so from the start, and names the
+          real role (company accounts publish projects too). */}
+      <p className="mt-3"><span className="inline-flex rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">{shell.user?.accountType === "company" ? t("publishProject.roleChipCompany") : t("publishProject.roleChip")}</span></p>
+      <form
+        className="mt-5 grid gap-4 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (svc.title.trim().length < 5) { setError("El proyecto necesita un título de al menos 5 caracteres."); return; }
+          create.mutate();
+        }}
+      >
+        <p className="text-lg font-extrabold text-[var(--text)]">{t("publishProject.header")}</p>
+        <div className="grid gap-3 rounded-[var(--radius)] bg-[var(--surface-2)] px-4 py-3 text-sm">
+          <p className="text-[var(--dim)]"><span className="font-bold text-[var(--text)]">{t("publishProject.categoryLabel")}: </span>{profile.category} ({t("publishProject.fromProfile")})</p>
+          <p className="text-[var(--dim)]"><span className="font-bold text-[var(--text)]">{t("publishProject.locationLabel")}: </span>{placeLabel(profile.location, profile.country)} ({t("publishProject.fromProfile")})</p>
+          <p className="text-[var(--dim)]"><span className="font-bold text-[var(--text)]">{t("publishProject.modalityLabel")}: </span>{modalityLabel(profile.modality)} ({t("publishProject.fromProfile")})</p>
+        </div>
+        <fieldset>
+          <legend className={labelCls}>{t("publishProject.billingLabel")}</legend>
+          <div className="mt-1.5 grid grid-cols-2 gap-2" role="radiogroup" aria-label={t("publishProject.billingLabel")}>
+            {([["fixed", "Precio fijo", "Un importe por el proyecto completo"], ["hourly", "Por hora", "Temporizador + registro semanal aprobado"]] as const).map(([v, label, hint]) => (
+              <button key={v} type="button" role="radio" aria-checked={svc.billingType === v} onClick={() => setSvc({ ...svc, billingType: v })} className={`rounded-xl border px-3.5 py-2.5 text-left transition ${svc.billingType === v ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)]"}`}>
+                <span className="block text-sm font-extrabold text-[var(--text)]">{label}</span>
+                <span className="block text-xs text-[var(--dim)]">{hint}</span>
+              </button>
+            ))}
+          </div>
+        </fieldset>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label htmlFor="pp-title" className={labelCls}>{t("publishProject.titleLabel")}</label>
+            <input id="pp-title" {...FIELDS.createService.title} value={svc.title} onChange={(e) => setSvc({ ...svc, title: e.target.value })} className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="pp-price" className={labelCls}>{svc.billingType === "hourly" ? t("publishProject.hourlyLabel") : t("publishProject.priceLabel")}</label>
+            <input id="pp-price" {...FIELDS.createService.price} type="number" inputMode="numeric" value={svc.price} onChange={(e) => setSvc({ ...svc, price: e.target.value })} className={inputCls} />
+          </div>
+        </div>
+        {svc.billingType === "hourly" && <p className="text-xs leading-relaxed text-[var(--dim)]">Al contratarlo se crea un contrato por hora activo, sin pago anticipado: registras tu tiempo con el temporizador y cobras cada semana que el cliente apruebe, con el reparto 95/5. Los paquetes y extras no aplican a proyectos por hora.</p>}
+        <div>
+          <label htmlFor="pp-desc" className={labelCls}>{t("publishProject.descLabel")}</label>
+          <textarea id="pp-desc" {...FIELDS.createService.description} value={svc.description} onChange={(e) => setSvc({ ...svc, description: e.target.value })} rows={2} className={inputCls} />
+        </div>
+        <div>
+          <label htmlFor="pp-time" className={labelCls}>{t("publishProject.timeLabel")}</label>
+          <input id="pp-time" {...FIELDS.createService.deliveryTime} value={svc.deliveryTime} onChange={(e) => setSvc({ ...svc, deliveryTime: e.target.value })} placeholder="Ej. Entrega en 72 h" className={inputCls} />
+        </div>
+        {svc.billingType !== "hourly" && <TierExtraEditor tiers={svcTiers} setTiers={setSvcTiers} extras={svcExtras} setExtras={setSvcExtras} idPrefix="pp" />}
+        <p className="text-xs leading-relaxed text-[var(--dim)]">{t("publishProject.portfolioNote")}</p>
+        {svc.title.trim().length >= 5 && (
+          <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] p-5">
+            <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">{t("publishProject.previewTitle")}</p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              <Chip tone="blue">{profile.category}</Chip>
+              <Chip>{modalityLabel(profile.modality)}</Chip>
+            </div>
+            <p className="mt-3 text-lg font-extrabold leading-snug text-[var(--text)]">{svc.title}</p>
+            {svc.description.trim() && <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-[var(--dim)]">{svc.description}</p>}
+            <p className="mt-3 border-t border-[var(--border)] pt-3 text-sm">
+              <span className="font-extrabold text-[var(--text)]">{svc.billingType === "hourly" ? `${money(Number(svc.price || 0))}/h` : money(Number(svc.price || 0))}</span>
+              <span className="text-[var(--dim)]"> · {svc.deliveryTime || "Tiempo por definir"} · {placeLabel(profile.location, profile.country)}</span>
+            </p>
+          </div>
+        )}
+        {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+        <button type="submit" disabled={create.isPending} className="justify-self-start rounded-xl bg-[var(--navy)] px-5 py-3 text-sm font-bold text-white disabled:opacity-50">{create.isPending ? "Publicando…" : t("publishProject.submit")}</button>
       </form>
     </div>
   );
@@ -395,16 +588,160 @@ type Contract = ApiResponse<typeof api, "listContracts">["contracts"][number];
 
 export function Dashboard({ shell }: { shell: Shell }) {
   if (!shell.user) return null;
+  // A company account is both sides at once (KYVA BUSINESS): it gets
+  // its own panel with both publish entries, never the single-role
+  // dashboards and never the role switch.
+  if (shell.user.accountType === "company") return <CompanyDashboard shell={shell} />;
   return shell.mode === "professional" ? <ProDashboard shell={shell} /> : <ClientDashboard shell={shell} />;
+}
+
+// ---------------- Company panel (KYVA BUSINESS) ----------------
+
+// The company panel: one $99 membership unlocks both sides, so the
+// first thing on the page is the explicit Solicitud ⇄ Proyecto
+// switcher — two cards side by side, each with its role chip —
+// followed by the company's requests, projects and recent contracts.
+// It never shows the role-switch dialog: a company does not switch.
+function CompanyDashboard({ shell }: { shell: Shell }) {
+  const userId = shell.user!.id;
+  const myReqs = useQuery({ queryKey: ["myRequests", userId], queryFn: () => api.myRequests({ userId }) });
+  const myServices = useQuery({ queryKey: ["myServices", userId], queryFn: () => api.myServices({ userId }) });
+  const myProps = useQuery({ queryKey: ["myProposals", userId], queryFn: () => api.myProposals({ userId }) });
+  const contracts = useQuery({ queryKey: ["contracts", userId], queryFn: () => api.listContracts({ userId }) });
+  const companySub = shell.subscriptions.find((s) => s.plan === "company" && s.status === "active");
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8">
+      <PageTitle title={`Panel empresa`} sub={shell.profile ? `${shell.profile.businessName || shell.user!.name} · ${shell.profile.category}` : "Modo empresa: solicita y ofrece con una sola membresía."} />
+      {!shell.profile && (
+        <div className="mt-5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-5 py-4">
+          <p className="font-bold text-[var(--text)]">Aún no tienes perfil de empresa</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">Crea tu perfil de empresa para aparecer en el marketplace con el distintivo de Empresa y publicar proyectos.</p>
+          <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="mt-3 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Crear mi perfil de empresa</button>
+        </div>
+      )}
+      {companySub ? (
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--green)]/30 bg-[var(--green-soft)] px-5 py-4">
+          <p className="flex items-center gap-2 text-sm font-bold text-[#14704f]">
+            <BadgeCheck size={17} aria-hidden="true" /> KYVA BUSINESS {t("planflow.activeUntil")} {fmtDate(companySub.currentPeriodEnd)}
+          </p>
+          <button type="button" onClick={() => shell.go({ name: "membership" })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">{t("planflow.viewMembership")}</button>
+        </div>
+      ) : (
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#f0d9a8] bg-[var(--amber-soft)] px-5 py-4">
+          <p className="text-sm font-semibold text-[var(--text)]">Activa KYVA BUSINESS ($99 MXN/mes) para solicitar y ofrecer con una sola membresía: mensajería privada, propuestas y cobros con KYVA PAY en ambos lados.</p>
+          <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Ver planes</button>
+        </div>
+      )}
+
+      <section aria-labelledby="company-publish-h" className="mt-8">
+        <h2 id="company-publish-h" className="text-xl font-extrabold text-[var(--text)]">Publicar</h2>
+        <p className="mt-1 text-sm text-[var(--dim)]">Tu empresa hace ambas cosas: publica solicitudes cuando necesita un servicio y publica proyectos cuando lo ofrece. Elige una:</p>
+        <div className="mt-4 grid gap-4 sm:grid-cols-2">
+          <div className="flex flex-col rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+            <span className="inline-flex w-fit rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">Solicitud</span>
+            <p className="mt-3 text-lg font-extrabold text-[var(--text)]">{t("myreq.publishCta")}</p>
+            <p className="mt-1 flex-1 text-sm leading-relaxed text-[var(--dim)]">Describe qué necesita tu empresa y recibe propuestas de profesionales. Publicar es gratis.</p>
+            <button type="button" onClick={() => shell.go({ name: "publish" })} className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">{t("myreq.publishCta")}</button>
+          </div>
+          <div className="flex flex-col rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+            <span className="inline-flex w-fit rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wide text-[var(--accent-strong)]">Proyecto</span>
+            <p className="mt-3 text-lg font-extrabold text-[var(--text)]">{t("projects.publishCta")}</p>
+            <p className="mt-1 flex-1 text-sm leading-relaxed text-[var(--dim)]">Ofrece un servicio de tu empresa con precio y tiempo de entrega. Aparecerá en tu perfil para que los clientes lo contraten.</p>
+            <button type="button" onClick={() => shell.go({ name: "publishProject" })} className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">{t("projects.publishCta")}</button>
+          </div>
+        </div>
+      </section>
+
+      <div className="mt-8 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {[
+          { label: "Solicitudes publicadas", value: myReqs.data?.requests.length ?? "—" },
+          { label: "Propuestas recibidas", value: myReqs.data?.requests.reduce((a, r) => a + r.proposalCount, 0) ?? "—" },
+          { label: "Proyectos publicados", value: myServices.data?.services.length ?? "—" },
+          { label: "Propuestas enviadas", value: myProps.data?.proposals.length ?? "—" },
+        ].map((s) => (
+          <div key={s.label} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+            <p className="text-2xl font-extrabold text-[var(--text)]">{s.value}</p>
+            <p className="mt-0.5 text-xs font-semibold text-[var(--faint)]">{s.label}</p>
+          </div>
+        ))}
+      </div>
+
+      <section aria-labelledby="company-req-h" className="mt-9">
+        <h2 id="company-req-h" className="text-xl font-extrabold text-[var(--text)]">{t("myreq.title")}{myReqs.data ? ` (${myReqs.data.requests.length})` : ""}</h2>
+        {myReqs.data && myReqs.data.requests.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">Aún no publicas solicitudes. Usa la tarjeta de arriba para publicar la primera.</p>}
+        <ul className="mt-4 space-y-3">
+          {myReqs.data?.requests.slice(0, 5).map((r) => (
+            <li key={r.id}>
+              <button type="button" onClick={() => shell.go({ name: "request", requestId: r.id })} className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-left transition hover:border-[var(--accent)]" aria-label={`Ver solicitud: ${r.title}`}>
+                <span className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-extrabold text-[var(--text)]">{r.title}</span>
+                  <Chip tone={r.status === "open" ? "green" : r.status === "in_progress" ? "blue" : "neutral"}>
+                    {r.status === "open" ? "Abierta" : r.status === "in_progress" ? "En contratación" : "Cerrada"}
+                  </Chip>
+                </span>
+                <span className="mt-1 block text-sm text-[var(--dim)]">{r.category} · {r.proposalCount} propuestas · {fmtDate(r.createdAt)}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="company-proj-h" className="mt-9">
+        <h2 id="company-proj-h" className="text-xl font-extrabold text-[var(--text)]">{t("projects.title")}{myServices.data ? ` (${myServices.data.services.length})` : ""}</h2>
+        {myServices.data && myServices.data.services.length === 0 && <p className="mt-3 text-sm text-[var(--dim)]">Aún no publicas proyectos. Usa la tarjeta de arriba para publicar el primero.</p>}
+        <ul className="mt-4 space-y-3">
+          {myServices.data?.services.slice(0, 5).map((s) => (
+            <li key={s.id}>
+              <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-left transition hover:border-[var(--accent)]" aria-label={`Administrar proyecto: ${s.title}`}>
+                <span className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-extrabold text-[var(--text)]">{s.title}</span>
+                  <Chip tone={s.active ? "green" : "neutral"}>{s.active ? "Publicado" : "En pausa"}</Chip>
+                </span>
+                <span className="mt-1 block text-sm text-[var(--dim)]">{s.billingType === "hourly" ? `${money(s.price)}/hora` : money(s.price)} · {s.deliveryTime || "Tiempo por definir"}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+        {(myServices.data?.services.length ?? 0) > 0 && (
+          <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="mt-4 inline-flex items-center gap-1 text-sm font-bold text-[var(--accent)]">Administrar mis proyectos <ArrowRight size={15} aria-hidden="true" /></button>
+        )}
+      </section>
+
+      <section aria-labelledby="company-con-h" className="mt-9">
+        <h2 id="company-con-h" className="text-xl font-extrabold text-[var(--text)]">Contrataciones recientes</h2>
+        {(contracts.data?.contracts.length ?? 0) === 0 && <p className="mt-3 text-sm text-[var(--dim)]">Aún no tienes contrataciones. Cuando aceptes una propuesta o contrates un servicio, aparecerá aquí con su seguimiento.</p>}
+        <ul className="mt-4 space-y-3">
+          {(contracts.data?.contracts ?? []).slice(0, 4).map((c) => <ContractRow key={c.id} shell={shell} contract={c} />)}
+        </ul>
+        {(contracts.data?.contracts.length ?? 0) > 0 && (
+          <button type="button" onClick={() => shell.go({ name: "contracts" })} className="mt-4 inline-flex items-center gap-1 text-sm font-bold text-[var(--accent)]">Ver todas mis contrataciones <ArrowRight size={15} aria-hidden="true" /></button>
+        )}
+      </section>
+      <ReferralsPanel shell={shell} />
+    </div>
+  );
 }
 
 function ClientDashboard({ shell }: { shell: Shell }) {
   const userId = shell.user!.id;
+  const qc = useQueryClient();
   const myReqs = useQuery({ queryKey: ["myRequests", userId], queryFn: () => api.myRequests({ userId }) });
   const contracts = useQuery({ queryKey: ["contracts", userId], queryFn: () => api.listContracts({ userId }) });
   const payments = useQuery({ queryKey: ["myPayments", userId], queryFn: () => api.myPayments({ userId }) });
   const clientContracts = (contracts.data?.contracts ?? []).filter((c) => c.role === "client");
   const activeSub = shell.subscriptions.find((s) => s.plan === "client" && s.status === "active");
+  // Delete is a modal (not the inline two-step of projects): the copy
+  // distinguishes deleting from closing, and a blocked delete offers
+  // Mis contrataciones instead of failing silently.
+  const [deleteReqId, setDeleteReqId] = useState<number | null>(null);
+  const [reqDeleteError, setReqDeleteError] = useState("");
+  const [reqNotice, setReqNotice] = useState("");
+  const deleteReq = useMutation({
+    mutationFn: async (requestId: number) => await api.deleteRequest({ userId, requestId }),
+    onSuccess: () => { setDeleteReqId(null); setReqDeleteError(""); setReqNotice(t("myreq.deleted")); qc.invalidateQueries({ queryKey: ["myRequests", userId] }); },
+    onError: (e) => setReqDeleteError(e instanceof Error ? e.message : t("myreq.deleteError")),
+  });
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
@@ -415,6 +752,14 @@ function ClientDashboard({ shell }: { shell: Shell }) {
             Tu KYVA CLIENT no está activo: puedes explorar y publicar gratis, pero la mensajería privada requiere la membresía ($50 MXN/mes).
           </p>
           <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Activar KYVA CLIENT</button>
+        </div>
+      )}
+      {activeSub && (
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--green)]/30 bg-[var(--green-soft)] px-5 py-4">
+          <p className="flex items-center gap-2 text-sm font-bold text-[#14704f]">
+            <BadgeCheck size={17} aria-hidden="true" /> KYVA CLIENT {t("planflow.activeUntil")} {fmtDate(activeSub.currentPeriodEnd)}
+          </p>
+          <button type="button" onClick={() => shell.go({ name: "membership" })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">{t("planflow.viewMembership")}</button>
         </div>
       )}
       <div className="mt-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -432,14 +777,16 @@ function ClientDashboard({ shell }: { shell: Shell }) {
       </div>
 
       <div className="mt-6 flex flex-wrap gap-2.5">
-        <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Nueva solicitud</button>
+        <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">{t("myreq.publishCta")}</button>
         <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Explorar profesionales</button>
         <button type="button" onClick={() => shell.go({ name: "favorites" })} className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"><Heart size={15} aria-hidden="true" /> Favoritos</button>
         <button type="button" onClick={() => shell.go({ name: "payments" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Mis pagos</button>
       </div>
 
       <section aria-labelledby="myreq-h" className="mt-9">
-        <h2 id="myreq-h" className="text-xl font-extrabold text-[var(--text)]">Mis solicitudes</h2>
+        <h2 id="myreq-h" className="text-xl font-extrabold text-[var(--text)]">{t("myreq.title")}{myReqs.data ? ` (${myReqs.data.requests.length})` : ""}</h2>
+        <p className="mt-1 text-sm text-[var(--dim)]">Aquí publicas solicitudes nuevas, las editas y las eliminas. Toca una solicitud para ver sus propuestas y chatear con los profesionales.</p>
+        {reqNotice && <p className="mt-3 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{reqNotice}</p>}
         {myReqs.data && myReqs.data.requests.length === 0 && (
           <div className="mt-4"><EmptyState title="Todavía no publicas solicitudes" body="Publica tu primera necesidad gratis y empieza a recibir propuestas de profesionales verificados.">
             <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Publicar solicitud</button>
@@ -447,8 +794,8 @@ function ClientDashboard({ shell }: { shell: Shell }) {
         )}
         <ul className="mt-4 space-y-3">
           {myReqs.data?.requests.map((r) => (
-            <li key={r.id}>
-              <button type="button" onClick={() => shell.go({ name: "request", requestId: r.id })} className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-left transition hover:border-[var(--accent)]" aria-label={`Ver solicitud: ${r.title}`}>
+            <li key={r.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+              <button type="button" onClick={() => shell.go({ name: "request", requestId: r.id })} className="block w-full text-left" aria-label={`Ver solicitud: ${r.title}`}>
                 <span className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-extrabold text-[var(--text)]">{r.title}</span>
                   <Chip tone={r.status === "open" ? "green" : r.status === "in_progress" ? "blue" : "neutral"}>
@@ -457,10 +804,40 @@ function ClientDashboard({ shell }: { shell: Shell }) {
                 </span>
                 <span className="mt-1 block text-sm text-[var(--dim)]">{r.category} · {r.proposalCount} propuestas · {fmtDate(r.createdAt)}</span>
               </button>
+              <span className="mt-3 flex flex-wrap gap-2">
+                {r.status === "open" && (
+                  <button type="button" onClick={() => shell.go({ name: "request", requestId: r.id })} className="min-h-[45px] rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
+                    {t("myreq.edit")}
+                  </button>
+                )}
+                <button type="button" onClick={() => { setReqDeleteError(""); setDeleteReqId(r.id); }} className="min-h-[45px] rounded-lg bg-[var(--red-soft)] px-3.5 py-2 text-sm font-bold text-[var(--red)] transition active:scale-95">
+                  {t("myreq.delete")}
+                </button>
+              </span>
             </li>
           ))}
         </ul>
       </section>
+      {deleteReqId != null && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="del-req-title">
+          <div className="w-full max-w-md rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
+            <h3 id="del-req-title" className="text-lg font-extrabold text-[var(--text)]">{t("myreq.deleteTitle")}</h3>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("myreq.deleteBody")}</p>
+            {reqDeleteError && (
+              <>
+                <p className="mt-3 rounded-xl bg-[var(--amber-soft)] px-3 py-2 text-sm font-semibold text-[var(--amber)]" role="alert">{reqDeleteError}</p>
+                <button type="button" onClick={() => shell.go({ name: "contracts" })} className="mt-2 rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">{t("myreq.viewContracts")}</button>
+              </>
+            )}
+            <div className="mt-5 flex flex-wrap gap-2">
+              <button type="button" disabled={deleteReq.isPending} onClick={() => deleteReq.mutate(deleteReqId)} className="min-h-[45px] rounded-xl bg-[var(--red)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-60">
+                {deleteReq.isPending ? "Eliminando…" : t("myreq.deleteYes")}
+              </button>
+              <button type="button" onClick={() => { setDeleteReqId(null); setReqDeleteError(""); }} className="min-h-[45px] rounded-xl bg-[var(--surface-2)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">{t("myreq.deleteCancel")}</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <section aria-labelledby="mycon-h" className="mt-9">
         <h2 id="mycon-h" className="text-xl font-extrabold text-[var(--text)]">Contrataciones recientes</h2>
@@ -503,6 +880,14 @@ function ProDashboard({ shell }: { shell: Shell }) {
           <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Ver planes</button>
         </div>
       )}
+      {shell.profile && activeSub && (
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--green)]/30 bg-[var(--green-soft)] px-5 py-4">
+          <p className="flex items-center gap-2 text-sm font-bold text-[#14704f]">
+            <BadgeCheck size={17} aria-hidden="true" /> KYVA PROFESSIONAL {t("planflow.activeUntil")} {fmtDate(activeSub.currentPeriodEnd)}
+          </p>
+          <button type="button" onClick={() => shell.go({ name: "membership" })} className="rounded-xl bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">{t("planflow.viewMembership")}</button>
+        </div>
+      )}
       <div className="mt-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
         {[
           { label: "Ingresos recibidos", value: moneyShort(stats.data?.earnings ?? 0) },
@@ -517,7 +902,8 @@ function ProDashboard({ shell }: { shell: Shell }) {
         ))}
       </div>
       <div className="mt-6 flex flex-wrap gap-2.5">
-        <button type="button" onClick={() => shell.go({ name: "requests" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Explorar oportunidades</button>
+        <button type="button" onClick={() => shell.go({ name: "publishProject" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">{t("projects.publishCta")}</button>
+        <button type="button" onClick={() => shell.go({ name: "requests" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Explorar oportunidades</button>
         <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Mi perfil y servicios</button>
         <button type="button" onClick={() => shell.go({ name: "wallet" })} className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"><Wallet size={15} aria-hidden="true" /> KYVA WALLET</button>
         <button type="button" onClick={() => shell.go({ name: "verification" })} className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"><ShieldCheck size={15} aria-hidden="true" /> KYVA VERIFIED</button>
@@ -1167,6 +1553,7 @@ export function ReferralsPanel({ shell }: { shell: Shell }) {
         <div className="rounded-2xl bg-[var(--navy)] px-5 py-4 text-white">
           <p className="text-[11px] font-bold uppercase tracking-wide text-white/60">Tu código</p>
           <p className="mt-0.5 text-xl font-extrabold tracking-wide">{d.code}</p>
+          <div className="mt-2.5"><CopyButton text={d.code} label={t("referrals.copyCode")} tone="onDark" /></div>
         </div>
       </div>
       <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -1623,11 +2010,15 @@ function NdaPanel({ shell, contract }: { shell: Shell; contract: Contract }) {
   );
 }
 
-export function Contracts({ shell }: { shell: Shell }) {
+export function Contracts({ shell, contractId }: { shell: Shell; contractId?: number }) {
   const userId = shell.user!.id;
   const qc = useQueryClient();
   const contracts = useQuery({ queryKey: ["contracts", userId], queryFn: () => api.listContracts({ userId }) });
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  // A notification can deep-link one contract: open it selected.
+  // When the user taps another contract (or another notification)
+  // the prop changes and the selection follows.
+  const [selectedId, setSelectedId] = useState<number | null>(contractId ?? null);
+  useEffect(() => { if (contractId) setSelectedId(contractId); }, [contractId]);
   const [notice, setNotice] = useState("");
   const [review, setReview] = useState({ quality: 5, communication: 5, professionalism: 5, punctuality: 5, comment: "" });
   // Refund request form: the reason travels to Dilan with the full case.
@@ -1677,7 +2068,10 @@ export function Contracts({ shell }: { shell: Shell }) {
   });
 
   const list = contracts.data?.contracts ?? [];
-  const selected = list.find((c) => c.id === selectedId) ?? list[0];
+  // With no deep link the first contract opens (old behavior). With
+  // a deep link, NEVER fall back to another contract: showing the
+  // wrong one would be worse than showing the list.
+  const selected = selectedId != null ? list.find((c) => c.id === selectedId) : list[0];
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
@@ -1688,6 +2082,11 @@ export function Contracts({ shell }: { shell: Shell }) {
         <div className="mt-6"><EmptyState title="Sin contrataciones todavía" body="Contrata un servicio desde un perfil o acepta una propuesta en una de tus solicitudes para empezar.">
           <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Explorar profesionales</button>
         </EmptyState></div>
+      )}
+      {contracts.data && selectedId != null && !selected && (
+        <p className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-sm font-semibold text-[var(--amber)]" role="status">
+          Esa contratación no aparece en tu lista (puede haberse eliminado o no ser tuya). Estas son tus contrataciones.
+        </p>
       )}
       <div className="mt-6 grid gap-5 lg:grid-cols-[380px_1fr]">
         <ul className="space-y-3" aria-label="Lista de contrataciones">
@@ -5102,10 +5501,25 @@ export function Accounting({ shell }: { shell: Shell }) {
 function goNotificationLink(shell: Shell, link: string) {
   const [kind, id] = link.split(":");
   const num = Number(id ?? 0);
+  // Compact route tokens written by notify() on the server. A bare
+  // word is a screen; "kind:id" opens one record. Anything
+  // unrecognized — including the "" of pre-fix rows, whose ids were
+  // never stored — falls back to the notification center itself,
+  // never to an invented destination.
   if (kind === "story" && num > 0) shell.go({ name: "story", storyId: num });
   else if (kind === "professional" && num > 0) shell.go({ name: "professional", profileId: num });
   else if (kind === "chat" && num > 0) shell.go({ name: "chat", conversationId: num });
-  else if (kind === "explore") shell.go({ name: "explore" });
+  else if (kind === "request" && num > 0) shell.go({ name: "request", requestId: num });
+  else if (kind === "contract" && num > 0) shell.go({ name: "contracts", contractId: num });
+  else if (kind === "explore") shell.go({ name: "explore", category: id ? id : undefined });
+  else if (kind === "payments") shell.go({ name: "payments" });
+  else if (kind === "wallet") shell.go({ name: "wallet" });
+  else if (kind === "membership") shell.go({ name: "membership" });
+  else if (kind === "verification") shell.go({ name: "verification" });
+  else if (kind === "admin") shell.go({ name: "admin" });
+  else if (kind === "bookings") shell.go({ name: "bookings" });
+  else if (kind === "account") shell.go({ name: "account" });
+  else if (kind === "contracts") shell.go({ name: "contracts" });
   else shell.go({ name: "notifications" });
 }
 
@@ -5175,9 +5589,17 @@ export function Notifications({ shell }: { shell: Shell }) {
     // Live notification center: new events appear without a reload.
     refetchInterval: 8000,
   });
+  const [markNotice, setMarkNotice] = useState("");
   const mark = useMutation({
     mutationFn: async () => await api.markNotificationsRead({ userId }),
-    onSuccess: () => qc.invalidateQueries(),
+    onSuccess: () => { setMarkNotice("Todas las notificaciones marcadas como leídas."); qc.invalidateQueries(); },
+  });
+  // Tapping one row marks only that row as read (the old mark-all
+  // stays for the header button) and navigates to its destination.
+  // The mark is fire-and-forget: navigation must not wait for it.
+  const markOne = useMutation({
+    mutationFn: async (notificationId: number) => await api.markNotificationRead({ userId, notificationId }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["notifications", userId] }),
   });
   const iconFor = (kind: string) =>
     kind === "payment" ? <Wallet size={18} aria-hidden="true" /> :
@@ -5191,33 +5613,48 @@ export function Notifications({ shell }: { shell: Shell }) {
         <PageTitle title="Notificaciones" sub="Propuestas, mensajes, pagos, verificaciones y tu membresía." />
         <button type="button" disabled={mark.isPending} onClick={() => mark.mutate()} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Marcar todo como leído</button>
       </div>
+      {markNotice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{markNotice}</p>}
       <AppInstallCard userId={userId} compact />
       {notifs.data && notifs.data.notifications.length === 0 && (
         <div className="mt-6"><EmptyState title="Sin notificaciones" body="Aquí verás nuevas propuestas, mensajes, pagos confirmados y avisos de tu membresía." /></div>
       )}
       <ul className="mt-6 space-y-2.5">
-        {notifs.data?.notifications.map((n) => (
-          <li key={n.id} className={`flex items-start gap-3 rounded-[var(--radius)] border p-4 ${n.read ? "border-[var(--border)] bg-[var(--surface)]" : "border-[var(--accent)] bg-[var(--accent-soft)]"}`}>
-            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--accent)]">{iconFor(n.kind)}</span>
-            <span className="min-w-0 flex-1">
-              <span className="block text-sm font-semibold leading-relaxed text-[var(--text)]">{n.text}</span>
-              <span className="mt-0.5 block text-xs text-[var(--faint)]">{fmtDateTime(n.createdAt)}</span>
-            </span>
-            {/* "Ver" takes the user straight to what the notification is
-                about: the link is a compact route token (story:12,
-                professional:5, chat:3, explore:) parsed here. */}
-            {n.link && (
-              <button
-                type="button"
-                onClick={() => goNotificationLink(shell, n.link)}
-                className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-extrabold text-white transition active:scale-95"
-              >
-                Ver
-              </button>
-            )}
-            {!n.read && <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--accent)]" aria-label="No leída" />}
-          </li>
-        ))}
+        {notifs.data?.notifications.map((n) => {
+          // The whole row is the tap target when it has a
+          // destination; rows written before links existed (link "")
+          // stay static — their ids were never stored, so no
+          // destination can be invented for them.
+          const body = (
+            <>
+              <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--accent)]">{iconFor(n.kind)}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-semibold leading-relaxed text-[var(--text)]">{n.text}</span>
+                <span className="mt-0.5 block text-xs text-[var(--faint)]">{fmtDateTime(n.createdAt)}</span>
+              </span>
+              {n.link && (
+                <span className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-extrabold text-white">Ver</span>
+              )}
+              {!n.read && <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--accent)]" aria-label="No leída" />}
+            </>
+          );
+          const rowCls = `flex w-full items-start gap-3 rounded-[var(--radius)] border p-4 text-left ${n.read ? "border-[var(--border)] bg-[var(--surface)]" : "border-[var(--accent)] bg-[var(--accent-soft)]"} ${n.link ? "cursor-pointer transition hover:border-[var(--accent)] active:scale-[0.99]" : ""}`;
+          return (
+            <li key={n.id}>
+              {n.link ? (
+                <button
+                  type="button"
+                  onClick={() => { void markOne.mutateAsync(n.id).catch(() => { /* best-effort */ }); goNotificationLink(shell, n.link); }}
+                  className={rowCls}
+                  aria-label={`Ver: ${n.text}`}
+                >
+                  {body}
+                </button>
+              ) : (
+                <div className={rowCls}>{body}</div>
+              )}
+            </li>
+          );
+        })}
       </ul>
     </div>
   );
@@ -5236,14 +5673,29 @@ export function Membership({ shell }: { shell: Shell }) {
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo cancelar."),
   });
   const subPayments = (payments.data?.payments ?? []).filter((p) => p.kind === "subscription");
+  const isCompany = shell.user?.accountType === "company";
+  const planName = (plan: string) => (plan === "client" ? "KYVA CLIENT" : plan === "professional" ? "KYVA PROFESSIONAL" : "KYVA BUSINESS");
+  // Companies manage KYVA BUSINESS ($99, both sides); a legacy $50
+  // role plan only shows when one already exists on the account.
+  // Personal accounts manage the two $50 role plans.
+  const planDefs = (
+    [
+      { key: "client", name: "KYVA CLIENT", price: 50 },
+      { key: "professional", name: "KYVA PROFESSIONAL", price: 50 },
+      { key: "company", name: "KYVA BUSINESS", price: 99 },
+    ] as const
+  ).filter((p) => {
+    if (p.key === "company") return isCompany || shell.subscriptions.some((s) => s.plan === "company");
+    if (isCompany) return shell.subscriptions.some((s) => s.plan === p.key);
+    return true;
+  });
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
-      <PageTitle title="Mi membresía" sub="Administra KYVA CLIENT y KYVA PROFESSIONAL: vigencia, renovación y cancelación." />
+      <PageTitle title="Mi membresía" sub={isCompany ? "Administra KYVA BUSINESS: vigencia, renovación y cancelación. Con una sola membresía solicitas y ofreces." : "Administra KYVA CLIENT y KYVA PROFESSIONAL: vigencia, renovación y cancelación."} />
       {notice && <p className="mt-4 rounded-xl bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
       <div className="mt-6 space-y-4">
-        {(["client", "professional"] as const).map((plan) => {
+        {planDefs.map(({ key: plan, name, price }) => {
           const sub = shell.subscriptions.find((s) => s.plan === plan);
-          const name = plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL";
           return (
             <div key={plan} className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -5257,7 +5709,7 @@ export function Membership({ shell }: { shell: Shell }) {
               {sub ? (
                 <>
                   <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-3">
-                    <div><dt className="font-bold text-[var(--faint)]">Precio</dt><dd className="font-extrabold text-[var(--text)]">$50 MXN / mes</dd></div>
+                    <div><dt className="font-bold text-[var(--faint)]">Precio</dt><dd className="font-extrabold text-[var(--text)]">${price} MXN / mes</dd></div>
                     <div><dt className="font-bold text-[var(--faint)]">Inicio</dt><dd className="font-semibold text-[var(--text)]">{fmtDate(sub.startedAt)}</dd></div>
                     <div><dt className="font-bold text-[var(--faint)]">Vigente hasta</dt><dd className="font-semibold text-[var(--text)]">{fmtDate(sub.currentPeriodEnd)}</dd></div>
                   </dl>
@@ -5266,14 +5718,14 @@ export function Membership({ shell }: { shell: Shell }) {
                       <button type="button" disabled={cancel.isPending} onClick={() => cancel.mutate(sub.id)} className="rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--red)]">Cancelar membresía</button>
                     )}
                     {sub.status === "cancelled" && (
-                      <button type="button" onClick={() => shell.go({ name: "checkout", kind: "plan", plan, title: name, amount: 50 })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Reactivar</button>
+                      <button type="button" onClick={() => shell.go({ name: "checkout", kind: "plan", plan, title: name, amount: price })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Reactivar</button>
                     )}
                   </div>
                 </>
               ) : (
                 <>
-                  <p className="mt-3 text-sm text-[var(--dim)]">Actívala por $50 MXN al mes y desbloquea la mensajería privada y tus herramientas de gestión.</p>
-                  <button type="button" onClick={() => shell.go({ name: "checkout", kind: "plan", plan, title: name, amount: 50 })} className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Activar {name}</button>
+                  <p className="mt-3 text-sm text-[var(--dim)]">Actívala por ${price} MXN al mes y desbloquea la mensajería privada y tus herramientas de gestión.</p>
+                  <button type="button" onClick={() => shell.go({ name: "checkout", kind: "plan", plan, title: name, amount: price })} className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Activar {name}</button>
                 </>
               )}
             </div>
@@ -5283,7 +5735,25 @@ export function Membership({ shell }: { shell: Shell }) {
       {/* Role switching — the rule, stated where the memberships live.
           The button goes through the same gated switch as the header:
           with a paid membership on the current role only, the dialog
-          with the two options opens before anything changes. */}
+          with the two options opens before anything changes.
+          Companies never see this: their account IS both sides
+          (KYVA BUSINESS) and the server rejects switchRole for them,
+          so they get both publish entries instead. */}
+      {isCompany ? (
+        <div className="mt-8 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+          <h2 className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+            <Building2 size={19} className="text-[var(--accent)]" aria-hidden="true" /> Cuenta de empresa
+          </h2>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+            Tu cuenta es de empresa: con KYVA BUSINESS usas ambos lados — solicitar y ofrecer — sin cambiar de rol y sin pagar dos membresías.
+            Publica solicitudes y proyectos desde tu panel, con el mismo 5% por proyecto.
+          </p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">{t("myreq.publishCta")}</button>
+            <button type="button" onClick={() => shell.go({ name: "publishProject" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">{t("projects.publishCta")}</button>
+          </div>
+        </div>
+      ) : (
       <div className="mt-8 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
         <h2 className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
           <ArrowLeftRight size={19} className="text-[var(--accent)]" aria-hidden="true" /> Cambiar de rol
@@ -5304,12 +5774,13 @@ export function Membership({ shell }: { shell: Shell }) {
           {shell.mode === "professional" ? "Usar KYVA como cliente" : "Usar KYVA como profesional"}
         </button>
       </div>
+      )}
       <h2 className="mt-8 text-lg font-extrabold text-[var(--text)]">Historial de membresías</h2>
       {subPayments.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin cargos de membresía registrados.</p>}
       <ul className="mt-3 space-y-2.5">
         {subPayments.map((p) => (
           <li key={p.id} className="flex items-center justify-between gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm">
-            <span className="font-semibold text-[var(--text)]">{p.plan === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL"} · {fmtDate(p.createdAt)} · Ref. {p.reference}</span>
+            <span className="font-semibold text-[var(--text)]">{planName(p.plan)} · {fmtDate(p.createdAt)} · Ref. {p.reference}</span>
             <span className="font-extrabold text-[var(--text)]">{money(p.amount)}</span>
           </li>
         ))}
@@ -5538,6 +6009,7 @@ export function OxxoSlip({ ticket, amount, expiresAt, reference, concept }: {
         <p className="text-xs font-semibold text-[#5b6470]">{concept}</p>
         <p className="mt-1 text-[11px] font-bold uppercase tracking-wide text-[#8a919c]">Referencia de pago</p>
         <p className="mt-0.5 font-mono text-xl font-extrabold tracking-[0.08em]">{grouped}</p>
+        <div className="mt-2"><CopyButton text={ticket} label={t("planflow.copyRef")} /></div>
         <div className="barcode-shimmer mt-3">
           <div className="flex h-14 items-stretch gap-[2px]" role="img" aria-label={`Código de barras de la referencia ${grouped}`}>
             {barcodeBars(ticket).map((w, i) => (
@@ -5563,7 +6035,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   shell: Shell;
   kind: "contract" | "plan";
   contractId?: number;
-  plan?: "client" | "professional";
+  plan?: "client" | "professional" | "company";
   title: string;
   amount: number;
 }) {
@@ -5588,6 +6060,12 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   const [mpMethod, setMpMethod] = useState<"card" | "account" | "oxxo">("card");
   const [mpTicket, setMpTicket] = useState<{ mpPaymentId: number; reference: string; oxxoTicket: string; expiresAt: string; amountMxn: number } | null>(null);
   const mpStatus = useQuery({ queryKey: ["mpStatus"], queryFn: () => api.mpStatus({}) });
+  // Anti-fraud gate, enforced BEFORE the tap: SPEI / OXXO / Mercado
+  // Pago need a verified legal identity (the server rejects them
+  // after the tap otherwise). While the check loads we do not block;
+  // the card rail never needs the gate.
+  const identity = useIdentity(userId);
+  const idGate = identity.data ? identity.data.identity?.status !== "verificada" : false;
   useTopOnSwap(shell.top, [done, pendingVerif, mpTicket]);
 
   const payContract = useMutation({
@@ -5644,6 +6122,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
     return (
       <div className="mx-auto max-w-xl px-4 py-8">
         <PageTitle title="Paga en OXXO" sub="Tu ficha quedó generada. Sirve para pagar en efectivo en tienda; después envías tu comprobante y KYVA verifica que el dinero llegó antes de aplicar tu pago." />
+        {kind === "plan" && <div className="mt-4"><PlanFlowStepper step={2} /></div>}
         <div className="mt-5">
           <OxxoSlip ticket={mpTicket.oxxoTicket} amount={mpTicket.amountMxn} expiresAt={mpTicket.expiresAt} reference={mpTicket.reference} concept={displayTitle} />
         </div>
@@ -5663,6 +6142,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   if (pendingVerif) {
     return (
       <div className="mx-auto max-w-xl px-4 py-12">
+        {kind === "plan" && <div className="mb-5"><PlanFlowStepper step={2} /></div>}
         <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
           <span className="pay-scan mx-auto grid h-14 w-14 place-items-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]"><ShieldCheck size={28} aria-hidden="true" /></span>
           <h1 className="mt-4 text-2xl font-extrabold text-[var(--text)]">Pago en verificación</h1>
@@ -5683,6 +6163,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   if (done) {
     return (
       <div className="mx-auto max-w-xl px-4 py-12">
+        {kind === "plan" && <div className="mb-5"><PlanFlowStepper step={3} /></div>}
         <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
           <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[var(--green-soft)] text-[var(--green)]"><Check size={28} aria-hidden="true" /></span>
           <h1 className="mt-4 text-2xl font-extrabold text-[var(--text)]">{kind === "contract" ? "Pago confirmado" : "Membresía activa"}</h1>
@@ -5696,6 +6177,17 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
           </p>
           <p className="mt-3 text-sm font-bold text-[var(--text)]">Referencia: {done.reference}</p>
           <p className="mt-1 text-xs text-[var(--faint)]">Operación registrada en el entorno de pruebas de KYVA PAY: no se realizó ningún cargo real.</p>
+          {kind === "plan" && (
+            <div className="mt-6 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] p-4 text-left">
+              <p className="text-sm font-extrabold text-[var(--text)]">{t("planflow.nextTitle")}</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">{t("planflow.nextBody")}</p>
+              <div className="mt-3 grid gap-2">
+                <button type="button" onClick={() => shell.go({ name: "chat" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white transition hover:opacity-90 active:scale-95">{t("planflow.toMessages")}</button>
+                <button type="button" onClick={() => shell.go({ name: "explore" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition hover:border-[var(--accent)] active:scale-95">{t("planflow.toExplore")}</button>
+                <button type="button" onClick={() => shell.go({ name: "publish" })} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)] transition hover:border-[var(--accent)] active:scale-95">{t("planflow.toPublish")}</button>
+              </div>
+            </div>
+          )}
           <div className="mt-6 flex flex-wrap justify-center gap-2.5">
             {kind === "contract" ? (
               <button type="button" onClick={() => shell.go({ name: "contracts" })} className="rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-bold text-white">Ver mi contratación</button>
@@ -5713,6 +6205,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   return (
     <div className="mx-auto max-w-xl px-4 py-8">
       <PageTitle title="KYVA PAY" sub="Pago seguro dentro de KYVA, sin salir de la plataforma." />
+      {kind === "plan" && <div className="mt-4"><PlanFlowStepper step={2} /></div>}
       <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">
         <ShieldCheck size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
         KYVA PAY procesa este pago con Stripe Connect. La activación del cobro en vivo es el paso final del despliegue y depende de las llaves de producción de la cuenta del propietario: hasta ese momento la operación se registra con su comprobante y ningún cargo es real. KYVA nunca guarda números de tarjeta ni de cuenta bancaria.
@@ -5811,9 +6304,10 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
               </p>
             )}
             {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
-            <button type="submit" disabled={busy || (kind === "contract" && !contract)} className="mt-1 rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
+            <button type="submit" disabled={busy || (kind === "contract" && !contract) || idGate} className="mt-1 rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
               {busy ? "Procesando…" : mpMethod === "oxxo" ? `Generar ficha OXXO por ${money(total)}` : `Pagar ${money(total)} con Mercado Pago`}
             </button>
+            {idGate && <p className="text-center text-xs font-semibold text-[var(--amber)]" role="status">{t("planflow.idNeeded")}</p>}
             <p className="text-center text-xs text-[var(--faint)]">El reparto no cambia: el profesional recibe su 95% y KYVA su 5% en contrataciones; las membresías van íntegras a KYVA.</p>
           </form>
         ) : (
@@ -5875,9 +6369,11 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
             </>
           )}
           {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
-          <button type="submit" disabled={busy || (kind === "contract" && !contract)} className="mt-1 rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
+          <button type="submit" disabled={busy || (kind === "contract" && !contract) || (method === "spei" && idGate)} className="mt-1 rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
             {busy ? "Procesando…" : method === "spei" ? `Enviar comprobante SPEI de ${money(total)}` : `Pagar ${money(total)}`}
           </button>
+          {method === "spei" && idGate && <p className="text-center text-xs font-semibold text-[var(--amber)]" role="status">{t("planflow.idNeeded")}</p>}
+          {method === "card" && <p className="text-center text-xs font-semibold text-[var(--dim)]">{t("planflow.cardNoId")}</p>}
           <p className="text-center text-xs text-[var(--faint)]">Identificador único por operación y validación en servidor contra pagos duplicados.</p>
         </form>
         </>
@@ -5904,7 +6400,7 @@ function TierExtraEditor({ tiers, setTiers, extras, setExtras, idPrefix }: {
   return (
     <div className="grid gap-4">
       <fieldset className="rounded-2xl border border-[var(--border)] p-4">
-        <legend className="px-1 text-sm font-extrabold text-[var(--text)]">Paquetes por nivel (opcional, hasta 3)</legend>
+        <legend className="px-1 text-sm font-extrabold text-[var(--text)]">Paquetes del proyecto por nivel (opcional, hasta 3)</legend>
         <p className="text-xs leading-relaxed text-[var(--faint)]">Ejemplo: Básico / Estándar / Premium. El cliente elige el nivel al contratar y paga ese precio.</p>
         <div className="mt-3 grid gap-3">
           {tiers.map((tier, i) => (
@@ -5938,7 +6434,7 @@ function TierExtraEditor({ tiers, setTiers, extras, setExtras, idPrefix }: {
         </div>
       </fieldset>
       <fieldset className="rounded-2xl border border-[var(--border)] p-4">
-        <legend className="px-1 text-sm font-extrabold text-[var(--text)]">Extras que el cliente puede agregar (opcional, hasta 6)</legend>
+        <legend className="px-1 text-sm font-extrabold text-[var(--text)]">Extras del proyecto que el cliente puede agregar (opcional, hasta 6)</legend>
         <p className="text-xs leading-relaxed text-[var(--faint)]">Ejemplo: entrega rápida, revisiones extra, archivos fuente. Se suman al precio al contratar.</p>
         <div className="mt-3 grid gap-2">
           {extras.map((extra, i) => (
@@ -6011,9 +6507,6 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
     onSuccess: () => { setNotice("Horario de agenda guardado: ya rige para las nuevas citas."); qc.invalidateQueries(); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar el horario."),
   });
-  const [svc, setSvc] = useState({ title: "", description: "", price: "", deliveryTime: "", billingType: "fixed" as "fixed" | "hourly" });
-  const [svcTiers, setSvcTiers] = useState<TierDraft[]>([]);
-  const [svcExtras, setSvcExtras] = useState<ExtraDraft[]>([]);
   const [editSvcId, setEditSvcId] = useState<number | null>(null);
   const [editSvc, setEditSvc] = useState({ title: "", description: "", price: "", deliveryTime: "", billingType: "fixed" as "fixed" | "hourly" });
   const [editTiers, setEditTiers] = useState<TierDraft[]>([]);
@@ -6045,14 +6538,9 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
     onSuccess: () => { setNotice("Perfil guardado. Ya aparece actualizado en el marketplace."); qc.invalidateQueries(); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo guardar el perfil."),
   });
-  const addService = useMutation({
-    mutationFn: async () => await api.createService({ userId, title: svc.title, description: svc.description, price: Number(svc.price || 0), billingType: svc.billingType, deliveryTime: svc.deliveryTime, tiers: svc.billingType === "hourly" ? [] : tiersToApi(svcTiers), extras: svc.billingType === "hourly" ? [] : extrasToApi(svcExtras) }),
-    onSuccess: () => { setSvc({ title: "", description: "", price: "", deliveryTime: "", billingType: "fixed" }); setSvcTiers([]); setSvcExtras([]); setNotice("Servicio publicado en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
-    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo publicar el servicio."),
-  });
   const updateService = useMutation({
     mutationFn: async () => await api.updateService({ userId, serviceId: editSvcId!, title: editSvc.title, description: editSvc.description, price: Number(editSvc.price || 0), billingType: editSvc.billingType, deliveryTime: editSvc.deliveryTime, tiers: editSvc.billingType === "hourly" ? [] : tiersToApi(editTiers), extras: editSvc.billingType === "hourly" ? [] : extrasToApi(editExtras) }),
-    onSuccess: () => { setEditSvcId(null); setNotice("Servicio actualizado: ya se ve con sus paquetes y extras en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
+    onSuccess: () => { setEditSvcId(null); setNotice("Proyecto actualizado: ya se ve con sus paquetes y extras en tu perfil."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar el servicio."),
   });
   const startEditSvc = (s: NonNullable<typeof myServices.data>["services"][number]) => {
@@ -6063,8 +6551,18 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
   };
   const toggleService = useMutation({
     mutationFn: async (args: { serviceId: number; active: boolean }) => await api.setServiceActive({ userId, serviceId: args.serviceId, active: args.active }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["myServices", userId] }),
+    onSuccess: (_d, v) => { setNotice(v.active ? "Proyecto publicado de nuevo en tu perfil." : "Proyecto en pausa: ya no aparece en el marketplace."); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo actualizar el servicio."),
+  });
+  // Delete is two steps (admin-delete pattern): first tap arms the
+  // row, second tap deletes. Blocked server-side while the project
+  // has live contracts — the error box offers Mis contrataciones.
+  const [confirmDeleteSvcId, setConfirmDeleteSvcId] = useState(0);
+  const [svcDeleteError, setSvcDeleteError] = useState("");
+  const deleteService = useMutation({
+    mutationFn: async (serviceId: number) => await api.deleteService({ userId, serviceId }),
+    onSuccess: () => { setConfirmDeleteSvcId(0); setSvcDeleteError(""); setNotice(t("projects.deleted")); qc.invalidateQueries({ queryKey: ["myServices", userId] }); },
+    onError: (e) => { setConfirmDeleteSvcId(0); setSvcDeleteError(e instanceof Error ? e.message : t("projects.deleteError")); },
   });
   const respond = useMutation({
     mutationFn: async (args: { reviewId: number; response: string }) => await api.respondReview({ reviewId: args.reviewId, userId, response: args.response }),
@@ -6330,8 +6828,20 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
       {p && (
         <>
           <section aria-labelledby="svc-h" className="mt-9">
-            <h2 id="svc-h" className="text-xl font-extrabold text-[var(--text)]">Mis servicios</h2>
-            <ul className="mt-4 space-y-3">
+            <h2 id="svc-h" className="text-xl font-extrabold text-[var(--text)]">{t("projects.title")}{myServices.data ? ` (${myServices.data.services.length})` : ""}</h2>
+            <p className="mt-1 text-sm text-[var(--dim)]">Aquí publicas tus proyectos nuevos, los editas, los pausas y los eliminas. Lo que publiques aparece en tu perfil para que los clientes lo contraten.</p>
+            {svcDeleteError && (
+              <div className="mt-4 rounded-xl border border-[var(--amber)]/50 bg-[var(--amber-soft)] px-4 py-3" role="alert">
+                <p className="text-sm font-semibold text-[var(--text)]">{svcDeleteError}</p>
+                <button type="button" onClick={() => shell.go({ name: "contracts" })} className="mt-2 rounded-xl bg-[var(--navy)] px-4 py-2 text-sm font-bold text-white">{t("projects.viewContracts")}</button>
+              </div>
+            )}
+            {myServices.data && myServices.data.services.length === 0 && (
+              <div className="mt-4"><EmptyState title={t("projects.emptyTitle")} body={t("projects.emptyBody")}>
+                <button type="button" onClick={() => shell.go({ name: "publishProject" })} className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">{t("projects.publishFirst")}</button>
+              </EmptyState></div>
+            )}
+            <button type="button" onClick={() => shell.go({ name: "publishProject" })} className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">{t("projects.publishCta")}</button>            <ul className="mt-4 space-y-3">
               {myServices.data?.services.map((s) => (
                 <li key={s.id} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
                   <div className="flex flex-wrap items-center gap-3">
@@ -6347,30 +6857,55 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                     {s.active && (
                       <ShareButtons text={`${t("share.serviceText")}: "${s.title}" — ${money(s.price)} · ${shell.user!.name} en KYVA AGENCY`} />
                     )}
-                    <button type="button" onClick={() => (editSvcId === s.id ? setEditSvcId(null) : startEditSvc(s))} aria-expanded={editSvcId === s.id} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
-                      {editSvcId === s.id ? "Cerrar" : "Editar"}
+                    <button type="button" onClick={() => (editSvcId === s.id ? setEditSvcId(null) : startEditSvc(s))} aria-expanded={editSvcId === s.id} className="min-h-[45px] rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
+                      {editSvcId === s.id ? "Cerrar" : t("projects.edit")}
                     </button>
-                    <button type="button" disabled={toggleService.isPending} onClick={() => toggleService.mutate({ serviceId: s.id, active: !s.active })} className="rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
-                      {s.active ? "Pausar" : "Publicar"}
+                    <button type="button" disabled={toggleService.isPending} onClick={() => toggleService.mutate({ serviceId: s.id, active: !s.active })} className="min-h-[45px] rounded-lg bg-[var(--surface-2)] px-3.5 py-2 text-sm font-bold text-[var(--text)]">
+                      {s.active ? t("publishProject.pause") : t("publishProject.publish")}
                     </button>
+                    {confirmDeleteSvcId === s.id ? (
+                      <span className="inline-flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-bold text-[var(--red)]">{t("projects.deleteConfirm")}</span>
+                        <button
+                          type="button"
+                          disabled={deleteService.isPending}
+                          onClick={() => deleteService.mutate(s.id)}
+                          className="min-h-[45px] rounded-lg bg-[var(--red)] px-3.5 py-2 text-sm font-bold text-white disabled:opacity-60"
+                        >
+                          {t("projects.deleteYes")}
+                        </button>
+                        <button type="button" onClick={() => setConfirmDeleteSvcId(0)} className="min-h-[45px] rounded-lg bg-[var(--surface-2)] px-3 py-2 text-sm font-bold text-[var(--text)]">
+                          {t("projects.deleteCancel")}
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteSvcId(s.id)}
+                        className="min-h-[45px] rounded-lg bg-[var(--red-soft)] px-3.5 py-2 text-sm font-bold text-[var(--red)] transition active:scale-95"
+                      >
+                        {t("projects.delete")}
+                      </button>
+                    )}
                   </div>
                   {editSvcId === s.id && (
                     <form
                       className="mt-4 grid gap-3 border-t border-[var(--border)] pt-4"
                       onSubmit={(e) => { e.preventDefault(); if (editSvc.title.trim().length < 5) { setNotice("El servicio necesita un título de al menos 5 caracteres."); return; } updateService.mutate(); }}
                     >
+                      <p className="font-extrabold text-[var(--text)]">{t("publishProject.editTitle")}</p>
                       <div className="grid gap-3 sm:grid-cols-2">
                         <div>
-                          <label htmlFor={`es-title-${s.id}`} className={labelCls}>Título</label>
+                          <label htmlFor={`es-title-${s.id}`} className={labelCls}>{t("publishProject.titleLabel")}</label>
                           <input id={`es-title-${s.id}`} {...FIELDS.updateService.title} value={editSvc.title} onChange={(e) => setEditSvc({ ...editSvc, title: e.target.value })} className={inputCls} />
                         </div>
                         <div>
-                          <label htmlFor={`es-price-${s.id}`} className={labelCls}>{editSvc.billingType === "hourly" ? "Tarifa por hora (MXN)" : "Precio base (MXN)"}</label>
+                          <label htmlFor={`es-price-${s.id}`} className={labelCls}>{editSvc.billingType === "hourly" ? t("publishProject.hourlyLabel") : t("publishProject.priceLabel")}</label>
                           <input id={`es-price-${s.id}`} {...FIELDS.updateService.price} type="number" inputMode="numeric" value={editSvc.price} onChange={(e) => setEditSvc({ ...editSvc, price: e.target.value })} className={inputCls} />
                         </div>
                       </div>
                       <fieldset>
-                        <legend className={labelCls}>¿Cómo se cobra?</legend>
+                        <legend className={labelCls}>{t("publishProject.billingLabel")}</legend>
                         <div className="mt-1.5 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Tipo de cobro del servicio">
                           {([["fixed", "Precio fijo"], ["hourly", "Por hora"]] as const).map(([v, label]) => (
                             <button key={v} type="button" role="radio" aria-checked={editSvc.billingType === v} onClick={() => setEditSvc({ ...editSvc, billingType: v })} className={`rounded-xl border px-3.5 py-2.5 text-left text-sm font-extrabold transition ${editSvc.billingType === v ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text)]" : "border-[var(--border)] text-[var(--text)]"}`}>
@@ -6380,11 +6915,11 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                         </div>
                       </fieldset>
                       <div>
-                        <label htmlFor={`es-desc-${s.id}`} className={labelCls}>Descripción</label>
+                        <label htmlFor={`es-desc-${s.id}`} className={labelCls}>{t("publishProject.descLabel")}</label>
                         <textarea id={`es-desc-${s.id}`} {...FIELDS.updateService.description} value={editSvc.description} onChange={(e) => setEditSvc({ ...editSvc, description: e.target.value })} rows={2} className={inputCls} />
                       </div>
                       <div>
-                        <label htmlFor={`es-time-${s.id}`} className={labelCls}>Tiempo de entrega</label>
+                        <label htmlFor={`es-time-${s.id}`} className={labelCls}>{t("publishProject.timeLabel")}</label>
                         <input id={`es-time-${s.id}`} {...FIELDS.updateService.deliveryTime} value={editSvc.deliveryTime} onChange={(e) => setEditSvc({ ...editSvc, deliveryTime: e.target.value })} className={inputCls} />
                       </div>
                       {editSvc.billingType !== "hourly" && <TierExtraEditor tiers={editTiers} setTiers={setEditTiers} extras={editExtras} setExtras={setEditExtras} idPrefix={`es-${s.id}`} />}
@@ -6394,48 +6929,6 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                 </li>
               ))}
             </ul>
-            <form
-              className="mt-4 grid gap-3 rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface)] p-5"
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (svc.title.trim().length < 5) { setNotice("El servicio necesita un título de al menos 5 caracteres."); return; }
-                addService.mutate();
-              }}
-            >
-              <p className="font-extrabold text-[var(--text)]">Publicar un servicio nuevo</p>
-              <fieldset>
-                <legend className={labelCls}>¿Cómo se cobra?</legend>
-                <div className="mt-1.5 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Tipo de cobro del servicio">
-                  {([["fixed", "Precio fijo", "Un importe por el servicio completo"], ["hourly", "Por hora", "Temporizador + registro semanal aprobado"]] as const).map(([v, label, hint]) => (
-                    <button key={v} type="button" role="radio" aria-checked={svc.billingType === v} onClick={() => setSvc({ ...svc, billingType: v })} className={`rounded-xl border px-3.5 py-2.5 text-left transition ${svc.billingType === v ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)]"}`}>
-                      <span className="block text-sm font-extrabold text-[var(--text)]">{label}</span>
-                      <span className="block text-xs text-[var(--dim)]">{hint}</span>
-                    </button>
-                  ))}
-                </div>
-              </fieldset>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label htmlFor="ns-title" className={labelCls}>Título</label>
-                  <input id="ns-title" {...FIELDS.createService.title} value={svc.title} onChange={(e) => setSvc({ ...svc, title: e.target.value })} className={inputCls} />
-                </div>
-                <div>
-                  <label htmlFor="ns-price" className={labelCls}>{svc.billingType === "hourly" ? "Tarifa por hora (MXN)" : "Precio (MXN)"}</label>
-                  <input id="ns-price" {...FIELDS.createService.price} type="number" inputMode="numeric" value={svc.price} onChange={(e) => setSvc({ ...svc, price: e.target.value })} className={inputCls} />
-                </div>
-              </div>
-              {svc.billingType === "hourly" && <p className="text-xs leading-relaxed text-[var(--dim)]">Al contratarlo se crea un contrato por hora activo, sin pago anticipado: registras tu tiempo con el temporizador y cobras cada semana que el cliente apruebe, con el reparto 95/5. Los paquetes y extras no aplican a servicios por hora.</p>}
-              <div>
-                <label htmlFor="ns-desc" className={labelCls}>Descripción</label>
-                <textarea id="ns-desc" {...FIELDS.createService.description} value={svc.description} onChange={(e) => setSvc({ ...svc, description: e.target.value })} rows={2} className={inputCls} />
-              </div>
-              <div>
-                <label htmlFor="ns-time" className={labelCls}>Tiempo de entrega</label>
-                <input id="ns-time" {...FIELDS.createService.deliveryTime} value={svc.deliveryTime} onChange={(e) => setSvc({ ...svc, deliveryTime: e.target.value })} placeholder="Ej. Entrega en 72 h" className={inputCls} />
-              </div>
-              {svc.billingType !== "hourly" && <TierExtraEditor tiers={svcTiers} setTiers={setSvcTiers} extras={svcExtras} setExtras={setSvcExtras} idPrefix="ns" />}
-              <button type="submit" disabled={addService.isPending} className="justify-self-start rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">{addService.isPending ? "Publicando…" : "Publicar servicio"}</button>
-            </form>
           </section>
 
           <section aria-labelledby="rev-h" className="mt-9">

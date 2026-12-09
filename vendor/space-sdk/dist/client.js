@@ -22,6 +22,7 @@ import { installSpaceThemeListener } from "./client/host-theme.js";
 import { requestSchemaIssues, requestSchemaMessage } from "./client/request-issues.js";
 import { createSpaceViewerStore, useSpaceViewerFrom, } from "./client/viewer.js";
 export { SafeAreaTopScrim } from "./client/safe-area.js";
+export { RefreshStatusLine } from "./client/refresh-status.js";
 export { OneScreen } from "./client/one-screen.js";
 export { bytesToBase64, fileToBase64 } from "./client/file-encoding.js";
 /**

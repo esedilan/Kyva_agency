@@ -6,6 +6,7 @@ import { type SpaceActionIssue } from "./client/request-issues.js";
 import { type SpaceViewer, type SpaceViewerEvent } from "./client/viewer.js";
 import type { ActionResponse } from "./index.js";
 export { SafeAreaTopScrim } from "./client/safe-area.js";
+export { RefreshStatusLine, type RefreshStatusLineProps, type RefreshStatusText } from "./client/refresh-status.js";
 export type { SafeAreaTopScrimProps, SafeAreaTopScrimVariant, } from "./client/safe-area.js";
 export { OneScreen } from "./client/one-screen.js";
 export type { OneScreenFillProps, OneScreenProps } from "./client/one-screen.js";

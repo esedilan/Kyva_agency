@@ -30,6 +30,12 @@ const STEPS: Step[] = [
   { icon: Sparkles, titleKey: "tour.s1t", bodyKey: "tour.s1b", route: { name: "home" }, kubi: true },
   { icon: Search, titleKey: "tour.s2t", bodyKey: "tour.s2b", route: { name: "explore", focus: "professionals" } },
   { icon: Sparkles, titleKey: "tour.s3t", bodyKey: "tour.s3b", route: { name: "aimatch" } },
+  // Step 4 is the REQUEST form on purpose (its copy describes
+  // posting a request) and it only runs for brand-new accounts,
+  // which always start in client mode — the role-sensitive "publish"
+  // route therefore shows them PublishRequest. The role chips on the
+  // publish screens sit at the top of the page, above the tour card
+  // docked at the bottom, so the tour never covers them.
   { icon: FilePlus2, titleKey: "tour.s4t", bodyKey: "tour.s4b", route: { name: "publish" } },
   { icon: UserRound, titleKey: "tour.s5t", bodyKey: "tour.s5b", route: { name: "profileEdit" } },
   { icon: MessageCircle, titleKey: "tour.s6t", bodyKey: "tour.s6b", route: { name: "chat" } },

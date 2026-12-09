@@ -178,7 +178,15 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0042_nda_signatures.sql",
     "sha256": "dcab15bffdc369a3886785464f1f55e4dfd2a855dd4b5d2a78cbbd784d1aa786"
+  },
+  {
+    "name": "0043_request_attachments_proposal_pdf.sql",
+    "sha256": "78f06f1653556c628645699f5fc4914ba3e6cbfff3fbb535ce861d7f1a04bb51"
+  },
+  {
+    "name": "0044_service_soft_delete.sql",
+    "sha256": "e79cedb45fe2133a1f1540e546bc788b7b2a6616981f52721c15de125e94d292"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 42;
+export const EXPECTED_MIGRATION_COUNT: number = 44;

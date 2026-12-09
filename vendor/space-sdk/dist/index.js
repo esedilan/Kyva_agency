@@ -15,6 +15,7 @@
 // The browser-side counterpart lives at @hatch/space-sdk/client.
 import { actionDescription, createDefineAction, createPrivilegedExecutor, definePrivilegedContracts, definePrivilegedHandlers, isAction as isSharedAction, isPrivilegedContract, isPrivilegedHandlers, z, } from "./server-contract.js";
 export { ACTION_BRAND, PRIVILEGED_CONTRACT_BRAND, PRIVILEGED_HANDLERS_FORMAT, z, } from "./server-contract.js";
+export * from "./refresh.js";
 // Local handle for the `Ctx` interface below; the full set of these symbols
 // is re-exported from `./verticals` further down.
 import {} from "./verticals.js";

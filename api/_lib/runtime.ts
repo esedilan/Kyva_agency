@@ -741,6 +741,13 @@ const OPTIONAL_CALLER_ACTIONS: Record<string, string> = {
   briefAssist: "userId",
   getProfessional: "viewerId",
   getRequest: "viewerId",
+  // The request's context files are part of the request view itself
+  // (the public gallery in RequestDetail reads them through
+  // getRequest), so listing them is anonymous-readable like the
+  // request — but a caller id, when given, must still match the
+  // session. Without this entry the generic caller check 401s every
+  // call, because this action's args carry no caller id at all.
+  listRequestAttachments: "viewerId",
   listSuccessStories: "viewerId",
   getSuccessStory: "viewerId",
 };
