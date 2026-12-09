@@ -684,6 +684,17 @@ export function App() {
     scheduleScrollTop();
   }, [route]);
 
+  // A direct /ddadmin load with an active super admin session opens
+  // the panel on its canonical route, not the activation door: the
+  // door is only for accounts that still await activation (or
+  // visitors without a session). The render branch above already
+  // shows the panel while this route is still "superadmin-login";
+  // this normalizes the route so the tab title, menu highlight and
+  // panel route all agree.
+  useEffect(() => {
+    if (route.name === "superadmin-login" && user?.isSuperAdmin) go({ name: "superadmin" });
+  }, [route.name, user?.isSuperAdmin, go]);
+
   // Role switching under the per-role membership rule: leaving a role
   // whose membership you PAID for, toward a role you have NOT paid for,
   // never happens silently — the RoleSwitchModal explains the two
@@ -1196,7 +1207,18 @@ export function App() {
         {route.name === "account" && (user ? <Account shell={shell} /> : <Login shell={shell} />)}
         {route.name === "admin-login" && <AdminLogin shell={shell} />}
         {route.name === "admin" && (user ? <Admin shell={shell} /> : <AdminLogin shell={shell} />)}
-        {route.name === "superadmin-login" && <SuperAdminLogin shell={shell} />}
+        {route.name === "superadmin-login" && (user?.isSuperAdmin ? (
+          <SuperAdmin shell={shell} />
+        ) : userId > 0 && session.isPending ? (
+          // A direct /ddadmin load restores the session first: while it
+          // is still resolving, show only a neutral check line — never
+          // the activation door, which belongs to accounts that truly
+          // have no password yet. Once the session settles, an active
+          // super admin sees the panel and everyone else sees the door.
+          <p className="mx-auto max-w-6xl px-4 py-10 text-sm text-[var(--dim)]">{t("superlogin.loading")}</p>
+        ) : (
+          <SuperAdminLogin shell={shell} />
+        ))}
         {route.name === "superadmin" && (user?.isSuperAdmin ? <SuperAdmin shell={shell} /> : <SuperAdminLogin shell={shell} />)}
       </main>
 

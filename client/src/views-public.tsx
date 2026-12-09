@@ -4673,6 +4673,14 @@ export function SuperAdminLogin({ shell }: { shell: Shell }) {
   const status = useQuery({ queryKey: ["superAdminAuthStatus"], queryFn: () => api.superAdminAuthStatus({}) });
   const [username, setUsername] = useState("dilan.ceo");
   const [password, setPassword] = useState("");
+  // The activation door is shared by both super admin accounts and
+  // shows while EITHER still awaits activation — so an already
+  // activated account (dia.admin, signed out) would otherwise never
+  // reach the sign-in form while the CEO's account is still pending.
+  // The activation form stays the default landing; this only opens
+  // the sign-in form on demand for accounts that already have a
+  // password.
+  const [showSignIn, setShowSignIn] = useState(false);
   const [code, setCode] = useState("");
   const [newPw, setNewPw] = useState("");
   const [newPw2, setNewPw2] = useState("");
@@ -4693,7 +4701,8 @@ export function SuperAdminLogin({ shell }: { shell: Shell }) {
     <AuthShell title={t("superlogin.title")} subtitle={t("superlogin.sub")}>
       {status.isPending ? (
         <p className="mt-6 text-sm text-[var(--dim)]">{t("superlogin.loading")}</p>
-      ) : status.data?.activationRequired ? (
+      ) : status.data?.activationRequired && !showSignIn ? (
+        <>
         <form
           className="mt-6 grid gap-4"
           onSubmit={(e) => {
@@ -4726,7 +4735,12 @@ export function SuperAdminLogin({ shell }: { shell: Shell }) {
             {activate.isPending ? t("superlogin.activating") : t("superlogin.activate")}
           </button>
         </form>
+        <button type="button" onClick={() => { setError(""); setShowSignIn(true); }} className="mt-4 w-full text-center text-sm font-bold text-[var(--accent)] hover:underline">
+          {t("superlogin.haveAccount")}
+        </button>
+        </>
       ) : (
+        <>
         <form
           className="mt-6 grid gap-4"
           onSubmit={(e) => { e.preventDefault(); setError(""); signIn.mutate(); }}
@@ -4744,6 +4758,12 @@ export function SuperAdminLogin({ shell }: { shell: Shell }) {
             {signIn.isPending ? t("auth.loggingIn") : t("superlogin.enter")}
           </button>
         </form>
+        {status.data?.activationRequired && (
+          <button type="button" onClick={() => { setError(""); setShowSignIn(false); }} className="mt-4 w-full text-center text-sm font-bold text-[var(--accent)] hover:underline">
+            {t("superlogin.needActivation")}
+          </button>
+        )}
+        </>
       )}
     </AuthShell>
   );
