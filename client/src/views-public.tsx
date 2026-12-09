@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEven
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Award, BadgeCheck, BellRing, Bookmark, Building2, CalendarClock, Check, Clock, CreditCard, Crown, Eye, FileCheck2, FileText, Globe, HandHeart, Handshake, Heart, Landmark, Lock,
-Mail, MapPin, Megaphone, MessageCircle, Play, PlusCircle, RefreshCw, Repeat, Scale, Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Wallet, X, Zap,
+Mail, MapPin, Megaphone, MessageCircle, Play, PlusCircle, RefreshCw, Repeat, Scale, Search, Send, ShieldCheck, SlidersHorizontal, Sparkles, Star, Trash2, TriangleAlert, Users, Wallet, X, Zap,
 } from "lucide-react";
 import { api, clearSessionToken, storeSessionToken, type ApiResponse } from "./api";
 import type { Shell } from "./types";
@@ -320,39 +320,53 @@ export function Landing({ shell }: { shell: Shell }) {
           </div>
         </div>
 
-        {/* REAL NUMBERS — Luminai-style stat row on the light page */}
+        {/* REAL NUMBERS — Luminai-style stat row on the light page.
+            Every value comes from the live database via bootstrap
+            counts (never marketing targets): active professionals,
+            real reviews from completed contracts only, satisfaction
+            averaged from those real reviews — with an honest empty
+            state while there are no reviews yet — and real company
+            accounts. No "+" rounding, no invented percentages. */}
         {boot.data ? (
           <dl className="kyva-rise relative mx-auto mt-12 grid max-w-4xl grid-cols-2 gap-x-4 gap-y-6 border-t border-[var(--border)] pt-7 sm:grid-cols-4" style={{ animationDelay: "200ms" }} aria-label={t("hero.numbersLabel")}>
             <div className="text-center">
               <dd className="flex items-center justify-center gap-2 text-[32px] font-extrabold leading-none text-[var(--text)]">
-                <ShieldCheck size={19} className="shrink-0 text-[var(--green)]" aria-hidden="true" />
-                <CountUp value={boot.data.counts.verified} />
+                <Users size={19} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                <CountUp value={boot.data.counts.professionals} />
               </dd>
-              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.verifiedIds")}</dt>
+              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.professionals")}</dt>
             </div>
             <div className="text-center">
               <dd className="flex items-center justify-center gap-2 text-[32px] font-extrabold leading-none text-[var(--text)]">
-                <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#20a47a] opacity-70" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-[#20a47a]" />
-                </span>
-                <CountUp value={boot.data.counts.requests} />
+                <Star size={19} className="shrink-0 fill-[#e8a33d] text-[#e8a33d]" aria-hidden="true" />
+                <CountUp value={boot.data.counts.reviews} />
               </dd>
-              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.openRequests")}</dt>
+              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.reviews")}</dt>
+            </div>
+            <div className="text-center">
+              {boot.data.counts.satisfactionPct !== null ? (
+                <>
+                  <dd className="flex items-center justify-center gap-2 text-[32px] font-extrabold leading-none text-[var(--text)]">
+                    <BadgeCheck size={19} className="shrink-0 text-[var(--green)]" aria-hidden="true" />
+                    {boot.data.counts.satisfactionPct}%
+                  </dd>
+                  <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.satisfaction")}</dt>
+                </>
+              ) : (
+                <>
+                  <dd className="flex min-h-8 items-center justify-center text-[15px] font-extrabold leading-tight text-[var(--text)]">
+                    {t("hero.noRatingsYet")}
+                  </dd>
+                  <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.satisfaction")}</dt>
+                </>
+              )}
             </div>
             <div className="text-center">
               <dd className="flex items-center justify-center gap-2 text-[32px] font-extrabold leading-none text-[var(--text)]">
-                <Check size={19} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
-                <CountUp value={boot.data.counts.completedContracts} />
+                <Building2 size={19} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                <CountUp value={boot.data.counts.companies} />
               </dd>
-              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.completed")}</dt>
-            </div>
-            <div className="text-center">
-              <dd className="flex items-center justify-center gap-2 text-[32px] font-extrabold leading-none text-[var(--text)]">
-                <Lock size={19} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
-                5%
-              </dd>
-              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.zeroFee")}</dt>
+              <dt className="mt-1.5 text-xs font-semibold text-[var(--dim)]">{t("hero.companies")}</dt>
             </div>
           </dl>
         ) : (

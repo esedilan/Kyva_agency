@@ -2655,6 +2655,125 @@ async function assertCanSendMessage(db: Db, conversationId: number, senderId: nu
   return conv;
 }
 
+// ---------- KYVA CONNECT message + chat management (0038) ----------
+// Delete / archive / delete-chat are server-enforced state, never
+// client-only hiding: the list and thread readers below apply these
+// same rules, so a deleted message stays deleted on every device
+// and a deleted chat stays out of the inbox on every device.
+// Nothing here ever reads message content to delete it — bodies
+// are E2EE ciphertext the server cannot decrypt; deletion only
+// ever clears ciphertext and blob keys.
+
+/** Defensive parse of messages.deleted_for_user_ids (JSON array). */
+function parseDeletedFor(raw: string): number[] {
+  try {
+    const v: unknown = JSON.parse(raw || "[]");
+    return Array.isArray(v) ? v.filter((n): n is number => typeof n === "number") : [];
+  } catch {
+    return [];
+  }
+}
+
+type ConvStateRow = typeof schema.conversationStates.$inferSelect;
+
+async function getConversationState(
+  db: Db,
+  userId: number,
+  conversationId: number,
+): Promise<ConvStateRow | null> {
+  const rows = await db
+    .select()
+    .from(schema.conversationStates)
+    .where(
+      and(
+        eq(schema.conversationStates.userId, userId),
+        eq(schema.conversationStates.conversationId, conversationId),
+      ),
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/** Creates or patches one user's per-conversation state row. */
+async function upsertConversationState(
+  db: Db,
+  userId: number,
+  conversationId: number,
+  patch: Partial<Pick<ConvStateRow, "archivedAt" | "deletedAt" | "deleteProtected">>,
+): Promise<void> {
+  const existing = await getConversationState(db, userId, conversationId);
+  if (existing) {
+    await db
+      .update(schema.conversationStates)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(eq(schema.conversationStates.id, existing.id));
+  } else {
+    await db.insert(schema.conversationStates).values({
+      userId,
+      conversationId,
+      archivedAt: patch.archivedAt ?? null,
+      deletedAt: patch.deletedAt ?? null,
+      deleteProtected: patch.deleteProtected ?? false,
+    });
+  }
+}
+
+// A new message reopens the chat for BOTH participants: an archived
+// or deleted chat is a work channel, and a new message is activity
+// its user must see — otherwise the sender would write into a void
+// and the recipient would never know. This is the same rule
+// WhatsApp follows for deleted chats.
+async function reopenConversation(db: Db, conversationId: number): Promise<void> {
+  await db
+    .update(schema.conversationStates)
+    .set({ archivedAt: null, deletedAt: null, deleteProtected: false, updatedAt: new Date() })
+    .where(eq(schema.conversationStates.conversationId, conversationId));
+}
+
+// The delete-chat protection (task rule 3): a chat tied to a live
+// contract or to money still moving can only be HIDDEN from the
+// inbox, never fully deleted — contracts, charge cards and receipts
+// are evidence that must stay in Mis contrataciones and in Admin's
+// records. "Live" = any contract between the pair that is not
+// completed / cancelled / refunded, any escrow still held, any
+// Mercado Pago payment still pending verification, or any SPEI/OXXO
+// receipt still waiting in the manual verification queue.
+async function chatHasPendingObligations(db: Db, conv: ConvRow): Promise<boolean> {
+  const pairContracts = await db
+    .select()
+    .from(schema.contracts)
+    .where(
+      and(
+        eq(schema.contracts.clientId, conv.clientId),
+        eq(schema.contracts.professionalId, conv.professionalId),
+      ),
+    );
+  const live = pairContracts.filter(
+    (c) => c.status !== "completed" && c.status !== "cancelled" && c.status !== "refunded",
+  );
+  if (live.length > 0) return true;
+  const allPairIds = new Set(pairContracts.map((c) => c.id));
+  const heldPayouts = await db.select().from(schema.payouts).where(eq(schema.payouts.status, "held"));
+  if (heldPayouts.some((p) => allPairIds.has(p.contractId))) return true;
+  const pendingMp = await db
+    .select()
+    .from(schema.mpPayments)
+    .where(or(eq(schema.mpPayments.status, "pending"), eq(schema.mpPayments.status, "en_verificacion")));
+  if (pendingMp.some((p) => p.contractId !== null && allPairIds.has(p.contractId))) return true;
+  const pendingVerif = await db
+    .select()
+    .from(schema.paymentVerifications)
+    .where(eq(schema.paymentVerifications.status, "pendiente"));
+  if (pendingVerif.some((v) => v.contractId !== null && allPairIds.has(v.contractId))) return true;
+  return false;
+}
+
+// Kinds a sender may delete "for everyone": plain content whose
+// only record is the message itself. Charge / offer / call cards
+// carry the contract and call record both parties rely on, so they
+// can only ever be hidden "for me".
+const DELETE_FOR_EVERYONE_KINDS = new Set(["text", "image", "voice", "location"]);
+
 async function activeSub(db: Db, userId: number, plan: "client" | "professional") {
   const rows = await db
     .select()
@@ -4438,6 +4557,13 @@ export const Actions = {
         categories: z.number(),
         verified: z.number(),
         completedContracts: z.number(),
+        // Real hero stats (never aspirational): reviews only from
+        // completed contracts, satisfaction only from those real
+        // reviews (null while there are none — no percentage is ever
+        // invented), companies from real active company accounts.
+        reviews: z.number(),
+        satisfactionPct: z.number().nullable(),
+        companies: z.number(),
       }),
     }),
     async handler(ctx) {
@@ -4511,6 +4637,34 @@ export const Actions = {
       const completed = completedRows.filter(
         (c) => !suspendedIds.has(c.clientId) && !suspendedIds.has(c.professionalId),
       );
+      // Real hero stats: reviews count only reviews tied to a
+      // completed contract (reviews can only be left after a
+      // completed, paid contract — the join makes that a guarantee,
+      // not a hope); satisfaction is the average of those real
+      // reviews' four scores as a percentage, and null while there
+      // are no reviews at all, so the client shows an honest empty
+      // state instead of inventing a percentage. Companies are real
+      // active company accounts; suspended accounts never count.
+      const completedIds = new Set(completed.map((c) => c.id));
+      const realReviews = (await db.select().from(schema.reviews)).filter(
+        (r) =>
+          completedIds.has(r.contractId) &&
+          !suspendedIds.has(r.clientId) &&
+          !suspendedIds.has(r.professionalId),
+      );
+      const satisfactionPct =
+        realReviews.length === 0
+          ? null
+          : Math.round(
+              (realReviews.reduce(
+                (a, r) => a + (r.quality + r.communication + r.professionalism + r.punctuality) / 4,
+                0,
+              ) /
+                realReviews.length /
+                5) *
+                100,
+            );
+      const companies = allUsers.filter((u) => u.accountType === "company" && u.status === "active").length;
       return {
         categories,
         featured,
@@ -4523,6 +4677,9 @@ export const Actions = {
           categories: cats.length,
           verified: publicProfiles.filter((p) => p.identityVerified).length,
           completedContracts: completed.length,
+          reviews: realReviews.length,
+          satisfactionPct,
+          companies,
         },
       };
     },
@@ -6608,10 +6765,18 @@ export const Actions = {
           // the client shows a lock label instead of a text preview.
           lastEncrypted: z.boolean(),
           lastKind: z.string(),
+          // True when the newest visible message was deleted for
+          // everyone: the preview shows "Mensaje eliminado", never
+          // stale content.
+          lastDeletedForAll: z.boolean(),
           lastAt: z.string(),
           unread: z.number(),
           contractId: z.number().nullable(),
           otherSuspended: z.boolean(),
+          // True when the viewer archived this chat: it leaves the
+          // inbox for the "Archivados" section (nothing is deleted).
+          // Deleted chats never reach this list at all.
+          archived: z.boolean(),
         }),
       ),
     }),
@@ -6622,8 +6787,17 @@ export const Actions = {
         .from(schema.conversations)
         .where(or(eq(schema.conversations.clientId, args.userId), eq(schema.conversations.professionalId, args.userId)))
         .orderBy(desc(schema.conversations.id));
+      const states = await db
+        .select()
+        .from(schema.conversationStates)
+        .where(eq(schema.conversationStates.userId, args.userId));
+      const stateByConv = new Map(states.map((s) => [s.conversationId, s]));
       const out = [];
       for (const c of convs) {
+        const state = stateByConv.get(c.id);
+        // Deleted for this user: out of the inbox entirely (the other
+        // participant's list is untouched — their state is their own).
+        if (state?.deletedAt) continue;
         const otherId = c.clientId === args.userId ? c.professionalId : c.clientId;
         const other = await db.select().from(schema.users).where(eq(schema.users.id, otherId)).limit(1);
         const prof = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, otherId)).limit(1);
@@ -6632,7 +6806,12 @@ export const Actions = {
           .from(schema.messages)
           .where(eq(schema.messages.conversationId, c.id))
           .orderBy(desc(schema.messages.id));
-        const last = msgs[0];
+        // Messages this user hid "for me" never count as the last
+        // message or as unread; a message deleted for everyone still
+        // occupies its slot as a tombstone.
+        const visible = msgs.filter((m) => !parseDeletedFor(m.deletedForUserIds).includes(args.userId));
+        const last = visible[0];
+        const lastDeletedForAll = !!last && last.deletedForAllAt !== null;
         out.push({
           id: c.id,
           otherId,
@@ -6643,13 +6822,15 @@ export const Actions = {
           // from the body: the preview shows "Llamada / Videollamada"
           // or "Mensaje de voz" instead of the encrypted label's
           // (or the encrypted transcript's) lock placeholder.
-          lastMessage: last && last.kind !== "call" && last.kind !== "voice" && last.kind !== "location" && !last.body.startsWith("e2ee1:") ? last.body : "",
-          lastEncrypted: !!last && last.kind !== "call" && last.kind !== "voice" && last.kind !== "location" && last.body.startsWith("e2ee1:"),
+          lastMessage: last && !lastDeletedForAll && last.kind !== "call" && last.kind !== "voice" && last.kind !== "location" && !last.body.startsWith("e2ee1:") ? last.body : "",
+          lastEncrypted: !!last && !lastDeletedForAll && last.kind !== "call" && last.kind !== "voice" && last.kind !== "location" && last.body.startsWith("e2ee1:"),
           lastKind: last?.kind ?? "text",
+          lastDeletedForAll,
           lastAt: (last?.createdAt ?? c.createdAt).toISOString(),
-          unread: msgs.filter((m) => m.senderId !== args.userId && m.readAt === null).length,
+          unread: visible.filter((m) => m.senderId !== args.userId && m.readAt === null && m.deletedForAllAt === null).length,
           contractId: c.contractId ?? null,
           otherSuspended: other[0]?.status === "suspended",
+          archived: !!state?.archivedAt,
         });
       }
       out.sort((a, b) => b.lastAt.localeCompare(a.lastAt));
@@ -6684,6 +6865,10 @@ export const Actions = {
           audioUrl: z.string(),
           voiceDurationSec: z.number(),
           edited: z.boolean(),
+          // True when the sender deleted this message for everyone:
+          // the row survives only as a tombstone ("Mensaje eliminado")
+          // for both sides — body, payload and attachments are gone.
+          deletedForAll: z.boolean(),
           serviceId: z.number(),
           serviceTitle: z.string(),
           servicePrice: z.number(),
@@ -6742,6 +6927,11 @@ export const Actions = {
       // True when the other participant is suspended: the thread is
       // read-only (banner + disabled composer) until reactivation.
       otherSuspended: z.boolean(),
+      // The viewer's own state for this chat (archive / delete are
+      // per-user): the thread shows the matching banner and offers to
+      // unarchive / restore.
+      archived: z.boolean(),
+      deleted: z.boolean(),
       // The viewer's side of this conversation: only the professional
       // side may send KYVA PAY charges from inside the chat.
       myRole: z.enum(["client", "professional"]),
@@ -6755,13 +6945,20 @@ export const Actions = {
       }
       const otherId = conv.clientId === args.userId ? conv.professionalId : conv.clientId;
       const other = await db.select().from(schema.users).where(eq(schema.users.id, otherId)).limit(1);
-      const msgs = await db
+      const myState = await getConversationState(db, args.userId, conv.id);
+      const allMsgs = await db
         .select()
         .from(schema.messages)
         .where(eq(schema.messages.conversationId, conv.id))
         .orderBy(schema.messages.id);
+      // Messages this viewer hid "for me" are gone from their thread;
+      // messages deleted for everyone stay as tombstones (flagged
+      // below) so both sides see that something was removed, and
+      // where. Tombstones are never marked read: there is nothing to
+      // read in them anymore.
+      const msgs = allMsgs.filter((m) => !parseDeletedFor(m.deletedForUserIds).includes(args.userId));
       for (const m of msgs) {
-        if (m.senderId !== args.userId && m.readAt === null) {
+        if (m.senderId !== args.userId && m.readAt === null && m.deletedForAllAt === null) {
           await db.update(schema.messages).set({ readAt: new Date() }).where(eq(schema.messages.id, m.id));
         }
       }
@@ -6816,6 +7013,7 @@ export const Actions = {
           audioUrl: m.kind === "voice" ? await blobUrl(ctx, m.audioBlobKey) : "",
           voiceDurationSec: typeof payload.durationSec === "number" ? payload.durationSec : 0,
           edited: m.editedAt !== null,
+          deletedForAll: m.deletedForAllAt !== null,
           serviceId: typeof payload.serviceId === "number" ? payload.serviceId : 0,
           serviceTitle: typeof payload.title === "string" ? payload.title : "",
           servicePrice: typeof payload.price === "number" ? payload.price : 0,
@@ -6849,8 +7047,153 @@ export const Actions = {
         shopServices,
         contractId: conv.contractId ?? null,
         otherSuspended: other[0]?.status === "suspended",
+        archived: !!myState?.archivedAt,
+        deleted: !!myState?.deletedAt,
         myRole: conv.clientId === args.userId ? ("client" as const) : ("professional" as const),
       };
+    },
+  }),
+
+  deleteMessage: defineAction({
+    description: "Deletes a KYVA CONNECT message. Scope 'me': the message disappears from this user's view only — the other participant keeps it. Scope 'everyone': only the sender, only for text / image / voice / location messages — the server clears the E2EE ciphertext body, the payload and the image/audio blob keys and stamps the row as a tombstone, so both sides see 'Mensaje eliminado' and the content is gone. Charge / offer / call cards can never be deleted for everyone: they are the contract and call record both parties rely on. The server never reads message content to delete it.",
+    request: z.object({
+      messageId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+      scope: z.enum(["me", "everyone"]),
+    }),
+    response: z.object({ ok: z.literal(true), scope: z.enum(["me", "everyone"]) }),
+    async handler(ctx, args): Promise<{ ok: true; scope: "me" | "everyone" }> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
+      const m = rows[0];
+      if (!m) throw new Error("Mensaje no encontrado.");
+      const convRows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, m.conversationId)).limit(1);
+      const conv = convRows[0];
+      if (!conv || (conv.clientId !== args.userId && conv.professionalId !== args.userId)) {
+        throw new Error("Mensaje no encontrado.");
+      }
+      await assertAccountActive(db, args.userId);
+      if (args.scope === "everyone") {
+        if (m.senderId !== args.userId) {
+          throw new Error("Solo puedes borrar para todos tus propios mensajes. Los mensajes de la otra persona solo los puedes borrar para ti.");
+        }
+        if (!DELETE_FOR_EVERYONE_KINDS.has(m.kind)) {
+          throw new Error("Las tarjetas de cobro, ofertas y llamadas son el registro de la contratación: solo se pueden borrar para ti, la otra persona las conserva.");
+        }
+        if (m.deletedForAllAt !== null) return { ok: true as const, scope: "everyone" as const };
+        // The ciphertext and its attachments stop being available:
+        // body + payload cleared, blob keys cleared (blobs deleted
+        // best-effort — an unreferenced key is unrecoverable anyway).
+        if (m.imageBlobKey) {
+          try { await ctx.blobs.delete(m.imageBlobKey); } catch { /* best-effort */ }
+        }
+        if (m.audioBlobKey) {
+          try { await ctx.blobs.delete(m.audioBlobKey); } catch { /* best-effort */ }
+        }
+        await db
+          .update(schema.messages)
+          .set({ body: "", payload: "", imageBlobKey: "", audioBlobKey: "", deletedForAllAt: new Date() })
+          .where(eq(schema.messages.id, m.id));
+      } else {
+        const ids = parseDeletedFor(m.deletedForUserIds);
+        if (!ids.includes(args.userId)) {
+          ids.push(args.userId);
+          await db
+            .update(schema.messages)
+            .set({ deletedForUserIds: JSON.stringify(ids) })
+            .where(eq(schema.messages.id, m.id));
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, scope: args.scope };
+    },
+  }),
+
+  archiveChat: defineAction({
+    description: "Archives a KYVA CONNECT conversation for this user only: it leaves the inbox for the 'Archivados' section and nothing is deleted. A new message from either side brings it back to the inbox automatically.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const convRows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId)).limit(1);
+      const conv = convRows[0];
+      if (!conv || (conv.clientId !== args.userId && conv.professionalId !== args.userId)) {
+        throw new Error("Conversación no encontrada.");
+      }
+      await assertAccountActive(db, args.userId);
+      await upsertConversationState(db, args.userId, args.conversationId, { archivedAt: new Date() });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  unarchiveChat: defineAction({
+    description: "Returns an archived KYVA CONNECT conversation to the inbox for this user.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const convRows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId)).limit(1);
+      const conv = convRows[0];
+      if (!conv || (conv.clientId !== args.userId && conv.professionalId !== args.userId)) {
+        throw new Error("Conversación no encontrada.");
+      }
+      await assertAccountActive(db, args.userId);
+      await upsertConversationState(db, args.userId, args.conversationId, { archivedAt: null });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteChat: defineAction({
+    description: "Deletes a KYVA CONNECT conversation for this user only, after confirmation in the client: its history hides for this user and it leaves the inbox; the other participant keeps everything. Protection: when the pair has an active contract or pending payments/escrow, the delete is downgraded to a hide (protected: true) — the chat leaves the inbox but the history stays reachable from Mis contrataciones and Admin's records, because contracts, charge cards and receipts are evidence. A new message from either side reopens a deleted or hidden chat.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true), protected: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; protected: boolean }> {
+      const db = ctx.db<typeof schema>();
+      const convRows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId)).limit(1);
+      const conv = convRows[0];
+      if (!conv || (conv.clientId !== args.userId && conv.professionalId !== args.userId)) {
+        throw new Error("Conversación no encontrada.");
+      }
+      await assertAccountActive(db, args.userId);
+      const isProtected = await chatHasPendingObligations(db, conv);
+      await upsertConversationState(db, args.userId, args.conversationId, {
+        deletedAt: new Date(),
+        deleteProtected: isProtected,
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const, protected: isProtected };
+    },
+  }),
+
+  restoreChat: defineAction({
+    description: "Restores a KYVA CONNECT conversation this user deleted or hid, back to the inbox with its full history (the other participant's copy was never touched).",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const convRows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId)).limit(1);
+      const conv = convRows[0];
+      if (!conv || (conv.clientId !== args.userId && conv.professionalId !== args.userId)) {
+        throw new Error("Conversación no encontrada.");
+      }
+      await assertAccountActive(db, args.userId);
+      await upsertConversationState(db, args.userId, args.conversationId, { deletedAt: null, deleteProtected: false });
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 
@@ -6871,6 +7214,8 @@ export const Actions = {
         .insert(schema.messages)
         .values({ conversationId: conv.id, senderId: args.senderId, body: args.body })
         .returning({ id: schema.messages.id });
+      // A new message reopens an archived or deleted chat for both sides.
+      await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
       await notify(db, otherId, "message", "Tienes un mensaje nuevo en KYVA CONNECT.");
       ctx.invalidateQueries();
@@ -6891,6 +7236,7 @@ export const Actions = {
       const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
       const m = rows[0];
       if (!m || m.senderId !== args.userId) throw new Error("Mensaje no encontrado.");
+      if (m.deletedForAllAt !== null) throw new Error("Este mensaje fue eliminado para todos y ya no se puede editar.");
       if (m.kind === "image") throw new Error("Las fotos no se pueden editar; envía una nueva si quieres cambiarla.");
       if (m.kind === "location") throw new Error("Las ubicaciones no se pueden editar; comparte una nueva si quieres corregirla.");
       await assertAccountActive(db, args.userId);
@@ -6931,6 +7277,8 @@ export const Actions = {
         .insert(schema.messages)
         .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "image", imageBlobKey: key })
         .returning({ id: schema.messages.id });
+      // A new message reopens an archived or deleted chat for both sides.
+      await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
       await notify(db, otherId, "message", "Te enviaron una foto en KYVA CONNECT.");
       ctx.invalidateQueries();
@@ -6960,6 +7308,8 @@ export const Actions = {
         .insert(schema.messages)
         .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "voice", audioBlobKey: key, payload })
         .returning({ id: schema.messages.id });
+      // A new message reopens an archived or deleted chat for both sides.
+      await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
       await notify(db, otherId, "message", "Te enviaron un mensaje de voz en KYVA CONNECT.");
       ctx.invalidateQueries();
@@ -6997,6 +7347,8 @@ export const Actions = {
         .insert(schema.messages)
         .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "service", payload })
         .returning({ id: schema.messages.id });
+      // A new message reopens an archived or deleted chat for both sides.
+      await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
       await notify(db, otherId, "message", `Te ofrecieron un servicio en KYVA CONNECT: “${svc[0].title}”.`);
       ctx.invalidateQueries();
@@ -7052,6 +7404,8 @@ export const Actions = {
         .insert(schema.messages)
         .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "charge", payload })
         .returning({ id: schema.messages.id });
+      // A new message reopens an archived or deleted chat for both sides.
+      await reopenConversation(db, conv.id);
       await notify(db, conv.clientId, "contract", `Tienes un proyecto en KYVA CONNECT: “${args.title}” por $${args.amount.toLocaleString("es-MX")} MXN${deliveryDate ? `, con entrega el ${deliveryDate}` : ""}.`);
       ctx.invalidateQueries();
       return { id: m!.id, contractId: contract!.id };
@@ -7093,6 +7447,8 @@ export const Actions = {
         .insert(schema.messages)
         .values({ conversationId: conv.id, senderId: args.senderId, body: args.body, kind: "location", payload })
         .returning({ id: schema.messages.id });
+      // A new message reopens an archived or deleted chat for both sides.
+      await reopenConversation(db, conv.id);
       const otherId = conv.clientId === args.senderId ? conv.professionalId : conv.clientId;
       await notify(db, otherId, "message", `Te compartieron una ubicación en KYVA CONNECT: “${args.label}”.`);
       ctx.invalidateQueries();
@@ -14649,6 +15005,9 @@ export const Actions = {
           payload: JSON.stringify({ callId: call!.id, callKind: args.kind, outcome: "ringing", durationSec: 0, conferenceId: 0, contractId: contractId ?? 0 }),
         })
         .returning({ id: schema.messages.id });
+      // A call card is a new message too: it reopens an archived or
+      // deleted chat for both sides, or the callee would never see it.
+      await reopenConversation(db, conv.id);
       await db.update(schema.calls).set({ messageId: msg!.id }).where(eq(schema.calls.id, call!.id));
       const other = (await db.select().from(schema.users).where(eq(schema.users.id, otherId)).limit(1))[0];
       await notify(db, otherId, "call", args.kind === "video" ? "Te están llamando por video en KYVA CONNECT." : "Te están llamando por voz en KYVA CONNECT.");

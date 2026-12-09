@@ -5,8 +5,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-ArrowLeft, ArrowLeftRight, ArrowRight, BadgeCheck, Barcode, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Eye, EyeOff, FileCheck2,
-GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MapPin, MessageCircle, Mic, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
+ArrowLeft, ArrowLeftRight, ArrowRight, Archive, BadgeCheck, Barcode, Bell, Briefcase, CalendarClock, Camera, Check, CheckCircle2, ChevronDown, CircleDashed, CircleDollarSign, Clock, CreditCard, Crown, Eye, EyeOff, FileCheck2,
+GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MapPin, MessageCircle, Mic, MoreHorizontal, Pause, Pencil, Phone, PhoneMissed, PhoneOff, Play, Receipt, RotateCcw, Send, ShieldCheck, Sparkles, Star, Store, Timer, Trash2, TrendingUp, TriangleAlert, Video, Wallet, X,
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
@@ -2091,7 +2091,11 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const active = activeId ?? convs.data?.conversations[0]?.id ?? null;
+  // Inbox vs archived: the inbox is the default view and the default
+  // active thread; archived chats live in their own section below.
+  const inboxConvs = convs.data?.conversations.filter((c) => !c.archived) ?? [];
+  const archivedConvs = convs.data?.conversations.filter((c) => c.archived) ?? [];
+  const active = activeId ?? inboxConvs[0]?.id ?? null;
   const thread = useQuery({
     queryKey: ["messages", active, userId],
     queryFn: () => api.getMessages({ conversationId: active!, userId }),
@@ -2275,7 +2279,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
             ...prev.messages,
             {
               id: -Date.now(), senderId: userId, body, mine: true, read: false,
-              createdAt: new Date().toISOString(), kind: "text", imageUrl: "", audioUrl: "", voiceDurationSec: 0, edited: false,
+              createdAt: new Date().toISOString(), kind: "text", imageUrl: "", audioUrl: "", voiceDurationSec: 0, edited: false, deletedForAll: false,
               serviceId: 0, serviceTitle: "", servicePrice: 0, contractId: 0, chargeAmount: 0, chargeStatus: "",
               chargeScope: "", chargeDeliverables: "", chargeDeliveryDate: "",
               callId: 0, callKind: "", callOutcome: "", callDurationSec: 0, conferenceId: 0,
@@ -2312,6 +2316,74 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     onSuccess: () => {
       setEditingId(null);
       setEditDraft("");
+      invalidateThread();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+
+  // ---- Delete / archive / delete-chat (server-enforced, 0038) ----
+  // Delete a message: own messages offer "for everyone" (text /
+  // image / voice / location only — charge / offer / call cards are
+  // the contract record and can only be hidden for self) and "for
+  // me"; the other's messages only "for me". Archive moves the chat
+  // to "Archivados" without deleting anything; delete removes it for
+  // this user only (the other side keeps everything), and the server
+  // downgrades the delete to a hide when the pair has an active
+  // contract or pending payments/escrow. Every destructive choice
+  // asks first — the dialogs below are the confirmation.
+  const [menuConv, setMenuConv] = useState<{ id: number; name: string; archived: boolean } | null>(null);
+  const [deleteMsg, setDeleteMsg] = useState<{ id: number; mine: boolean; kind: string } | null>(null);
+  const [deleteConv, setDeleteConv] = useState<{ id: number; name: string } | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const deleteMsgMut = useMutation({
+    mutationFn: (args: { messageId: number; scope: "me" | "everyone" }) =>
+      api.deleteMessage({ messageId: args.messageId, userId, scope: args.scope }),
+    onSuccess: () => {
+      setDeleteMsg(null);
+      invalidateThread();
+    },
+    onError: (e) => {
+      setDeleteMsg(null);
+      setNotice(e instanceof Error ? e.message : t("chat.sendError"));
+    },
+  });
+  const archiveMut = useMutation({
+    mutationFn: (id: number) => api.archiveChat({ conversationId: id, userId }),
+    onSuccess: () => {
+      setMenuConv(null);
+      setNotice(t("chat.chatArchived"));
+      invalidateThread();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+  const unarchiveMut = useMutation({
+    mutationFn: (id: number) => api.unarchiveChat({ conversationId: id, userId }),
+    onSuccess: () => {
+      setMenuConv(null);
+      setNotice(t("chat.chatUnarchived"));
+      invalidateThread();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
+  });
+  const deleteChatMut = useMutation({
+    mutationFn: (id: number) => api.deleteChat({ conversationId: id, userId }),
+    onSuccess: (data) => {
+      setDeleteConv(null);
+      setMenuConv(null);
+      setNotice(data.protected ? t("chat.chatHiddenProtected") : t("chat.chatDeleted"));
+      setActiveId(null);
+      setThreadOpen(false);
+      invalidateThread();
+    },
+    onError: (e) => {
+      setDeleteConv(null);
+      setNotice(e instanceof Error ? e.message : t("chat.sendError"));
+    },
+  });
+  const restoreMut = useMutation({
+    mutationFn: (id: number) => api.restoreChat({ conversationId: id, userId }),
+    onSuccess: () => {
+      setNotice(t("chat.chatRestored"));
       invalidateThread();
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
@@ -2796,6 +2868,59 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
 
   const timeOf = (iso: string) => new Date(iso).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" });
 
+  // One inbox row (shared by the inbox list and the archived
+  // section): tap opens the thread, "⋯" opens the chat menu
+  // (archive / unarchive / delete). The menu button is a sibling of
+  // the open button — never nested inside it — so tapping it never
+  // opens the thread by accident. The menu itself is a dialog (the
+  // inbox scrolls, so an inline popover would clip).
+  const convRow = (c: (typeof inboxConvs)[number]) => (
+    <li key={c.id}>
+      <div className={`flex items-stretch ${active === c.id ? "bg-[var(--accent-soft)]" : ""}`}>
+        <button
+          type="button"
+          onClick={() => openThread(c.id)}
+          aria-pressed={active === c.id}
+          className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3.5 text-left transition active:bg-[var(--surface-2)] hover:bg-[var(--surface-2)]"
+        >
+          <span className="relative shrink-0">
+            <Avatar name={c.otherName} size={46} src={c.otherAvatarUrl} />
+            {c.unread > 0 && <span className="absolute -right-1 -top-1 grid h-5 min-w-5 place-items-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-extrabold text-white ring-2 ring-[var(--surface)]">{c.unread}</span>}
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex items-baseline justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-1.5 truncate text-sm font-extrabold text-[var(--text)]"><span className="truncate">{c.otherName}</span>{c.otherSuspended && <span className="shrink-0 rounded-full bg-[var(--red-soft)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--red)]">{t("chat.suspendedChip")}</span>}</span>
+              <span className="shrink-0 text-[10px] font-semibold text-[var(--faint)]">{new Date(c.lastAt).toLocaleDateString("es-MX", { day: "numeric", month: "short" })}</span>
+            </span>
+            <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>
+              {c.lastDeletedForAll ? (
+                <span className="inline-flex items-center gap-1"><Trash2 size={11} aria-hidden="true" /> {t("chat.deletedMessage")}</span>
+              ) : c.lastKind === "call" ? (
+                <span className="inline-flex items-center gap-1"><Phone size={11} aria-hidden="true" /> {t("call.label")}</span>
+              ) : c.lastKind === "voice" ? (
+                <span className="inline-flex items-center gap-1"><Mic size={11} aria-hidden="true" /> {t("chat.voiceNote")}</span>
+              ) : c.lastKind === "location" ? (
+                <span className="inline-flex items-center gap-1"><MapPin size={11} aria-hidden="true" /> {t("chat.locationShared")}</span>
+              ) : c.lastKind === "image" && !c.lastMessage ? (
+                <span className="inline-flex items-center gap-1"><Camera size={11} aria-hidden="true" /> {t("chat.photoPreview")}</span>
+              ) : c.lastEncrypted ? (
+                <span className="inline-flex items-center gap-1"><Lock size={11} aria-hidden="true" /> {t("chat.encryptedPreview")}</span>
+              ) : (c.lastMessage || c.otherHeadline || "Conversación iniciada")}
+            </span>
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setMenuConv({ id: c.id, name: c.otherName, archived: c.archived })}
+          aria-label={`${c.otherName} — ${t("chat.deleteMessage")}`}
+          className="grid w-11 shrink-0 place-items-center text-[var(--dim)] transition hover:text-[var(--text)] active:scale-90"
+        >
+          <MoreHorizontal size={18} aria-hidden="true" />
+        </button>
+      </div>
+    </li>
+  );
+
   return (
     <div className="mx-auto max-w-6xl px-0 sm:px-4 sm:py-8">
       <div className={`px-4 pt-5 sm:px-0 sm:pt-0 ${threadOpen ? "hidden lg:block" : ""}`}>
@@ -2808,46 +2933,40 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
       )}
       {convs.data && convs.data.conversations.length > 0 && (
         <div className="grid overflow-hidden border-[var(--border)] bg-[var(--surface)] sm:mt-6 sm:rounded-[28px] sm:border lg:grid-cols-[330px_1fr] lg:shadow-[0_24px_60px_rgba(16,24,32,0.10)]">
-          {/* INBOX — full screen on mobile, rail on desktop */}
-          <ul
-            className={`max-h-[calc(100dvh-11rem)] divide-y divide-[var(--border)] overflow-y-auto lg:max-h-[600px] lg:border-r lg:border-[var(--border)] ${threadOpen ? "hidden lg:block" : ""}`}
-            aria-label="Conversaciones"
+          {/* INBOX — full screen on mobile, rail on desktop. The inbox
+              lists active chats; archived chats live in their own
+              collapsible section below it. Deleted chats never appear
+              here at all (the server excludes them per user). */}
+          <div
+            className={`max-h-[calc(100dvh-11rem)] overflow-y-auto lg:max-h-[600px] lg:border-r lg:border-[var(--border)] ${threadOpen ? "hidden lg:block" : ""}`}
           >
-            {convs.data.conversations.map((c) => (
-              <li key={c.id}>
+            <ul className="divide-y divide-[var(--border)]" aria-label="Conversaciones">
+              {inboxConvs.map((c) => convRow(c))}
+            </ul>
+            {inboxConvs.length === 0 && archivedConvs.length > 0 && (
+              <p className="px-4 py-6 text-center text-sm leading-relaxed text-[var(--faint)]">{t("chat.emptyInboxArchived")}</p>
+            )}
+            {archivedConvs.length > 0 && (
+              <div className="border-t border-[var(--border)]">
                 <button
                   type="button"
-                  onClick={() => openThread(c.id)}
-                  aria-pressed={active === c.id}
-                  className={`flex w-full items-center gap-3 px-4 py-3.5 text-left transition active:bg-[var(--surface-2)] ${active === c.id ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-2)]"}`}
+                  onClick={() => setShowArchived((v) => !v)}
+                  aria-expanded={showArchived}
+                  className="flex w-full items-center justify-between px-4 py-3 text-left text-sm font-extrabold text-[var(--dim)] transition hover:bg-[var(--surface-2)]"
                 >
-                  <span className="relative shrink-0">
-                    <Avatar name={c.otherName} size={46} src={c.otherAvatarUrl} />
-                    {c.unread > 0 && <span className="absolute -right-1 -top-1 grid h-5 min-w-5 place-items-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-extrabold text-white ring-2 ring-[var(--surface)]">{c.unread}</span>}
+                  <span className="inline-flex items-center gap-2">
+                    <Archive size={15} aria-hidden="true" /> {t("chat.archivedChats")} ({archivedConvs.length})
                   </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-baseline justify-between gap-2">
-                      <span className="flex min-w-0 items-center gap-1.5 truncate text-sm font-extrabold text-[var(--text)]"><span className="truncate">{c.otherName}</span>{c.otherSuspended && <span className="shrink-0 rounded-full bg-[var(--red-soft)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--red)]">{t("chat.suspendedChip")}</span>}</span>
-                      <span className="shrink-0 text-[10px] font-semibold text-[var(--faint)]">{new Date(c.lastAt).toLocaleDateString("es-MX", { day: "numeric", month: "short" })}</span>
-                    </span>
-                    <span className={`block truncate text-xs ${c.unread > 0 ? "font-bold text-[var(--text)]" : "text-[var(--dim)]"}`}>
-                      {c.lastKind === "call" ? (
-                        <span className="inline-flex items-center gap-1"><Phone size={11} aria-hidden="true" /> {t("call.label")}</span>
-                      ) : c.lastKind === "voice" ? (
-                        <span className="inline-flex items-center gap-1"><Mic size={11} aria-hidden="true" /> {t("chat.voiceNote")}</span>
-                      ) : c.lastKind === "location" ? (
-                        <span className="inline-flex items-center gap-1"><MapPin size={11} aria-hidden="true" /> {t("chat.locationShared")}</span>
-                      ) : c.lastKind === "image" && !c.lastMessage ? (
-                        <span className="inline-flex items-center gap-1"><Camera size={11} aria-hidden="true" /> {t("chat.photoPreview")}</span>
-                      ) : c.lastEncrypted ? (
-                        <span className="inline-flex items-center gap-1"><Lock size={11} aria-hidden="true" /> {t("chat.encryptedPreview")}</span>
-                      ) : (c.lastMessage || c.otherHeadline || "Conversación iniciada")}
-                    </span>
-                  </span>
+                  <ChevronDown size={15} className={`transition ${showArchived ? "rotate-180" : ""}`} aria-hidden="true" />
                 </button>
-              </li>
-            ))}
-          </ul>
+                {showArchived && (
+                  <ul className="divide-y divide-[var(--border)]" aria-label={t("chat.archivedChats")}>
+                    {archivedConvs.map((c) => convRow(c))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* THREAD — immersive full-screen view on mobile. Solid
               colors only: no gradients anywhere in the chat. */}
@@ -2906,6 +3025,36 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                 <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">{t("chat.suspendedBody")}</p>
               </div>
             )}
+            {thread.data?.archived && (
+              <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface-2)] px-4 py-2.5">
+                <p className="flex items-center gap-2 text-[13px] font-bold text-[var(--dim)]">
+                  <Archive size={14} className="shrink-0" aria-hidden="true" /> {t("chat.archivedBanner")}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => active !== null && unarchiveMut.mutate(active)}
+                  disabled={unarchiveMut.isPending}
+                  className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-extrabold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-50"
+                >
+                  {t("chat.unarchiveChat")}
+                </button>
+              </div>
+            )}
+            {thread.data?.deleted && (
+              <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface-2)] px-4 py-2.5">
+                <p className="flex items-center gap-2 text-[13px] font-bold text-[var(--dim)]">
+                  <Trash2 size={14} className="shrink-0" aria-hidden="true" /> {t("chat.deletedBanner")}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => active !== null && restoreMut.mutate(active)}
+                  disabled={restoreMut.isPending}
+                  className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-extrabold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-50"
+                >
+                  {t("chat.restoreChat")}
+                </button>
+              </div>
+            )}
 
             <div className="relative flex-1 overflow-hidden">
               <div
@@ -2927,14 +3076,25 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   <div key={m.id} className={`msg-in msg-row flex items-end gap-1.5 ${m.mine ? "flex-row-reverse" : "flex-row"}`}>
                     <div
                       className={`max-w-[82%] shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
-                        m.kind === "image" || m.kind === "service" || m.kind === "charge" || m.kind === "call" || m.kind === "voice" || m.kind === "location"
+                        m.deletedForAll
+                          ? "rounded-[20px] border border-dashed border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-[var(--dim)]"
+                          : m.kind === "image" || m.kind === "service" || m.kind === "charge" || m.kind === "call" || m.kind === "voice" || m.kind === "location"
                           ? "overflow-hidden rounded-[20px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
                           : m.mine
                             ? "rounded-[20px] rounded-br-md bg-[var(--accent)] px-3.5 py-2.5 text-white"
                             : "rounded-[20px] rounded-bl-md border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-[var(--text)]"
                       }`}
                     >
-                      {editingId === m.id ? (
+                      {m.deletedForAll ? (
+                        <>
+                          <p className="flex items-center gap-1.5 text-sm italic leading-relaxed">
+                            <Trash2 size={13} className="shrink-0" aria-hidden="true" /> {t("chat.deletedMessage")}
+                          </p>
+                          <p className="mt-1 text-right text-[10px] font-semibold text-[var(--faint)]">
+                            {timeOf(m.createdAt)}
+                          </p>
+                        </>
+                      ) : editingId === m.id ? (
                         <form
                           onSubmit={(e) => {
                             e.preventDefault();
@@ -3148,6 +3308,16 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         className="msg-actions grid h-8 w-8 shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] shadow-sm transition hover:text-[var(--accent)] active:scale-90"
                       >
                         <Pencil size={13} aria-hidden="true" />
+                      </button>
+                    )}
+                    {editingId !== m.id && m.id > 0 && !m.deletedForAll && (
+                      <button
+                        type="button"
+                        onClick={() => { setDeleteMsg({ id: m.id, mine: m.mine, kind: m.kind }); setNotice(""); }}
+                        aria-label={`${t("chat.deleteMessage")} — ${timeOf(m.createdAt)}`}
+                        className="msg-actions grid h-8 w-8 shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] shadow-sm transition hover:text-[var(--red)] active:scale-90"
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
                       </button>
                     )}
                   </div>
@@ -3762,6 +3932,150 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
             shell.go({ name: "contracts" });
           }}
         />
+      )}
+
+      {/* CHAT MENU — archive / unarchive / delete, per conversation.
+          The inbox scrolls, so the menu is a dialog, never an inline
+          popover that would clip. */}
+      {menuConv && (
+        <div className="fixed inset-0 z-[80] grid place-items-center px-3 py-6" role="dialog" aria-modal="true" aria-label={menuConv.name}>
+          <button type="button" aria-label={t("crop.cancel")} onClick={() => setMenuConv(null)} className="backdrop-in absolute inset-0 h-full w-full cursor-default bg-[#0b1220]/50 backdrop-blur-[3px]" />
+          <div className="menu-in relative w-full max-w-sm rounded-[28px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[0_32px_80px_rgba(9,13,19,0.4)]">
+            <p className="truncate text-[17px] font-extrabold text-[var(--text)]">{menuConv.name}</p>
+            <div className="mt-4 space-y-2">
+              {menuConv.archived ? (
+                <button
+                  type="button"
+                  disabled={unarchiveMut.isPending}
+                  onClick={() => { setMenuConv(null); unarchiveMut.mutate(menuConv.id); }}
+                  className="flex w-full items-center gap-2.5 rounded-2xl border border-[var(--border)] px-4 py-3 text-sm font-extrabold text-[var(--text)] transition hover:bg-[var(--surface-2)] disabled:opacity-50"
+                >
+                  <Archive size={16} aria-hidden="true" /> {t("chat.unarchiveChat")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={archiveMut.isPending}
+                  onClick={() => { setMenuConv(null); archiveMut.mutate(menuConv.id); }}
+                  className="flex w-full items-center gap-2.5 rounded-2xl border border-[var(--border)] px-4 py-3 text-sm font-extrabold text-[var(--text)] transition hover:bg-[var(--surface-2)] disabled:opacity-50"
+                >
+                  <Archive size={16} aria-hidden="true" /> {t("chat.archiveChat")}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => { setDeleteConv({ id: menuConv.id, name: menuConv.name }); setMenuConv(null); }}
+                className="flex w-full items-center gap-2.5 rounded-2xl bg-[var(--red-soft)] px-4 py-3 text-sm font-extrabold text-[var(--red)] transition hover:opacity-90"
+              >
+                <Trash2 size={16} aria-hidden="true" /> {t("chat.deleteChat")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMenuConv(null)}
+                className="w-full rounded-2xl border border-[var(--border)] px-4 py-3 text-sm font-extrabold text-[var(--dim)] transition hover:bg-[var(--surface-2)]"
+              >
+                {t("crop.cancel")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE MESSAGE — the confirmation. Own text / image / voice /
+          location messages offer both scopes, with what each one
+          means spelled out; charge / offer / call cards and the
+          other party's messages only ever offer "for me". */}
+      {deleteMsg && (
+        <div className="fixed inset-0 z-[80] grid place-items-center px-3 py-6" role="alertdialog" aria-modal="true" aria-label={t("chat.deleteMessageTitle")}>
+          <button type="button" aria-label={t("crop.cancel")} onClick={() => setDeleteMsg(null)} className="backdrop-in absolute inset-0 h-full w-full cursor-default bg-[#0b1220]/50 backdrop-blur-[3px]" />
+          <div className="menu-in relative w-full max-w-sm rounded-[28px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[0_32px_80px_rgba(9,13,19,0.4)]">
+            <p className="flex items-center gap-2 text-[17px] font-extrabold text-[var(--text)]">
+              <Trash2 size={18} className="shrink-0 text-[var(--red)]" aria-hidden="true" /> {t("chat.deleteMessageTitle")}
+            </p>
+            {deleteMsg.mine && ["text", "image", "voice", "location"].includes(deleteMsg.kind) ? (
+              <>
+                <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("chat.deleteMessageForAllBody")}</p>
+                <div className="mt-4 space-y-2">
+                  <button
+                    type="button"
+                    disabled={deleteMsgMut.isPending}
+                    onClick={() => deleteMsgMut.mutate({ messageId: deleteMsg.id, scope: "everyone" })}
+                    className="w-full rounded-2xl bg-[var(--red)] px-4 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99] disabled:opacity-50"
+                  >
+                    {t("chat.deleteForEveryone")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleteMsgMut.isPending}
+                    onClick={() => deleteMsgMut.mutate({ messageId: deleteMsg.id, scope: "me" })}
+                    className="w-full rounded-2xl border border-[var(--border)] px-4 py-3 text-sm font-extrabold text-[var(--text)] transition hover:bg-[var(--surface-2)] disabled:opacity-50"
+                  >
+                    {t("chat.deleteForMe")}
+                  </button>
+                </div>
+                <p className="mt-3 text-xs leading-relaxed text-[var(--faint)]">{t("chat.deleteMessageForMeBody")}</p>
+              </>
+            ) : (
+              <>
+                <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{t("chat.deleteMessageForMeBody")}</p>
+                {(deleteMsg.kind === "charge" || deleteMsg.kind === "service" || deleteMsg.kind === "call") && (
+                  <p className="mt-2 text-xs leading-relaxed text-[var(--faint)]">{t("chat.cardDeleteNote")}</p>
+                )}
+                <div className="mt-4 space-y-2">
+                  <button
+                    type="button"
+                    disabled={deleteMsgMut.isPending}
+                    onClick={() => deleteMsgMut.mutate({ messageId: deleteMsg.id, scope: "me" })}
+                    className="w-full rounded-2xl bg-[var(--red)] px-4 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99] disabled:opacity-50"
+                  >
+                    {t("chat.deleteForMe")}
+                  </button>
+                </div>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setDeleteMsg(null)}
+              className="mt-2 w-full rounded-2xl border border-[var(--border)] px-4 py-3 text-sm font-extrabold text-[var(--dim)] transition hover:bg-[var(--surface-2)]"
+            >
+              {t("crop.cancel")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE CHAT — the confirmation. The body says plainly that
+          the history is deleted only for this user, and that an
+          active contract or pending payments downgrade the delete to
+          a hide (the server decides and reports it back). */}
+      {deleteConv && (
+        <div className="fixed inset-0 z-[80] grid place-items-center px-3 py-6" role="alertdialog" aria-modal="true" aria-label={t("chat.deleteChatTitle")}>
+          <button type="button" aria-label={t("crop.cancel")} onClick={() => setDeleteConv(null)} className="backdrop-in absolute inset-0 h-full w-full cursor-default bg-[#0b1220]/50 backdrop-blur-[3px]" />
+          <div className="menu-in relative w-full max-w-sm rounded-[28px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[0_32px_80px_rgba(9,13,19,0.4)]">
+            <p className="flex items-center gap-2 text-[17px] font-extrabold text-[var(--text)]">
+              <Trash2 size={18} className="shrink-0 text-[var(--red)]" aria-hidden="true" /> {t("chat.deleteChatTitle")}
+            </p>
+            <p className="mt-2 truncate text-sm font-extrabold text-[var(--text)]">{deleteConv.name}</p>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{t("chat.deleteChatBody")}</p>
+            <div className="mt-4 space-y-2">
+              <button
+                type="button"
+                disabled={deleteChatMut.isPending}
+                onClick={() => deleteChatMut.mutate(deleteConv.id)}
+                className="w-full rounded-2xl bg-[var(--red)] px-4 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.99] disabled:opacity-50"
+              >
+                {t("chat.deleteChat")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeleteConv(null)}
+                className="w-full rounded-2xl border border-[var(--border)] px-4 py-3 text-sm font-extrabold text-[var(--dim)] transition hover:bg-[var(--surface-2)]"
+              >
+                {t("crop.cancel")}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

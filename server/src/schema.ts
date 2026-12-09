@@ -307,7 +307,39 @@ export const messages = sqliteTable("messages", {
   // old ciphertext and both sides converge on the next poll.
   editedAt: integer("edited_at", { mode: "timestamp_ms" }),
   readAt: integer("read_at", { mode: "timestamp_ms" }),
+  // Message deletion (migration 0038): deletedForAllAt stamps a
+  // sender's "delete for everyone" — the body, payload and blob keys
+  // are cleared with it, so the row survives only as a tombstone for
+  // both sides. deletedForUserIds is a JSON array of user ids that
+  // hid the message "for me" only; the other side keeps it.
+  deletedForAllAt: integer("deleted_for_all_at", { mode: "timestamp_ms" }),
+  deletedForUserIds: text("deleted_for_user_ids").notNull().default("[]"),
   createdAt: ts("created_at"),
+});
+
+export const conversationStates = sqliteTable("conversation_states", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  conversationId: integer("conversation_id")
+    .notNull()
+    .references(() => conversations.id),
+  // Archive (migration 0038): the chat leaves the inbox for an
+  // "Archivados" section; nothing is deleted. A new message clears it.
+  archivedAt: integer("archived_at", { mode: "timestamp_ms" }),
+  // Delete (migration 0038): the chat leaves the inbox and its
+  // history hides for this user only; the other participant keeps
+  // everything. A new message reopens it, like an archived chat.
+  deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
+  // True when the delete was downgraded to a hide: the pair had an
+  // active contract or pending payments/escrow, so the history must
+  // stay reachable from Mis contrataciones and Admin's records.
+  deleteProtected: integer("delete_protected", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
 });
 
 export const favorites = sqliteTable("favorites", {

@@ -158,7 +158,11 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0037_dia_admin_activation_code.sql",
     "sha256": "708c5ceec1041d19871a2c7ca91f482bd4561af1389f72023e3e504cd350b0a4"
+  },
+  {
+    "name": "0038_chat_message_chat_management.sql",
+    "sha256": "d2d7452cbdfa1b1afdc88ef47d8478791bdabc234f62d50c64ce69b143965cbf"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 37;
+export const EXPECTED_MIGRATION_COUNT: number = 38;
