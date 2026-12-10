@@ -1379,14 +1379,17 @@ export function App() {
           itself. He keeps his shortcut (AI MATCH) and his perch at
           the right-hand seam (between Mensajes and Ayuda), now
           fully inside the pill, so he can never cover a card or a
-          line of text again. */}
+          line of text again. Active slot carries px-4 (16px) side
+          padding (2026-12-10): the bar is flex with content-sized
+          slots (not a 6-col grid) so the padded pill never truncates
+          its label at 390px. */}
       <nav
         className={`fixed inset-x-0 bottom-0 z-40 px-4 pb-safe-offset-4 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden || !kubiDocked ? "pointer-events-none translate-y-[135%] opacity-0" : ""}`}
         aria-label={t("nav.mobile")}
         aria-hidden={navHidden || !kubiDocked}
         inert={navHidden || !kubiDocked}
       >
-        <div className="glass-strong mx-auto grid h-14 max-w-[26rem] grid-cols-6 items-center rounded-full px-2 shadow-[0_18px_40px_rgba(16,24,32,0.22)]">
+        <div className="glass-strong mx-auto flex h-14 max-w-[26rem] items-center justify-between rounded-full px-2 shadow-[0_18px_40px_rgba(16,24,32,0.22)]">
           {[
             { label: t("navm.home"), Icon: Home, r: { name: "home" } as Route, active: route.name === "home" },
             { label: t("navm.explore"), Icon: Search, r: { name: "explore" } as Route, active: route.name === "explore" },
@@ -1401,7 +1404,7 @@ export function App() {
               onClick={() => go(r)}
               aria-current={active ? "page" : undefined}
               aria-label={label}
-              className={`relative flex h-11 flex-col items-center justify-center gap-[3px] rounded-full px-0.5 transition active:scale-95 ${active ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "text-[var(--faint)]"}`}
+              className={`relative flex h-11 shrink-0 flex-col items-center justify-center gap-[3px] rounded-full transition active:scale-95 ${active ? "bg-[var(--navy)] px-4 text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "px-0.5 text-[var(--faint)]"}`}
             >
               {img ? (
                 <img src={img} alt="" aria-hidden="true" draggable={false} className="h-6 w-6 rounded-full object-cover object-[50%_12%] ring-1 ring-white/70" />
