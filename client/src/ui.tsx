@@ -1315,6 +1315,12 @@ export function ProCard({
 }) {
   const name = profile.businessName || profile.ownerName;
   const live = availabilityInfo(profile.availabilityStatus);
+  // Visible fallback for the card cover: when the banner/category
+  // image fails to load (broken blob key, offline, bad route), the
+  // card must never render as an empty black rectangle — the
+  // monogram stands in on the brand gradient, with the chips intact.
+  const [imgFailed, setImgFailed] = useState(false);
+  const imgSrc = profile.bannerUrl || categoryImage(profile.category);
   return (
     <Tilt className="h-full" innerClassName="h-full rounded-[26px]">
     <button
@@ -1324,15 +1330,22 @@ export function ProCard({
       aria-label={`${t("common.viewProfileOf")} ${name}`}
     >
       <span
-        className="relative block aspect-[16/10] shrink-0 overflow-hidden"
+        className="relative block aspect-[16/10] shrink-0 overflow-hidden bg-[linear-gradient(135deg,var(--navy),#1d4e79_60%,var(--accent))]"
         style={{ viewTransitionName: `kyva-pro-${profile.id}` } as CSSProperties}
       >
-        <img
-          src={profile.bannerUrl || categoryImage(profile.category)}
-          alt={`${t("common.workScene")} ${profile.category}`}
-          className="h-full w-full object-cover transition duration-700 ease-out group-hover:scale-[1.06]"
-          loading="lazy"
-        />
+        {!imgFailed ? (
+          <img
+            src={imgSrc}
+            alt={`${t("common.workScene")} ${profile.category}`}
+            className="h-full w-full object-cover transition duration-700 ease-out group-hover:scale-[1.06]"
+            loading="lazy"
+            onError={() => setImgFailed(true)}
+          />
+        ) : (
+          <span className="absolute inset-0 grid place-items-center" aria-hidden="true">
+            <Avatar name={name} size={72} />
+          </span>
+        )}
         <span className="absolute inset-0 bg-gradient-to-t from-[#101820]/45 via-transparent to-transparent" aria-hidden="true" />
         <span className="glass-chip absolute left-3 top-3 inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-extrabold">
           {profile.category}

@@ -9038,7 +9038,7 @@ export function Admin({ shell }: { shell: Shell }) {
                     </p>
                     <p className="mt-1 text-xs font-medium text-[var(--dim)]">
                       {e.name} · {e.email} · {fmtDate(e.createdAt)}
-                      {e.amountMxn > 0 ? ` · ${money(e.amountMxn)} MXN${e.kind === "sponsorship" ? t("support.perMonth") : ""}` : ""}
+                      {e.amountMxn > 0 ? ` · ${money(e.amountMxn)}${e.kind === "sponsorship" ? t("support.perMonth") : ""}` : ""}
                       {e.kind === "donation" ? ` · ${e.donorPublic ? t("adminsupport.publicDonor") : t("adminsupport.privateDonor")}${e.reference ? ` · ${e.reference}` : ""}` : ""}
                     </p>
                     {e.message && <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{e.message}</p>}
@@ -9417,7 +9417,7 @@ export function Admin({ shell }: { shell: Shell }) {
       <section aria-labelledby="adm-payouts-h" className="mt-9">
         <h2 id="adm-payouts-h" className="text-xl font-extrabold text-[var(--text)]">Liquidaciones garantizadas a proveedores</h2>
         <p className="mt-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[#14704f]">
-          Cada pago de contrato genera automáticamente la liquidación del proveedor por el 95% neto, ya descontada la comisión KYVA del 5%: el dinero le tiene que caer sí o sí. Hoy hay {data.data.metrics.settlementsGuaranteedCount} liquidaciones garantizadas por {money(data.data.metrics.settlementsGuaranteedMxn)} MXN{data.data.metrics.settlementsReversedCount > 0 ? ` y ${data.data.metrics.settlementsReversedCount} revertidas por reembolsos aprobados` : ""}. En modo de pruebas son obligaciones registradas con folio; con el cobro en vivo, cada una es la transferencia de Stripe Connect a la cuenta bancaria del proveedor.
+          Cada pago de contrato genera automáticamente la liquidación del proveedor por el 95% neto, ya descontada la comisión KYVA del 5%: el dinero le tiene que caer sí o sí. Hoy hay {data.data.metrics.settlementsGuaranteedCount} liquidaciones garantizadas por {money(data.data.metrics.settlementsGuaranteedMxn)}{data.data.metrics.settlementsReversedCount > 0 ? ` y ${data.data.metrics.settlementsReversedCount} revertidas por reembolsos aprobados` : ""}. En modo de pruebas son obligaciones registradas con folio; con el cobro en vivo, cada una es la transferencia de Stripe Connect a la cuenta bancaria del proveedor.
         </p>
         {data.data.payouts.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin liquidaciones registradas todavía.</p>}
         <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">

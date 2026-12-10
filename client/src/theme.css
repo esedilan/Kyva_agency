@@ -276,6 +276,26 @@ img, video, svg {
   letter-spacing: -0.01em;
   text-transform: none;
 }
+/* Mobile hero contrast (2026-12-09): on phones the two monumental
+   titles (home "LA OFERTA / DEMANDA" and Explore "TODO EL TALENTO
+   DE KYVA") read as barely-legible dark type over the dark orbit
+   glow — the glow and the iso grid sit directly behind the letters,
+   and the 0.55s rise-in leaves them half-faded in the first
+   moments. Desktop is untouched: below lg only, the titles fade in
+   almost at once and each line carries a soft halo of the page
+   background itself, so the letters lift off the glow in either
+   theme (light halo on light mode, dark halo on dark mode) without
+   any backdrop panel or color change. */
+@media (max-width: 1023.5px) {
+  .hero-title {
+    animation-duration: 0.25s;
+  }
+  .hero-title > span {
+    text-shadow:
+      0 1px 14px color-mix(in srgb, var(--bg) 72%, transparent),
+      0 0 3px color-mix(in srgb, var(--bg) 55%, transparent);
+  }
+}
 .hero-aurora {
   background-size: 150% 150%, 150% 150%, 150% 150%, auto;
   animation: kyva-aurora 18s ease-in-out infinite;

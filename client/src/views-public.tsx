@@ -162,7 +162,7 @@ export function Landing({ shell }: { shell: Shell }) {
             <ArrowRight size={13} className="text-[var(--faint)]" aria-hidden="true" />
           </button>
 
-          <h1 className="kyva-rise mt-6" style={{ animationDelay: "60ms" }}>
+          <h1 className="hero-title kyva-rise mt-6" style={{ animationDelay: "60ms" }}>
             <span className="font-display block text-[56px] uppercase leading-[0.98] text-[var(--text)] sm:text-[94px] lg:text-[104px]">
               {cmsText("home.hero.supply", t("hero.supplyWord"))}
               <span className="mx-2 inline-block h-[0.52em] w-[1.35em] overflow-hidden rounded-full align-[-0.06em] shadow-[0_10px_24px_rgba(16,24,32,0.25)] ring-1 ring-black/10 sm:mx-3" aria-hidden="true">
@@ -1402,7 +1402,7 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", initia
             <p className="kyva-rise inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[var(--accent)] shadow-[0_6px_18px_rgba(16,24,32,0.08)]">
               <Sparkles size={13} aria-hidden="true" /> {t("explore.heroKicker")}
             </p>
-            <h1 id="explore-h" className="kyva-rise mt-5" style={{ animationDelay: "60ms" }}>
+            <h1 id="explore-h" className="hero-title kyva-rise mt-5" style={{ animationDelay: "60ms" }}>
               <span className="font-display block text-[40px] uppercase leading-[0.98] text-[var(--text)] sm:text-[64px] lg:text-[76px]">
                 {t("explore.heroTitle")}
               </span>
@@ -3713,7 +3713,9 @@ export function Plans({ shell }: { shell: Shell }) {
                 <span className="text-[11px] font-extrabold tracking-[0.22em] text-[#7fb0ff]">KYVA PROFESSIONAL</span>
                 <span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-extrabold text-white/80">Para ofrecer</span>
               </p>
-              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(50)} <span className="text-xs font-bold text-white/55">MXN / mes</span></p>
+              {/* money() already returns "$50 MXN" — the "MXN" suffix
+                  here duplicated the currency ("$50 MXN MXN / mes"). */}
+              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(50)} <span className="text-xs font-bold text-white/55">/ mes</span></p>
               <ul className="mt-3.5 space-y-1.5 text-xs font-semibold text-white/80">
                 <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Perfil y servicios en el marketplace</li>
                 <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Recibes el 95% de cada contratación</li>
@@ -3725,7 +3727,9 @@ export function Plans({ shell }: { shell: Shell }) {
                 <span className="text-[11px] font-extrabold tracking-[0.22em] text-[#3ddc97]">KYVA CLIENT</span>
                 <span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-extrabold text-white/80">Para contratar</span>
               </p>
-              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(50)} <span className="text-xs font-bold text-white/55">MXN / mes</span></p>
+              {/* Same duplicated currency as the PROFESSIONAL pass above:
+                  money() already includes "MXN". */}
+              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(50)} <span className="text-xs font-bold text-white/55">/ mes</span></p>
               <ul className="mt-3.5 space-y-1.5 text-xs font-semibold text-white/80">
                 <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Publica solicitudes gratis y compara propuestas</li>
                 <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Chat privado KYVA CONNECT, cifrado de extremo a extremo</li>
@@ -5366,7 +5370,8 @@ export function SupportPage({ shell: _shell }: { shell: Shell }) {
                     onClick={() => pickDonation(amt)}
                     className="rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(36,107,253,0.35)] transition hover:opacity-90 active:scale-95"
                   >
-                    {money(amt)} MXN
+                    {/* money() already includes "MXN" — no suffix. */}
+                    {money(amt)}
                   </button>
                 ))}
               </div>
@@ -5467,7 +5472,8 @@ export function SupportPage({ shell: _shell }: { shell: Shell }) {
                           className={`rounded-2xl border px-4 py-3 text-left transition active:scale-[0.98] ${tier === id ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] hover:border-[var(--accent)]"}`}
                         >
                           <span className="block text-sm font-extrabold text-[var(--text)]">{t(`support.tier.${id}`)}</span>
-                          <span className="mt-0.5 block text-xs font-bold text-[var(--dim)]">{money(priceFor(id))} MXN{t("support.perMonth")}</span>
+                          {/* money() already includes "MXN" — no suffix. */}
+                          <span className="mt-0.5 block text-xs font-bold text-[var(--dim)]">{money(priceFor(id))}{t("support.perMonth")}</span>
                         </button>
                       ))}
                     </div>

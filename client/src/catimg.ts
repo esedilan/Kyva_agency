@@ -59,8 +59,15 @@ const BY_SLUG: Record<string, string> = {
   "moda-confeccion": diseno,
   "arte-artesanias": diseno,
   "recursos-humanos": consultoria,
+  mascotas: salud,
+  seguridad: tecnologia,
+  "agricultura-campo": hogar,
 };
 
+// The three taxonomy branches without their own cover reuse the
+// closest existing editorial scene (same rule as the other branches
+// above) — never the dark hero fallback, which reads as a black
+// rectangle on a card.
 const BY_NAME: Record<string, string> = {
   Legal: legal,
   "Salud y psicología": salud,
@@ -77,6 +84,9 @@ const BY_NAME: Record<string, string> = {
   Transporte: transporte,
   Consultoría: consultoria,
   "Belleza y bienestar": belleza,
+  Mascotas: salud,
+  Seguridad: tecnologia,
+  "Agricultura y campo": hogar,
   // Taxonomy expansion (2026-12-08): the new branches reuse the
   // closest existing editorial scene until they get their own
   // cover — never a portrait, always a workspace/setting.
@@ -146,8 +156,38 @@ export function categoryImage(category: string, slug?: string): string {
     const url = categoryOverride(s);
     if (url) return url;
   }
-  if (slug && BY_SLUG[slug]) return BY_SLUG[slug]!;
-  return BY_NAME[category] ?? heroPros;
+  if (slug && BY_SLUG[slug]) return assetUrl(BY_SLUG[slug]!);
+  return assetUrl(BY_NAME[category] ?? heroPros);
+}
+
+// Bundled covers ship as document-relative URLs ("./assets/...").
+// The app navigates with history routing, so on any non-root route
+// (/explorar, /planes, ...) the browser would resolve those against
+// the route — "/explorar/assets/..." — and the image 404s (the SPA
+// rewrite answers with index.html). That is why the professional
+// cards rendered as black rectangles on Explorar while the same
+// images loaded fine on the home route: the <img> broke and the
+// card's image area has no background of its own. Resolving against
+// the bundle's own URL makes the cover absolute, so it loads on
+// every route, in the Vercel deployment and in the artifact shell
+// alike. CMS/blob overrides are already absolute and pass through
+// untouched above.
+//
+// NOTE the base: the emitted values are relative to the build output
+// ROOT (the app's base), while import.meta.url points at the JS
+// bundle inside <base>/assets/. Resolving "./assets/x" against the
+// bundle itself would double the segment (<base>/assets/assets/x),
+// so paths with a directory resolve against the bundle's PARENT dir
+// (the app base — correct at the domain root and under a subpath);
+// a bare filename resolves against the bundle's own dir.
+function assetUrl(rel: string): string {
+  try {
+    const clean = rel.replace(/^\.\//, "");
+    const base = clean.includes("/") ? new URL("..", import.meta.url) : import.meta.url;
+    return new URL(clean, base).href;
+  } catch {
+    return rel;
+  }
 }
 
 export { heroCity, heroPros, shield3d, phone3d, kubi, kubiPoster, kyvaLogo };

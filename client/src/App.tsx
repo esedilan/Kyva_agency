@@ -1214,7 +1214,18 @@ export function App() {
             hairline under the wordmark itself (.logo-live::after). */}
       </header>
 
-      <main className="clip-x flex-1 pb-32 lg:pb-0">
+      {/* Mobile bottom clearance (2026-12-09): the fixed stack on
+          phones is the bottom nav (56px bar + 16px offset +
+          safe-area) PLUS the KUBI dock perched above it (56px
+          medallion + 8px gap) — up to ~170px + safe-area of
+          floating chrome over the viewport's bottom edge. The old
+          pb-32/pb-28 (128/112px) cleared the nav alone, so content
+          at the tail of a page — and anything scrolling under the
+          dock — ended up half-hidden behind the bar/dock on phones
+          with a home indicator. 12rem + safe-area clears the whole
+          stack with margin on every phone; desktop keeps no bottom
+          padding (the nav and the dock never render at lg). */}
+      <main className="clip-x flex-1 pb-[calc(12rem+env(safe-area-inset-bottom,0px))] lg:pb-0">
         {route.name === "home" && <Landing shell={shell} />}
         {route.name === "aimatch" && <AiMatch shell={shell} />}
         {route.name === "stories" && <SuccessStories shell={shell} />}
@@ -1274,7 +1285,7 @@ export function App() {
         {route.name === "superadmin" && (user?.isSuperAdmin ? <SuperAdmin shell={shell} /> : <SuperAdminLogin shell={shell} />)}
       </main>
 
-      <footer className="border-t border-[var(--border)] bg-[var(--navy)] pb-28 text-white lg:pb-0">
+      <footer className="border-t border-[var(--border)] bg-[var(--navy)] pb-[calc(12rem+env(safe-area-inset-bottom,0px))] text-white lg:pb-0">
         <div className="mx-auto grid max-w-6xl gap-8 px-4 py-10 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <Logo light />
@@ -1429,18 +1440,21 @@ export function App() {
           and every few seconds a little speech bubble pops in —
           "¿Te ayudo?" — then tucks away again, so he reads as present
           and eager to help rather than as another menu item. The
-          wrapper mirrors the nav's exact geometry (same inset,
-          safe-area offset and max width) so the perch tracks the bar
-          at every width, and it slides away WITH the bar on the
-          routes where the bar steps aside (detail routes, account
-          hub). Hidden outright on the AI MATCH hidden routes (chat,
-          checkout, admin…); on STORIES the compact dock above takes
-          over. Desktop never renders it — the glass pill stays. And
-          he only climbs onto the perch once the reader has scrolled
-          160px (kubiDocked): at the very top of a page his band is
-          where first-screen calls to action live — the home hero's
-          "Offer my services" landed exactly under him — and covering
-          one of those would break the one rule of his perch. */}
+          bubble sits beside him, over the nav pill — never above him,
+          where it used to hang over the cards and cover their text on
+          Explorar (2026-12-09). The wrapper mirrors the nav's exact
+          geometry (same inset, safe-area offset and max width) so the
+          perch tracks the bar at every width, and it slides away WITH
+          the bar on the routes where the bar steps aside (detail
+          routes, account hub). Hidden outright on the AI MATCH hidden
+          routes (chat, checkout, admin…); on STORIES the compact dock
+          above takes over. Desktop never renders it — the glass pill
+          stays. And he only climbs onto the perch once the reader has
+          scrolled 160px (kubiDocked): at the very top of a page his
+          band is where first-screen calls to action live — the home
+          hero's "Offer my services" landed exactly under him — and
+          covering one of those would break the one rule of his
+          perch. */}
       {!splash && route.name !== "stories" && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
         <div
           className={`pointer-events-none fixed inset-x-0 bottom-0 z-40 px-4 pb-safe-offset-4 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden || !kubiDocked ? "translate-y-[240%] opacity-0" : ""}`}
@@ -1455,7 +1469,17 @@ export function App() {
               className={`absolute bottom-full left-[80%] mb-2 -translate-x-1/2 transition active:scale-90 ${navHidden || !kubiDocked ? "pointer-events-none" : "pointer-events-auto"}`}
             >
               <span className="kubi-bob relative block">
-                <span className="kubi-bubble glass-strong pointer-events-none absolute -top-9 right-[68%] z-10 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-extrabold text-[var(--text)] opacity-0 shadow-[0_8px_20px_rgba(16,24,32,0.18)]" aria-hidden="true">
+                {/* The "¿Te ayudo?" bubble rides BESIDE the medallion,
+                    at its height, floating over the glass nav pill —
+                    never above it: up there it hung over the cards and
+                    covered their text for ~2s out of every 8s while the
+                    reader scrolled Explorar. Over the pill it is a
+                    tooltip on chrome (pointer-events-none, so the nav
+                    stays fully tappable), and no card text ever passes
+                    under it. top-[15px] centers it on the 56px
+                    medallion; the bubble animation's own transform
+                    still applies (no translate class to fight it). */}
+                <span className="kubi-bubble glass-strong pointer-events-none absolute right-full top-[15px] z-10 mr-2 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-extrabold text-[var(--text)] opacity-0 shadow-[0_8px_20px_rgba(16,24,32,0.18)]" aria-hidden="true">
                   {t("fab.kubiHelp")}
                 </span>
                 <span className="fab-pulse relative block h-14 w-14 overflow-hidden rounded-full border-2 border-white/80 shadow-[0_14px_30px_rgba(16,24,32,0.28)]">
