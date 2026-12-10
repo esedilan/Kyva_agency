@@ -595,6 +595,23 @@ body {
   transform-style: preserve-3d;
   will-change: transform;
 }
+/* iOS/WebKit (2026-12-09, ronda 3): the preserve-3d + perspective
+   compositing context around ProCard could paint the card photo as
+   an opaque black box over its monogram in WebKit while Chrome
+   rendered the same bytes fine. Pointer tilt only runs for mouse
+   input (onMove returns early for touch), so on devices without
+   hover the 3D context is inert — flatten it there and the card
+   keeps its exact look without the risky compositing path. Desktop
+   hover tilt is untouched. */
+@media (hover: none) {
+  .tilt-wrap {
+    perspective: none;
+  }
+  .tilt {
+    transform-style: flat;
+    will-change: auto;
+  }
+}
 .tilt-glare {
   position: absolute;
   inset: 0;

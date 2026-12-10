@@ -1,6 +1,6 @@
 // KYVA shared UI kit: brand mark, monogram avatars, badges, formatting.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
 BookOpen, Briefcase, Calculator, Camera, Compass, Flower2, Hammer, HeartPulse,
 Home, MapPin, Megaphone, PartyPopper, PenTool, Scale, Sparkles, Truck, Code2, Star,
@@ -1318,22 +1318,29 @@ export function ProCard({
   // Visible fallback for the card cover: the photo zone must NEVER
   // render as an empty black rectangle — not while the (lazy) image
   // is still pending, and not if it fails (broken blob key, offline,
-  // bad route). Until the image has actually decoded, the full-zone
-  // monogram stands in on the brand gradient, with the chips intact;
-  // the photo fades in over it once loaded. (2026-12-09, ronda 2: on
-  // phones the zone read as a solid black rectangle while the lazy
-  // image was pending — the navy gradient alone, no monogram — and a
-  // lookup miss could even load the near-black hero image itself.)
+  // bad route). The full-zone monogram stands underneath on the brand
+  // gradient from first paint; the photo paints over it once decoded.
+  //
+  // (2026-12-09, ronda 3: on iOS/WebKit the zone read as a solid
+  // black rectangle with NO monogram — while Chrome at the same width
+  // showed the photo fine. The bytes were proven good: valid bright
+  // VP8 WebP, no alpha, no ICC, byte-identical to the local source,
+  // and the live bundle already contained the ronda 2 code. The
+  // black box was the <img> itself sitting opaque over the monogram
+  // inside Tilt's preserve-3d compositing context — so the fix
+  // removes every way an <img> can be an opaque box here:
+  //  - NO opacity gate: visibility never depends on onLoad firing
+  //    (an undecoded <img> is transparent by itself; the monogram
+  //    underneath is the placeholder by construction).
+  //  - onError unmounts the <img> instead of leaving it in layout.
+  //  - the preserve-3d Tilt context is flattened on touch devices
+  //    (theme.css), where pointer tilt is inert anyway.
+  //  - the category covers are re-encoded without the XMP/C2PA
+  //    metadata chunks, so the bytes carry nothing unusual for
+  //    WebKit's decoder and the new content hashes bust any stale
+  //    service-worker/HTTP cache of the old files.)
   const [imgFailed, setImgFailed] = useState(false);
-  const [imgLoaded, setImgLoaded] = useState(false);
-  // Cached images can already be complete before React attaches
-  // onLoad: pick that up from the element itself (stable ref, so it
-  // does not detach/re-attach on every render).
-  const coverRef = useCallback((el: HTMLImageElement | null) => {
-    if (el && el.complete && el.naturalWidth > 0) setImgLoaded(true);
-  }, []);
   const imgSrc = profile.bannerUrl || categoryImage(profile.category);
-  const showCover = imgLoaded && !imgFailed;
   return (
     <Tilt className="h-full" innerClassName="h-full rounded-[26px]">
     <button
@@ -1347,20 +1354,26 @@ export function ProCard({
         style={{ viewTransitionName: `kyva-pro-${profile.id}` } as CSSProperties}
       >
         {/* Full-zone monogram: always mounted underneath, so the zone
-            is a branded tile from first paint — never bare gradient —
-            until the photo has decoded and fades in over it. */}
+            is a branded tile from first paint — never a bare photo
+            box — until the photo has decoded and paints over it. The
+            <img> below has NO opacity gate: an image that has not
+            decoded yet is transparent on its own, and gating on
+            onLoad is what let a WebKit compositing fault strand an
+            opaque box over this monogram. On error the <img> unmounts
+            entirely, so a broken cover can never be a black box. */}
         <span className="absolute inset-0 grid place-items-center" aria-hidden="true">
           <Avatar name={name} size={72} />
         </span>
-        <img
-          src={imgSrc}
-          alt={`${t("common.workScene")} ${profile.category}`}
-          className={`absolute inset-0 h-full w-full object-cover transition duration-700 ease-out group-hover:scale-[1.06] ${showCover ? "opacity-100" : "opacity-0"}`}
-          loading="lazy"
-          onLoad={() => setImgLoaded(true)}
-          onError={() => setImgFailed(true)}
-          ref={coverRef}
-        />
+        {!imgFailed && (
+          <img
+            src={imgSrc}
+            alt={`${t("common.workScene")} ${profile.category}`}
+            className="absolute inset-0 h-full w-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.06]"
+            loading="lazy"
+            decoding="async"
+            onError={() => setImgFailed(true)}
+          />
+        )}
         <span className="absolute inset-0 bg-gradient-to-t from-[#101820]/45 via-transparent to-transparent" aria-hidden="true" />
         <span className="glass-chip absolute left-3 top-3 inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-extrabold">
           {profile.category}
