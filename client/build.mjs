@@ -9,6 +9,7 @@ import { copyFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildClient } from "@hatch/space-sdk/build";
+import { makePublicAssetUrlsAbsolute } from "./public-asset-urls.mjs";
 
 await buildClient();
 
@@ -48,4 +49,23 @@ for (const name of [
 if (process.env.KYVA_PUBLIC_DEPLOY === "1") {
   const src = join(here, "..", "public", "sw.js");
   if (existsSync(src)) copyFileSync(src, join(here, "dist", "sw.js"));
+}
+
+// Deep-link fix, public deployment ONLY (vercel.json sets
+// KYVA_PUBLIC_DEPLOY=1): Bun emits asset URLs relative to the document
+// (`./assets/index-<hash>.js`, `"./assets/cat-*.webp"` inside the JS
+// bundle, `register("sw.js")`). Inside the Muse artifact shell that is
+// required — the app lives under `/spaces/v2/<slug>/`. On Vercel the SPA
+// rewrite serves the same `index.html` from the site root for every deep
+// path, and on any path with a trailing slash or a second segment
+// (`/explorar/`, `/contests/abc`) those relative URLs resolve UNDER the
+// path, the rewrite answers with HTML, and the browser refuses the
+// module script — blank page, app never boots. Root-absolute URLs
+// (`/assets/...`) resolve from `/` no matter which path served the
+// document. See `client/public-asset-urls.mjs` for the full root cause.
+if (process.env.KYVA_PUBLIC_DEPLOY === "1") {
+  const report = makePublicAssetUrlsAbsolute(join(here, "dist"));
+  for (const { file, replacements } of report) {
+    console.log(`public-asset-urls: ${file}: ${replacements} relative URL(s) -> root-absolute`);
+  }
 }
