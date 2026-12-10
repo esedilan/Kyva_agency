@@ -2,7 +2,7 @@
 // One account, dual role: every user can act as client and as professional.
 // A user may own one professional profile; everything else hangs off users.
 
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 const ts = (name: string) =>
   integer(name, { mode: "timestamp_ms" })
@@ -548,6 +548,16 @@ export const payments = sqliteTable("payments", {
   // difference out of its own side, so the professional's 95% net and
   // the agreed price never shrink. 0 on every non-referral payment.
   referralDiscountMxn: integer("referral_discount_mxn").notNull().default(0),
+  // IVA (16%, migración 0046): `amount` is ALWAYS the total the payer
+  // paid. For a service contract the agreed price is the BASE and the
+  // IVA is added on top (total = base × 1.16); for a membership the
+  // shown price is the FINAL price with IVA included (base =
+  // total / 1.16). base + iva = amount, always. REAL (not integer)
+  // because the split of a final price can carry centavos
+  // ($75 → base $64.66 + IVA $10.34). Old rows (pre-0046) keep 0/0
+  // and readers fall back to `amount` as the base.
+  baseMxn: real("base_mxn").notNull().default(0),
+  ivaMxn: real("iva_mxn").notNull().default(0),
   createdAt: ts("created_at"),
 });
 
@@ -579,6 +589,13 @@ export const payouts = sqliteTable("payouts", {
   grossMxn: integer("gross_mxn").notNull(), // full contract amount paid
   commissionMxn: integer("commission_mxn").notNull().default(0), // KYVA 5%
   netMxn: integer("net_mxn").notNull().default(0), // professional 95% — the guaranteed amount
+  // IVA (16%, migración 0046): the settlement itself is always on the
+  // BASE (grossMxn = base, net = 95% of base). ivaMxn is the tax
+  // charged on top of that base, held in KYVA ESCROW with the total
+  // and recorded here so the tax ledger never has to re-derive it.
+  // baseMxn mirrors grossMxn for readers that only look at payouts.
+  baseMxn: real("base_mxn").notNull().default(0),
+  ivaMxn: real("iva_mxn").notNull().default(0),
   // `held` is the KYVA ESCROW state: the obligation exists and is
   // folio-bearing from payment, but it only becomes `guaranteed`
   // (payable) when the client approves the delivery or the 48 h
@@ -612,6 +629,13 @@ export const subscriptions = sqliteTable("subscriptions", {
     .notNull()
     .default("active"),
   priceMxn: integer("price_mxn").notNull().default(50),
+  // IVA (16%, migración 0046): priceMxn is the FINAL monthly price
+  // with IVA included ($75 / $120). baseMxn + ivaMxn = priceMxn; only
+  // the base goes to KYVA as revenue, the IVA is tax for the SAT.
+  // Existing rows (e.g. a $50 test membership) keep 0/0 and are NOT
+  // repriced: new prices apply to new purchases only.
+  baseMxn: real("base_mxn").notNull().default(0),
+  ivaMxn: real("iva_mxn").notNull().default(0),
   startedAt: ts("started_at"),
   currentPeriodEnd: integer("current_period_end", {
     mode: "timestamp_ms",
@@ -714,6 +738,13 @@ export const walletDeposits = sqliteTable("wallet_deposits", {
   grossMxn: integer("gross_mxn").notNull(), // amount the client deposits
   feeMxn: integer("fee_mxn").notNull().default(0), // 2% of gross, to KYVA
   netMxn: integer("net_mxn").notNull().default(0), // credited to the wallet
+  // IVA (16%, migración 0046) on the deposit fee: feeIvaMxn is 16% of
+  // feeMxn and totalFeeMxn = feeMxn + feeIvaMxn is what is actually
+  // discounted (netMxn = grossMxn − totalFeeMxn). REAL because the
+  // split can carry centavos ($1,000 → fee $20 + IVA $3.20 = $23.20
+  // discounted, $976.80 credited).
+  feeIvaMxn: real("fee_iva_mxn").notNull().default(0),
+  totalFeeMxn: real("total_fee_mxn").notNull().default(0),
   method: text("method", { enum: ["card", "spei", "mercadopago", "oxxo"] })
     .notNull()
     .default("card"),
@@ -891,6 +922,12 @@ export const supportEntries = sqliteTable("support_entries", {
   // MXN: the tier's monthly price for sponsorships, the donated amount
   // for donations, 0 for collaborations.
   amountMxn: integer("amount_mxn").notNull().default(0),
+  // IVA (16%, migración 0046) for sponsorships: amountMxn is the BASE
+  // and the IVA is added on top (totalMxn = base × 1.16). Donations
+  // are voluntary, not a sale, so they carry NO IVA (ivaMxn = 0 and
+  // totalMxn = amountMxn).
+  ivaMxn: real("iva_mxn").notNull().default(0),
+  totalMxn: real("total_mxn").notNull().default(0),
   message: text("message").notNull().default(""),
   // Donations only: may KYVA show this donor's name on the public wall?
   donorPublic: integer("donor_public", { mode: "boolean" })
@@ -1445,6 +1482,11 @@ export const invoices = sqliteTable("invoices", {
   totalMxn: integer("total_mxn").notNull().default(0),
   commissionMxn: integer("commission_mxn").notNull().default(0),
   proNetMxn: integer("pro_net_mxn").notNull().default(0),
+  // IVA (16%, migración 0046) of the same payment: baseMxn + ivaMxn
+  // = totalMxn. The CFDI desglose shows base / IVA / total so the
+  // client's accountant never has to re-derive the tax.
+  baseMxn: real("base_mxn").notNull().default(0),
+  ivaMxn: real("iva_mxn").notNull().default(0),
   // Test folio (KYVA-CFDI-…) in test mode; the SAT UUID replaces it
   // when a PAC stamps the real CFDI.
   folio: text("folio").notNull().default(""),

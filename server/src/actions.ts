@@ -775,6 +775,51 @@ function splitServicePayment(amount: number): { commission: number; proNet: numb
 // 2% deposit fee for KYVA and the net lands in the wallet balance.
 const WALLET_DEPOSIT_FEE_RATE = 0.02;
 
+// ---------- IVA (16%) — regla del dueño ----------
+// A todo lo que se cobra se le agrega el 16% de IVA. Dos sentidos,
+// nunca mezclados:
+//   * Precio FINAL con IVA incluido (membresías): el precio mostrado
+//     ES el total. base = total / 1.16, iva = total − base.
+//     $75 → base $64.66 + IVA $10.34 · $120 → base $103.45 + IVA $16.55.
+//     Solo la base es ingreso de KYVA; el IVA es impuesto (SAT).
+//   * Precio BASE + IVA encima (contratos, patrocinios, cargo de
+//     wallet): el precio acordado es la base y el total es base × 1.16.
+//     Contrato $1,500 → total $1,740 (IVA $240). El reparto 95/5 se
+//     calcula SIEMPRE sobre la base, sin IVA; el escrow retiene el
+//     total completo y el IVA queda registrado aparte como pasivo de
+//     impuestos. Las donaciones voluntarias NO llevan IVA (no son venta).
+// Los montos se redondean a centavos (round2): el desglose de un
+// precio final puede llevar centavos, por eso las columnas nuevas de
+// IVA son REAL (migración 0046). base + iva = total, siempre.
+const IVA_RATE = 0.16;
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+/** Split a FINAL price (IVA included) into base + IVA. */
+function splitIvaIncluded(total: number): { base: number; iva: number } {
+  const base = round2(total / (1 + IVA_RATE));
+  return { base, iva: round2(total - base) };
+}
+/** Add IVA on top of a base price. */
+function addIva(base: number): { base: number; iva: number; total: number } {
+  const iva = round2(base * IVA_RATE);
+  return { base, iva, total: round2(base + iva) };
+}
+/** Wallet deposit breakdown: 2% fee + 16% IVA on that fee. */
+function walletDepositBreakdown(gross: number): { fee: number; feeIva: number; totalFee: number; net: number } {
+  const fee = Math.round(gross * WALLET_DEPOSIT_FEE_RATE);
+  const feeIva = round2(fee * IVA_RATE);
+  const totalFee = round2(fee + feeIva);
+  return { fee, feeIva, totalFee, net: round2(gross - totalFee) };
+}
+/** Base of a stored payment row (pre-0046 rows keep 0/0 and their
+ *  `amount` already was the base, without IVA). */
+function paymentBase(p: { amount: number; baseMxn?: number | null }): number {
+  return p.baseMxn != null && p.baseMxn > 0 ? p.baseMxn : p.amount;
+}
+/** IVA of a stored payment row (0 on pre-0046 rows, which had none). */
+function paymentIva(p: { ivaMxn?: number | null }): number {
+  return p.ivaMxn ?? 0;
+}
+
 // ---------- KYVA ESCROW + referrals + shared settlement ----------
 // One settlement path for every contract charge (checkout, recurring
 // plans): the payment row, the professional's settlement row and the
@@ -839,7 +884,7 @@ async function settleContractPayment(
   payerId: number,
   method: PayMethod,
   ctx?: Ctx | null,
-): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutId: number; payoutReference: string; mode: "immediate" | "escrow"; discountApplied: number }> {
+): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutId: number; payoutReference: string; mode: "immediate" | "escrow"; discountApplied: number; ivaMxn: number; totalMxn: number; baseMxn: number }> {
   // THE settlement funnel: every contract charge (KYVA PAY card,
   // Mercado Pago confirmation, SPEI/OXXO admin approval, recurring
   // charges) flows through here. A suspended professional is never
@@ -870,7 +915,13 @@ async function settleContractPayment(
   }
   const immediate = await isImmediateTrack(db, contract.clientId, contract.professionalId);
   const mode: "immediate" | "escrow" = immediate ? "immediate" : "escrow";
+  // IVA (migración 0046): the agreed price is the BASE. The client
+  // pays base × 1.16 (total), the 95/5 split is computed on the base
+  // only, and the IVA is recorded apart as a tax liability — never as
+  // income for KYVA or the professional. The escrow holds the total.
   const { commission, proNet } = splitServicePayment(contract.amount);
+  const iva = addIva(contract.amount);
+  const ivaNote = ` Precio base ${moneyFmt(contract.amount)} + IVA 16% ${moneyFmt(iva.iva)} = total cobrado ${moneyFmt(iva.total)}.`;
   // Referral discount: an invited user who has not spent it yet gets
   // REFERRAL_DISCOUNT_MXN off this first hire. KYVA funds the discount:
   // the payment row records the full agreed amount and the discount
@@ -890,12 +941,14 @@ async function settleContractPayment(
       counterpartyId: contract.professionalId,
       kind: "service",
       contractId: contract.id,
-      amount: contract.amount,
+      amount: iva.total,
       method,
       status: "confirmed_test",
       reference,
       commissionMxn: commission,
       proNetMxn: proNet,
+      baseMxn: contract.amount,
+      ivaMxn: iva.iva,
       referralDiscountMxn: discountApplied,
     })
     .returning({ id: schema.payments.id });
@@ -912,6 +965,8 @@ async function settleContractPayment(
       grossMxn: contract.amount,
       commissionMxn: commission,
       netMxn: proNet,
+      baseMxn: contract.amount,
+      ivaMxn: iva.iva,
       status: mode === "immediate" ? "guaranteed" : "held",
       reference: payoutReference,
     })
@@ -926,13 +981,13 @@ async function settleContractPayment(
     })
     .where(eq(schema.contracts.id, contract.id));
   if (mode === "immediate") {
-    await notifyUser(ctx, db, contract.professionalId, "payment", `Pago confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Puedes verla en KYVA WALLET.`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Puedes verla en KYVA WALLET.` });
-    await notifyUser(ctx, db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}` });
+    await notifyUser(ctx, db, contract.professionalId, "payment", `Pago confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote} Puedes verla en KYVA WALLET.`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote} Puedes verla en KYVA WALLET.` });
+    await notifyUser(ctx, db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}` });
   } else {
-    await notifyUser(ctx, db, contract.professionalId, "payment", `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.` });
-    await notifyUser(ctx, db, payerId, "payment", `Pago protegido registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido registrado (entorno de pruebas): ${moneyFmt(contract.amount)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}` });
+    await notifyUser(ctx, db, contract.professionalId, "payment", `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote}` });
+    await notifyUser(ctx, db, payerId, "payment", `Pago protegido registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}` });
   }
-  return { paymentId: pay!.id, reference, commission, proNet, payoutId: payout!.id, payoutReference, mode, discountApplied };
+  return { paymentId: pay!.id, reference, commission, proNet, payoutId: payout!.id, payoutReference, mode, discountApplied, ivaMxn: iva.iva, totalMxn: iva.total, baseMxn: contract.amount };
 }
 
 /** Releases a held escrow settlement to the professional (idempotent). */
@@ -961,7 +1016,7 @@ async function releaseEscrow(db: Db, contract: ContractRow, auto: boolean, ctx?:
     .update(schema.contracts)
     .set({ escrowStatus: auto ? "auto_released" : "released", updatedAt: new Date() })
     .where(and(eq(schema.contracts.id, contract.id), eq(schema.contracts.escrowStatus, "held")));
-  const net = pay.proNetMxn > 0 ? pay.proNetMxn : splitServicePayment(pay.amount).proNet;
+  const net = pay.proNetMxn > 0 ? pay.proNetMxn : splitServicePayment(paymentBase(pay)).proNet;
   await notifyUser(ctx, db, contract.professionalId, "payment", auto
     ? `KYVA ESCROW liberó tu liquidación de “${contract.title}”: pasaron 48 horas desde la entrega sin respuesta del cliente, así que tu neto de ${moneyFmt(net)} (95%) quedó GARANTIZADO a tu nombre.`
     : `El cliente aprobó la entrega de “${contract.title}”: tu liquidación retenida de ${moneyFmt(net)} (95%) quedó GARANTIZADA a tu nombre en KYVA WALLET.`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: auto
@@ -1463,7 +1518,8 @@ async function openRefundRequest(
 // ---------- KYVA AI MATCH: platform Q&A + contact routing ----------
 // The AI answers platform questions from what KYVA really is — never
 // invented. Every answer is written from the same constants the money
-// flows use (5% commission, $50 memberships, 2% wallet fee, $100
+// flows use (5% commission, $75/$120 memberships with IVA included,
+// 2% wallet fee + IVA on the fee, $100
 // cancel fee, 48 h escrow, referral amounts, sponsor tiers), so the
 // answer can never drift from the rules. When the user needs a human
 // (contact intent, or a question no entry covers), the AI says so and
@@ -1480,11 +1536,11 @@ return [
     match: ["comision", "comisiones", "cuanto cobra kyva", "que cobra kyva", "cuanto cuesta kyva", "costo de kyva", "commission", "how much does kyva charge", "kyva fee", "kyva fees", "what does kyva charge"],
     es: {
       title: "Lo que cobra KYVA",
-      body: `KYVA cobra ${pct}% de cada contrato que se completa: el profesional recibe el 95% y KYVA se queda el 5%. Las membresías ($50 MXN al mes) son íntegras para KYVA y los depósitos a KYVA WALLET llevan un cargo del ${depPct}%. No se cobra por publicar, por propuesta ni por contacto: solo se gana cuando el trabajo se completa.`,
+      body: `KYVA cobra ${pct}% de cada contrato que se completa, calculado sobre el precio sin IVA: el profesional recibe el 95% y KYVA se queda el 5%. Al precio se le suma el IVA del 16% al cobrar. Las membresías ($75 MXN al mes por rol, $120 para empresas, precio final con IVA incluido) son íntegras para KYVA sobre su base, sin IVA, y los depósitos a KYVA WALLET llevan un cargo del ${depPct}% más IVA sobre ese cargo. No se cobra por publicar, por propuesta ni por contacto: solo se gana cuando el trabajo se completa.`,
     },
     en: {
       title: "What KYVA charges",
-      body: `KYVA charges ${pct}% of every completed contract: the professional receives 95% and KYVA keeps 5%. Memberships ($50 MXN a month) go entirely to KYVA, and KYVA WALLET deposits carry a ${depPct}% fee. There is no charge for posting, proposing or contacting: KYVA only earns when the work is completed.`,
+      body: `KYVA charges ${pct}% of every completed contract, calculated on the price without VAT: the professional receives 95% and KYVA keeps 5%. 16% VAT is added on top of the price when charging. Memberships ($75 MXN a month per role, $120 for companies, final price with VAT included) go entirely to KYVA on their base, without VAT, and KYVA WALLET deposits carry a ${depPct}% fee plus VAT on that fee. There is no charge for posting, proposing or contacting: KYVA only earns when the work is completed.`,
     },
     links: ["help"],
   },
@@ -1557,12 +1613,12 @@ return [
     topic: "memberships",
     match: ["membresia", "membresias", "membership", "suscripcion", "suscripciones", "plan", "kyva client", "kyva professional"],
     es: {
-      title: "Membresías KYVA: $50 al mes",
-      body: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $50 MXN al mes cada una y se pagan completas a KYVA. Activan el plan elegido por 30 días y se cancelan cuando quieras, sin penalización: el mes ya pagado se mantiene hasta su fin.",
+      title: "Membresías KYVA: $75 al mes (IVA incluido)",
+      body: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $75 MXN al mes cada una, precio final con IVA incluido (base $64.66 + IVA $10.34), y KYVA BUSINESS $120 MXN al mes (base $103.45 + IVA $16.55). La base se paga completa a KYVA y el IVA es impuesto. Activan el plan elegido por 30 días y se cancelan cuando quieras, sin penalización: el mes ya pagado se mantiene hasta su fin.",
     },
     en: {
-      title: "KYVA memberships: $50 a month",
-      body: "KYVA CLIENT and KYVA PROFESSIONAL cost $50 MXN a month each and go entirely to KYVA. They activate the chosen plan for 30 days and can be cancelled anytime, with no penalty: the paid month runs until its end.",
+      title: "KYVA memberships: $75 a month (VAT included)",
+      body: "KYVA CLIENT and KYVA PROFESSIONAL cost $75 MXN a month each, final price with VAT included (base $64.66 + VAT $10.34), and KYVA BUSINESS $120 MXN a month (base $103.45 + VAT $16.55). The base goes entirely to KYVA and the VAT is tax. They activate the chosen plan for 30 days and can be cancelled anytime, with no penalty: the paid month runs until its end.",
     },
     links: ["help"],
   },
@@ -1662,11 +1718,11 @@ return [
     match: ["patrocinio", "patrocinar", "donacion", "donar", "sponsor", "donate", "donation", "apoyar a kyva"],
     es: {
       title: "Patrocinios y donaciones",
-      body: `KYVA tiene tres niveles de patrocinio: Aliado $${SPONSOR_TIERS.aliado?.toLocaleString("es-MX")} MXN/mes, Impulsor $${SPONSOR_TIERS.impulsor?.toLocaleString("es-MX")} MXN/mes y Principal $${SPONSOR_TIERS.principal?.toLocaleString("es-MX")} MXN/mes. Un patrocinio nunca compra ranking, reseñas ni verificación. Las donaciones son voluntarias y se muestran en el muro con tu permiso.`,
+      body: `KYVA tiene tres niveles de patrocinio, con IVA del 16% encima del precio base: Aliado $${addIva(SPONSOR_TIERS.aliado ?? 0).total.toLocaleString("es-MX")} MXN/mes (base $${(SPONSOR_TIERS.aliado ?? 0).toLocaleString("es-MX")} + IVA $${addIva(SPONSOR_TIERS.aliado ?? 0).iva.toLocaleString("es-MX")}), Impulsor $${addIva(SPONSOR_TIERS.impulsor ?? 0).total.toLocaleString("es-MX")} MXN/mes y Principal $${addIva(SPONSOR_TIERS.principal ?? 0).total.toLocaleString("es-MX")} MXN/mes. Un patrocinio nunca compra ranking, reseñas ni verificación. Las donaciones son voluntarias, no llevan IVA y se muestran en el muro con tu permiso.`,
     },
     en: {
       title: "Sponsorships and donations",
-      body: `KYVA has three sponsorship tiers: Aliado $${SPONSOR_TIERS.aliado?.toLocaleString("en-US")} MXN/month, Impulsor $${SPONSOR_TIERS.impulsor?.toLocaleString("en-US")} MXN/month and Principal $${SPONSOR_TIERS.principal?.toLocaleString("en-US")} MXN/month. A sponsorship never buys ranking, reviews or verification. Donations are voluntary and shown on the wall with your permission.`,
+      body: `KYVA has three sponsorship tiers, with 16% VAT on top of the base price: Aliado $${addIva(SPONSOR_TIERS.aliado ?? 0).total.toLocaleString("en-US")} MXN/month (base $${(SPONSOR_TIERS.aliado ?? 0).toLocaleString("en-US")} + VAT $${addIva(SPONSOR_TIERS.aliado ?? 0).iva.toLocaleString("en-US")}), Impulsor $${addIva(SPONSOR_TIERS.impulsor ?? 0).total.toLocaleString("en-US")} MXN/month and Principal $${addIva(SPONSOR_TIERS.principal ?? 0).total.toLocaleString("en-US")} MXN/month. A sponsorship never buys ranking, reviews or verification. Donations are voluntary, carry no VAT and are shown on the wall with your permission.`,
     },
     links: ["contact", "help"],
   },
@@ -3715,12 +3771,13 @@ function chatLockedError(conv: ConvRow, senderId: number, access: ChatAccess): E
     );
   }
   if (access.reason === "plan_required") {
-    // The plan the sender actually needs (KYVA BUSINESS is $99,
-    // the role plans $50) — named in the error, never a bare price.
-    const price = access.needsPlan === "KYVA BUSINESS" ? 99 : 50;
+    // The plan the sender actually needs (KYVA BUSINESS is $120,
+    // the role plans $75, final prices with IVA included) — named in
+    // the error, never a bare price.
+    const price = access.needsPlan === "KYVA BUSINESS" ? 120 : 75;
     return new Error(`La mensajería privada requiere tu membresía activa. Activa ${access.needsPlan} en Planes por $${price} MXN/mes.`);
   }
-  return new Error("La mensajería privada requiere tu membresía activa. Actívala en Planes por $50 MXN/mes.");
+  return new Error("La mensajería privada requiere tu membresía activa. Actívala en Planes por $75 MXN/mes (precio final con IVA incluido).");
 }
 
 /**
@@ -3883,15 +3940,24 @@ async function activeSub(db: Db, userId: number, plan: "client" | "professional"
   return rows.find((r) => r.currentPeriodEnd.getTime() > now) ?? null;
 }
 
-// KYVA BUSINESS (company plan): one $99 MXN/month membership that
+// KYVA BUSINESS (company plan): one $120 MXN/month membership that
 // unlocks BOTH sides — the company requests and offers with a single
-// plan instead of buying the two $50 role memberships ($100/month).
+// plan instead of buying the two $75 role memberships ($150/month).
+// Prices are FINAL with 16% IVA included (migración 0046):
+// $75 → base $64.66 + IVA $10.34 · $120 → base $103.45 + IVA $16.55.
+// Only the base is KYVA revenue; the IVA goes to taxes (SAT).
 // The 95/5 commission is untouched: it lives in the single
 // commissionRate constant and splitServicePayment, with no branch by
 // account type anywhere.
 type PlanKey = "client" | "professional" | "company";
 function priceForPlan(plan: PlanKey): number {
-  return plan === "company" ? 99 : 50;
+  return plan === "company" ? 120 : 75;
+}
+/** Final-price breakdown of a membership (total with IVA included). */
+function planPriceBreakdown(plan: PlanKey): { total: number; base: number; iva: number } {
+  const total = priceForPlan(plan);
+  const { base, iva } = splitIvaIncluded(total);
+  return { total, base, iva };
 }
 function planDisplayName(plan: PlanKey): string {
   return plan === "client" ? "KYVA CLIENT" : plan === "professional" ? "KYVA PROFESSIONAL" : "KYVA BUSINESS";
@@ -5203,16 +5269,25 @@ const subscriptionShape = z.object({
   plan: z.string(),
   status: z.string(),
   priceMxn: z.number(),
+  baseMxn: z.number(),
+  ivaMxn: z.number(),
   startedAt: z.string(),
   currentPeriodEnd: z.string(),
 });
 
 function toSub(s: typeof schema.subscriptions.$inferSelect) {
+  // Old rows (pre-0046) carry 0/0: derive the breakdown from the stored
+  // final price so the UI never shows a $0 base.
+  const bd = s.baseMxn > 0 || s.ivaMxn > 0
+    ? { base: s.baseMxn, iva: s.ivaMxn }
+    : splitIvaIncluded(s.priceMxn);
   return {
     id: s.id,
     plan: s.plan,
     status: s.status,
     priceMxn: s.priceMxn,
+    baseMxn: bd.base,
+    ivaMxn: bd.iva,
     startedAt: s.startedAt.toISOString(),
     currentPeriodEnd: s.currentPeriodEnd.toISOString(),
   };
@@ -5375,7 +5450,9 @@ async function expireMpPayments(db: Db): Promise<void> {
 
 /** Membership activation shared by the Mercado Pago rail (mirrors `subscribe`). */
 async function activateSubscriptionMp(db: Db, userId: number, plan: PlanKey, method: PayMethod, reference: string, ctx?: Ctx | null) {
-  const price = priceForPlan(plan);
+  // IVA (migración 0046): the price is FINAL with IVA included; only
+  // the base is KYVA revenue (recorded as the commission), the IVA is tax.
+  const { total: price, base, iva } = planPriceBreakdown(plan);
   await db.insert(schema.payments).values({
     userId,
     kind: "subscription",
@@ -5384,8 +5461,10 @@ async function activateSubscriptionMp(db: Db, userId: number, plan: PlanKey, met
     method,
     status: "confirmed_test",
     reference,
-    commissionMxn: price,
+    commissionMxn: base,
     proNetMxn: 0,
+    baseMxn: base,
+    ivaMxn: iva,
   });
   const now = new Date();
   const end = new Date(now.getTime() + 30 * 864e5);
@@ -5397,23 +5476,23 @@ async function activateSubscriptionMp(db: Db, userId: number, plan: PlanKey, met
   if (cancelled[0]) {
     await db
       .update(schema.subscriptions)
-      .set({ status: "active", startedAt: now, currentPeriodEnd: end })
+      .set({ status: "active", startedAt: now, currentPeriodEnd: end, priceMxn: price, baseMxn: base, ivaMxn: iva })
       .where(eq(schema.subscriptions.id, cancelled[0].id));
   } else {
     await db
       .insert(schema.subscriptions)
-      .values({ userId, plan, status: "active", priceMxn: price, startedAt: now, currentPeriodEnd: end });
+      .values({ userId, plan, status: "active", priceMxn: price, baseMxn: base, ivaMxn: iva, startedAt: now, currentPeriodEnd: end });
   }
-  await notifyUser(ctx, db, userId, "subscription", `Tu membresía ${planDisplayName(plan)} pagada con Mercado Pago está activa hasta el ${end.toLocaleDateString("es-MX")}.`, "membership", { kind: "subscription", subject: "Tu membresía KYVA", bodyText: `Tu membresía ${planDisplayName(plan)} pagada con Mercado Pago está activa hasta el ${end.toLocaleDateString("es-MX")}.` });
+  await notifyUser(ctx, db, userId, "subscription", `Tu membresía ${planDisplayName(plan)} pagada con Mercado Pago está activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).`, "membership", { kind: "subscription", subject: "Tu membresía KYVA", bodyText: `Tu membresía ${planDisplayName(plan)} pagada con Mercado Pago está activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).` });
 }
 
 /** Wallet deposit effect shared by the Mercado Pago rail (2% fee, mirrors `depositWallet`). */
 async function applyWalletDepositMp(db: Db, userId: number, gross: number, method: PayMethod, reference: string, ctx?: Ctx | null): Promise<void> {
-  const feeMxn = Math.round(gross * WALLET_DEPOSIT_FEE_RATE);
-  const netMxn = gross - feeMxn;
-  await db.insert(schema.walletDeposits).values({ userId, grossMxn: gross, feeMxn, netMxn, method, reference });
-  await creditWallet(db, userId, netMxn);
-  await notifyUser(ctx, db, userId, "payment", `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${reference}.` });
+  // IVA (migración 0046): 16% IVA on the 2% deposit fee.
+  const bd = walletDepositBreakdown(gross);
+  await db.insert(schema.walletDeposits).values({ userId, grossMxn: gross, feeMxn: bd.fee, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn: bd.net, method, reference });
+  await creditWallet(db, userId, bd.net);
+  await notifyUser(ctx, db, userId, "payment", `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${reference}.` });
 }
 
 /**
@@ -5509,7 +5588,7 @@ async function hasPendingVerification(db: Db, userId: number, kind: PaymentVerif
 }
 
 /** Settles an APPROVED weekly log: payment row + guaranteed 95/5 settlement + log marked paid. Shared by the card path and the SPEI verification approval. */
-async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number, method: PayMethod, ctx?: Ctx | null): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutReference: string }> {
+async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number, method: PayMethod, ctx?: Ctx | null): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutReference: string; ivaMxn: number; totalMxn: number; baseMxn: number }> {
   const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, log.contractId)).limit(1))[0];
   if (!c) throw new Error("Contratación no encontrada.");
   if (await isSuspended(db, c.professionalId)) {
@@ -5527,6 +5606,9 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
     throw new Error("Este registro semanal ya no está aprobado y listo para pagar: pudo pagarse por otro canal o devolverse al profesional.");
   }
   const { commission, proNet } = splitServicePayment(log.totalAmountMxn);
+  // IVA (migración 0046): the weekly log total is the BASE; the client
+  // pays base × 1.16 and the 95/5 split stays on the base.
+  const iva = addIva(log.totalAmountMxn);
   const reference = ref("KYVA-PAY");
   const [pay] = await db
     .insert(schema.payments)
@@ -5535,12 +5617,14 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
       counterpartyId: c.professionalId,
       kind: "service",
       contractId: c.id,
-      amount: log.totalAmountMxn,
+      amount: iva.total,
       method,
       status: "confirmed_test",
       reference,
       commissionMxn: commission,
       proNetMxn: proNet,
+      baseMxn: log.totalAmountMxn,
+      ivaMxn: iva.iva,
     })
     .returning({ id: schema.payments.id });
   const payoutReference = ref("KYVA-LIQ");
@@ -5551,6 +5635,8 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
     grossMxn: log.totalAmountMxn,
     commissionMxn: commission,
     netMxn: proNet,
+    baseMxn: log.totalAmountMxn,
+    ivaMxn: iva.iva,
     status: "guaranteed",
     reference: payoutReference,
   });
@@ -5562,9 +5648,9 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
   const paidLogs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
   const paidTotal = paidLogs.filter((l) => l.status === "paid").reduce((a, l) => a + l.totalAmountMxn, 0);
   await db.update(schema.contracts).set({ amount: paidTotal, updatedAt: now }).where(eq(schema.contracts.id, c.id));
-  await notifyUser(ctx, db, c.professionalId, "payment", `Semana pagada (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Semana pagada (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.` });
-  await notifyUser(ctx, db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}).`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago registrado (entorno de pruebas): ${moneyFmt(log.totalAmountMxn)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}).` });
-  return { paymentId: pay!.id, reference, commission, proNet, payoutReference };
+  await notifyUser(ctx, db, c.professionalId, "payment", `Semana pagada (entorno de pruebas): ${moneyFmt(iva.total)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Semana pagada (entorno de pruebas): ${moneyFmt(iva.total)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.` });
+  await notifyUser(ctx, db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.` });
+  return { paymentId: pay!.id, reference, commission, proNet, payoutReference, ivaMxn: iva.iva, totalMxn: iva.total, baseMxn: log.totalAmountMxn };
 }
 
 /**
@@ -5604,19 +5690,21 @@ async function applyPaymentVerification(db: Db, v: PaymentVerificationRow, ctx?:
     return;
   }
   if (v.kind === "wallet_deposit") {
-    const feeMxn = Math.round(v.amountMxn * WALLET_DEPOSIT_FEE_RATE);
-    const netMxn = v.amountMxn - feeMxn;
-    await db.insert(schema.walletDeposits).values({ userId: v.userId, grossMxn: v.amountMxn, feeMxn, netMxn, method: "spei", reference: v.reference });
-    await creditWallet(db, v.userId, netMxn);
-    await notifyUser(ctx, db, v.userId, "payment", `Depósito SPEI verificado y acreditado a tu KYVA WALLET: ${moneyFmt(v.amountMxn)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${v.reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito SPEI verificado y acreditado a tu KYVA WALLET: ${moneyFmt(v.amountMxn)}, cargo por depósito 2%: ${moneyFmt(feeMxn)}, acreditado: ${moneyFmt(netMxn)}. Comprobante ${v.reference}.` });
+    // IVA (migración 0046): 16% IVA on the 2% deposit fee.
+    const bd = walletDepositBreakdown(v.amountMxn);
+    await db.insert(schema.walletDeposits).values({ userId: v.userId, grossMxn: v.amountMxn, feeMxn: bd.fee, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn: bd.net, method: "spei", reference: v.reference });
+    await creditWallet(db, v.userId, bd.net);
+    await notifyUser(ctx, db, v.userId, "payment", `Depósito SPEI verificado y acreditado a tu KYVA WALLET: ${moneyFmt(v.amountMxn)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${v.reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito SPEI verificado y acreditado a tu KYVA WALLET: ${moneyFmt(v.amountMxn)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${v.reference}.` });
     return;
   }
   // Subscription paid by SPEI through KYVA PAY.
   const plan: PlanKey = v.plan === "professional" ? "professional" : v.plan === "company" ? "company" : "client";
-  const price = priceForPlan(plan);
+  // IVA (migración 0046): the price is FINAL with IVA included; only
+  // the base is KYVA revenue.
+  const { total: price, base, iva } = planPriceBreakdown(plan);
   const current = await activeSub(db, v.userId, plan);
   if (current) throw new Error("El usuario ya tiene esta membresía activa: el pago llegó después de otra activación. Revisa la devolución manualmente.");
-  await db.insert(schema.payments).values({ userId: v.userId, kind: "subscription", plan, amount: price, method: "spei", status: "confirmed_test", reference: v.reference, commissionMxn: price, proNetMxn: 0 });
+  await db.insert(schema.payments).values({ userId: v.userId, kind: "subscription", plan, amount: price, method: "spei", status: "confirmed_test", reference: v.reference, commissionMxn: base, proNetMxn: 0, baseMxn: base, ivaMxn: iva });
   const now = new Date();
   const end = new Date(now.getTime() + 30 * 864e5);
   const cancelled = await db
@@ -5625,11 +5713,11 @@ async function applyPaymentVerification(db: Db, v: PaymentVerificationRow, ctx?:
     .where(and(eq(schema.subscriptions.userId, v.userId), eq(schema.subscriptions.plan, plan), eq(schema.subscriptions.status, "cancelled")))
     .limit(1);
   if (cancelled[0]) {
-    await db.update(schema.subscriptions).set({ status: "active", startedAt: now, currentPeriodEnd: end }).where(eq(schema.subscriptions.id, cancelled[0].id));
+    await db.update(schema.subscriptions).set({ status: "active", startedAt: now, currentPeriodEnd: end, priceMxn: price, baseMxn: base, ivaMxn: iva }).where(eq(schema.subscriptions.id, cancelled[0].id));
   } else {
-    await db.insert(schema.subscriptions).values({ userId: v.userId, plan, status: "active", priceMxn: price, startedAt: now, currentPeriodEnd: end });
+    await db.insert(schema.subscriptions).values({ userId: v.userId, plan, status: "active", priceMxn: price, baseMxn: base, ivaMxn: iva, startedAt: now, currentPeriodEnd: end });
   }
-  await notifyUser(ctx, db, v.userId, "subscription", `Tu membresía ${planDisplayName(plan)} pagada por SPEI quedó activa hasta el ${end.toLocaleDateString("es-MX")}.`, "membership", { kind: "subscription", subject: "Tu membresía KYVA", bodyText: `Tu membresía ${planDisplayName(plan)} pagada por SPEI quedó activa hasta el ${end.toLocaleDateString("es-MX")}.` });
+  await notifyUser(ctx, db, v.userId, "subscription", `Tu membresía ${planDisplayName(plan)} pagada por SPEI quedó activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).`, "membership", { kind: "subscription", subject: "Tu membresía KYVA", bodyText: `Tu membresía ${planDisplayName(plan)} pagada por SPEI quedó activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).` });
 }
 
 // ---------- Fiscal data (CFDI) ----------
@@ -5722,6 +5810,8 @@ async function invoiceShape(db: Db, inv: InvoiceRow) {
     totalMxn: inv.totalMxn,
     commissionMxn: inv.commissionMxn,
     proNetMxn: inv.proNetMxn,
+    baseMxn: inv.baseMxn,
+    ivaMxn: inv.ivaMxn,
     folio: inv.folio,
     cancelReason: inv.cancelReason,
     requestedAt: inv.requestedAt.toISOString(),
@@ -9445,7 +9535,7 @@ export const Actions = {
         .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
         .optional(),
     }),
-    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutId: z.number(), payoutReference: z.string(), mode: z.string(), discountApplied: z.number(), pendingVerification: z.boolean(), verificationId: z.number() }),
+    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutId: z.number(), payoutReference: z.string(), mode: z.string(), discountApplied: z.number(), pendingVerification: z.boolean(), verificationId: z.number(), totalMxn: z.number(), baseMxn: z.number(), ivaMxn: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -9453,6 +9543,9 @@ export const Actions = {
       const rows = await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1);
       const c = rows[0];
       if (!c || c.clientId !== args.userId) throw new Error("Contratación no encontrada.");
+      // IVA (migración 0046): the agreed price is the base; the client
+      // pays base × 1.16 and the SPEI verification amount is the total.
+      const iva = addIva(c.amount);
       if (c.billingType === "hourly") throw new Error("Este contrato es POR HORA: se paga semana a semana, solo por el registro semanal que apruebes (acción Pagar registro semanal).");
       if (c.status !== "pending_payment") throw new Error("Esta contratación ya no está pendiente de pago.");
       await assertCounterpartyActive(db, c.professionalId);
@@ -9481,7 +9574,7 @@ export const Actions = {
             channel: "spei",
             kind: "contract",
             contractId: c.id,
-            amountMxn: c.amount,
+            amountMxn: iva.total,
             reference,
             payerName: args.payerName.trim(),
             transferKey: args.transferKey.trim(),
@@ -9489,13 +9582,13 @@ export const Actions = {
             status: "pendiente",
           })
           .returning({ id: schema.paymentVerifications.id });
-        await notifyUser(ctx, db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(c.amount)} por “${c.title}” (referencia ${reference}). Tu pago está EN VERIFICACIÓN: KYVA confirmará que el dinero llegó antes de liquidarlo al profesional. Te avisaremos en cuanto se apruebe.`, `contract:${args.contractId}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Recibimos tu comprobante SPEI de ${moneyFmt(c.amount)} por “${c.title}” (referencia ${reference}). Tu pago está EN VERIFICACIÓN: KYVA confirmará que el dinero llegó antes de liquidarlo al profesional. Te avisaremos en cuanto se apruebe.` });
+        await notifyUser(ctx, db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(iva.total)} por “${c.title}” (referencia ${reference}). Precio base ${moneyFmt(c.amount)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}. Tu pago está EN VERIFICACIÓN: KYVA confirmará que el dinero llegó antes de liquidarlo al profesional. Te avisaremos en cuanto se apruebe.`, `contract:${args.contractId}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Recibimos tu comprobante SPEI de ${moneyFmt(iva.total)} por “${c.title}” (referencia ${reference}). Precio base ${moneyFmt(c.amount)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}. Tu pago está EN VERIFICACIÓN: KYVA confirmará que el dinero llegó antes de liquidarlo al profesional. Te avisaremos en cuanto se apruebe.` });
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(c.amount)} de la contratación “${c.title}” (referencia ${reference}). Revisa el comprobante y la identidad del pagador en KYVA ADMIN → Verificación de pagos.`, "admin");
+          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(iva.total)} de la contratación “${c.title}” (base ${moneyFmt(c.amount)} + IVA ${moneyFmt(iva.iva)}, referencia ${reference}). Revisa el comprobante y la identidad del pagador en KYVA ADMIN → Verificación de pagos.`, "admin");
         }
         ctx.invalidateQueries();
-        return { paymentId: 0, reference, commission: 0, proNet: 0, payoutId: 0, payoutReference: "", mode: "verification", discountApplied: 0, pendingVerification: true, verificationId: v!.id };
+        return { paymentId: 0, reference, commission: 0, proNet: 0, payoutId: 0, payoutReference: "", mode: "verification", discountApplied: 0, pendingVerification: true, verificationId: v!.id, totalMxn: iva.total, baseMxn: c.amount, ivaMxn: iva.iva };
       }
       const settled = await settleContractPayment(db, c, args.userId, args.method, ctx);
       ctx.invalidateQueries();
@@ -9998,7 +10091,7 @@ export const Actions = {
         .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
         .optional(),
     }),
-    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutReference: z.string(), pendingVerification: z.boolean(), verificationId: z.number() }),
+    response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutReference: z.string(), pendingVerification: z.boolean(), verificationId: z.number(), totalMxn: z.number(), baseMxn: z.number(), ivaMxn: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const log = (await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.id, args.weeklyLogId)).limit(1))[0];
@@ -10028,7 +10121,9 @@ export const Actions = {
             kind: "contract",
             contractId: log.contractId,
             weeklyLogId: log.id,
-            amountMxn: log.totalAmountMxn,
+            // IVA (migración 0046): the weekly total is the base; the
+            // SPEI verification amount is the total with IVA.
+            amountMxn: addIva(log.totalAmountMxn).total,
             reference,
             payerName: args.payerName.trim(),
             transferKey: args.transferKey.trim(),
@@ -10036,13 +10131,13 @@ export const Actions = {
             status: "pendiente",
           })
           .returning({ id: schema.paymentVerifications.id });
-        await notifyUser(ctx, db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(log.totalAmountMxn)} por el registro semanal del ${log.weekStart} (referencia ${reference}). Está EN VERIFICACIÓN: la semana se marcará pagada en cuanto KYVA confirme que el dinero llegó.`, `contract:${log.contractId}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Recibimos tu comprobante SPEI de ${moneyFmt(log.totalAmountMxn)} por el registro semanal del ${log.weekStart} (referencia ${reference}). Está EN VERIFICACIÓN: la semana se marcará pagada en cuanto KYVA confirme que el dinero llegó.` });
+        await notifyUser(ctx, db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(addIva(log.totalAmountMxn).total)} por el registro semanal del ${log.weekStart} (referencia ${reference}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(addIva(log.totalAmountMxn).iva)} = total ${moneyFmt(addIva(log.totalAmountMxn).total)}. Está EN VERIFICACIÓN: la semana se marcará pagada en cuanto KYVA confirme que el dinero llegó.`, `contract:${log.contractId}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Recibimos tu comprobante SPEI de ${moneyFmt(addIva(log.totalAmountMxn).total)} por el registro semanal del ${log.weekStart} (referencia ${reference}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(addIva(log.totalAmountMxn).iva)} = total ${moneyFmt(addIva(log.totalAmountMxn).total)}. Está EN VERIFICACIÓN: la semana se marcará pagada en cuanto KYVA confirme que el dinero llegó.` });
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(log.totalAmountMxn)} de un registro semanal por hora (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`, "admin");
+          await notify(db, a.id, "payment", `Pago SPEI por verificar: ${moneyFmt(addIva(log.totalAmountMxn).total)} de un registro semanal por hora (base ${moneyFmt(log.totalAmountMxn)} + IVA ${moneyFmt(addIva(log.totalAmountMxn).iva)}, referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`, "admin");
         }
         ctx.invalidateQueries();
-        return { paymentId: 0, reference, commission: 0, proNet: 0, payoutReference: "", pendingVerification: true, verificationId: v!.id };
+        return { paymentId: 0, reference, commission: 0, proNet: 0, payoutReference: "", pendingVerification: true, verificationId: v!.id, totalMxn: addIva(log.totalAmountMxn).total, baseMxn: log.totalAmountMxn, ivaMxn: addIva(log.totalAmountMxn).iva };
       }
       const settled = await settleWeeklyLogPayment(db, log, args.userId, args.method, ctx);
       ctx.invalidateQueries();
@@ -10053,7 +10148,7 @@ export const Actions = {
   // ---------- subscriptions ----------
 
   subscribe: defineAction({
-    description: "Activates a KYVA membership through the KYVA PAY test checkout: KYVA CLIENT or KYVA PROFESSIONAL at $50 MXN/month, KYVA BUSINESS (company accounts only, both sides) at $99 MXN/month.",
+    description: "Activates a KYVA membership through the KYVA PAY test checkout: KYVA CLIENT or KYVA PROFESSIONAL at $75 MXN/month, KYVA BUSINESS (company accounts only, both sides) at $120 MXN/month. Prices are FINAL with 16% IVA included; only the base is KYVA revenue.",
     request: z.object({
       userId: z.number().int().positive(),
       plan: z.enum(["client", "professional", "company"]),
@@ -10067,18 +10162,21 @@ export const Actions = {
         .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
         .optional(),
     }),
-    response: z.object({ subscription: subscriptionShape.nullable(), reference: z.string(), pendingVerification: z.boolean(), verificationId: z.number() }),
+    response: z.object({ subscription: subscriptionShape.nullable(), reference: z.string(), pendingVerification: z.boolean(), verificationId: z.number(), totalMxn: z.number(), baseMxn: z.number(), ivaMxn: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
       // KYVA BUSINESS is for company accounts only: it unlocks both
-      // sides for $99, so a personal account must never buy it (it
+      // sides for $120, so a personal account must never buy it (it
       // would open both role gates for the price of one role plan).
       if (args.plan === "company") {
         const u = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
         if (!u || u.accountType !== "company") throw new Error("KYVA BUSINESS es solo para cuentas de empresa.");
       }
-      const price = priceForPlan(args.plan);
+      // IVA (migración 0046): the price is FINAL with IVA included.
+      // Only the base is KYVA revenue; the IVA is tax (SAT). Existing
+      // memberships are NOT repriced — new prices apply to new purchases.
+      const { total: price, base, iva } = planPriceBreakdown(args.plan);
       const current = await activeSub(db, args.userId, args.plan);
       if (current) throw new Error("Ya tienes esta membresía activa.");
       if (args.method === "spei") {
@@ -10109,17 +10207,18 @@ export const Actions = {
             status: "pendiente",
           })
           .returning({ id: schema.paymentVerifications.id });
-        await notifyUser(ctx, db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(price)} por tu membresía (referencia ${reference}). Está EN VERIFICACIÓN: se activará en cuanto KYVA confirme que el dinero llegó.`, "membership", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Recibimos tu comprobante SPEI de ${moneyFmt(price)} por tu membresía (referencia ${reference}). Está EN VERIFICACIÓN: se activará en cuanto KYVA confirme que el dinero llegó.` });
+        await notifyUser(ctx, db, args.userId, "payment", `Recibimos tu comprobante SPEI de ${moneyFmt(price)} por tu membresía (referencia ${reference}). Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}). Está EN VERIFICACIÓN: se activará en cuanto KYVA confirme que el dinero llegó.`, "membership", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Recibimos tu comprobante SPEI de ${moneyFmt(price)} por tu membresía (referencia ${reference}). Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}). Está EN VERIFICACIÓN: se activará en cuanto KYVA confirme que el dinero llegó.` });
         const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
         for (const a of admins) {
-          await notify(db, a.id, "payment", `Membresía SPEI por verificar: ${moneyFmt(price)} (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`, "admin");
+          await notify(db, a.id, "payment", `Membresía SPEI por verificar: ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA ${moneyFmt(iva)}, referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`, "admin");
         }
         ctx.invalidateQueries();
-        return { subscription: null, reference, pendingVerification: true, verificationId: v!.id };
+        return { subscription: null, reference, pendingVerification: true, verificationId: v!.id, totalMxn: price, baseMxn: base, ivaMxn: iva };
       }
       const reference = ref("KYVA-SUB");
-      // Subscriptions go 100% to KYVA (no professional split): the full
-      // amount is recorded as platform revenue on the payment row.
+      // Subscriptions go 100% to KYVA on the BASE (no professional
+      // split): the base is recorded as platform revenue on the payment
+      // row and the IVA apart, as tax — never as KYVA income.
       await db.insert(schema.payments).values({
         userId: args.userId,
         kind: "subscription",
@@ -10128,8 +10227,10 @@ export const Actions = {
         method: args.method,
         status: "confirmed_test",
         reference,
-        commissionMxn: price,
+        commissionMxn: base,
         proNetMxn: 0,
+        baseMxn: base,
+        ivaMxn: iva,
       });
       const now = new Date();
       const end = new Date(now.getTime() + 30 * 864e5);
@@ -10143,20 +10244,20 @@ export const Actions = {
       if (cancelled[0]) {
         const [s] = await db
           .update(schema.subscriptions)
-          .set({ status: "active", startedAt: now, currentPeriodEnd: end })
+          .set({ status: "active", startedAt: now, currentPeriodEnd: end, priceMxn: price, baseMxn: base, ivaMxn: iva })
           .where(eq(schema.subscriptions.id, cancelled[0].id))
           .returning();
         sub = s!;
       } else {
         const [s] = await db
           .insert(schema.subscriptions)
-          .values({ userId: args.userId, plan: args.plan, status: "active", priceMxn: price, startedAt: now, currentPeriodEnd: end })
+          .values({ userId: args.userId, plan: args.plan, status: "active", priceMxn: price, baseMxn: base, ivaMxn: iva, startedAt: now, currentPeriodEnd: end })
           .returning();
         sub = s!;
       }
-      await notifyUser(ctx, db, args.userId, "subscription", `Tu membresía ${planDisplayName(args.plan)} está activa hasta el ${end.toLocaleDateString("es-MX")}.`, "membership", { kind: "subscription", subject: "Tu membresía KYVA", bodyText: `Tu membresía ${planDisplayName(args.plan)} está activa hasta el ${end.toLocaleDateString("es-MX")}.` });
+      await notifyUser(ctx, db, args.userId, "subscription", `Tu membresía ${planDisplayName(args.plan)} está activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} al mes (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).`, "membership", { kind: "subscription", subject: "Tu membresía KYVA", bodyText: `Tu membresía ${planDisplayName(args.plan)} está activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} al mes (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).` });
       ctx.invalidateQueries();
-      return { subscription: toSub(sub), reference, pendingVerification: false, verificationId: 0 };
+      return { subscription: toSub(sub), reference, pendingVerification: false, verificationId: 0, totalMxn: price, baseMxn: base, ivaMxn: iva };
     },
   }),
 
@@ -10286,6 +10387,8 @@ export const Actions = {
           kind: z.string(),
           plan: z.string(),
           amount: z.number(),
+          baseMxn: z.number(),
+          ivaMxn: z.number(),
           method: z.string(),
           status: z.string(),
           reference: z.string(),
@@ -10313,7 +10416,7 @@ export const Actions = {
           contractTitle = c[0]?.title ?? "";
         }
         out.push({
-          id: p.id, kind: p.kind, plan: p.plan, amount: p.amount, method: p.method, status: p.status,
+          id: p.id, kind: p.kind, plan: p.plan, amount: p.amount, baseMxn: paymentBase(p), ivaMxn: paymentIva(p), method: p.method, status: p.status,
           reference: p.reference, counterpartyName, contractTitle,
           commissionMxn: p.commissionMxn, proNetMxn: p.proNetMxn, createdAt: p.createdAt.toISOString(),
         });
@@ -10330,6 +10433,8 @@ export const Actions = {
         z.object({
           id: z.number(),
           amount: z.number(),
+          baseMxn: z.number(),
+          ivaMxn: z.number(),
           commissionMxn: z.number(),
           proNetMxn: z.number(),
           method: z.string(),
@@ -10368,6 +10473,8 @@ export const Actions = {
           id: z.number(),
           grossMxn: z.number(),
           feeMxn: z.number(),
+          feeIvaMxn: z.number(),
+          totalFeeMxn: z.number(),
           netMxn: z.number(),
           method: z.string(),
           status: z.string(),
@@ -10410,10 +10517,10 @@ export const Actions = {
         // derive their split for display so the wallet never shows $0 net.
         const eff = p.commissionMxn > 0 || p.proNetMxn > 0
           ? { commission: p.commissionMxn, proNet: p.proNetMxn }
-          : splitServicePayment(p.amount);
+          : splitServicePayment(paymentBase(p));
         if (p.status === "confirmed_test") {
           totalNet += eff.proNet;
-          totalGross += p.amount;
+          totalGross += paymentBase(p);
           totalCommission += eff.commission;
         }
         const po = payoutByPayment.get(p.id);
@@ -10426,7 +10533,7 @@ export const Actions = {
           heldCount += 1;
         }
         received.push({
-          id: p.id, amount: p.amount, commissionMxn: eff.commission, proNetMxn: eff.proNet,
+          id: p.id, amount: p.amount, baseMxn: paymentBase(p), ivaMxn: paymentIva(p), commissionMxn: eff.commission, proNetMxn: eff.proNet,
           method: p.method, status: p.status, reference: p.reference,
           payoutStatus: po?.status ?? "", payoutReference: po?.reference ?? "",
           clientName: client[0]?.name ?? "", contractTitle: contract?.title ?? "", contractStatus: contract?.status ?? "",
@@ -10465,7 +10572,7 @@ export const Actions = {
         balance: me[0]?.walletBalanceMxn ?? 0,
         depositFeeRate: WALLET_DEPOSIT_FEE_RATE,
         deposits: depRows.map((d) => ({
-          id: d.id, grossMxn: d.grossMxn, feeMxn: d.feeMxn, netMxn: d.netMxn,
+          id: d.id, grossMxn: d.grossMxn, feeMxn: d.feeMxn, feeIvaMxn: d.feeIvaMxn, totalFeeMxn: d.totalFeeMxn, netMxn: d.netMxn,
           method: d.method, status: d.status, reference: d.reference,
           createdAt: d.createdAt.toISOString(),
         })),
@@ -10475,7 +10582,7 @@ export const Actions = {
   }),
 
   depositWallet: defineAction({
-    description: "Funds the client's KYVA WALLET: a transparent 2% deposit fee goes to KYVA and the net is credited to the wallet balance. KYVA PAY test mode — a recorded test deposit, no real charge.",
+    description: "Funds the client's KYVA WALLET: a transparent 2% deposit fee goes to KYVA, plus 16% IVA on that fee, and the net is credited to the wallet balance (deposit $1,000 → fee $20 + IVA $3.20 = $23.20 discounted, $976.80 credited). KYVA PAY test mode — a recorded test deposit, no real charge.",
     request: z.object({
       userId: z.number().int().positive(),
       amount: z.number().int().min(50).max(100000),
@@ -10489,7 +10596,7 @@ export const Actions = {
         .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
         .optional(),
     }),
-    response: z.object({ depositId: z.number(), reference: z.string(), grossMxn: z.number(), feeMxn: z.number(), netMxn: z.number(), balance: z.number(), pendingVerification: z.boolean(), verificationId: z.number() }),
+    response: z.object({ depositId: z.number(), reference: z.string(), grossMxn: z.number(), feeMxn: z.number(), feeIvaMxn: z.number(), totalFeeMxn: z.number(), netMxn: z.number(), balance: z.number(), pendingVerification: z.boolean(), verificationId: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
@@ -10515,7 +10622,7 @@ export const Actions = {
         const recentVerif = dupVerif[0];
         if (recentVerif?.createdAt && Date.now() - recentVerif.createdAt.getTime() <= 10 * 60_000) {
           const meDup = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
-          return { depositId: 0, reference: recentVerif.reference, grossMxn: args.amount, feeMxn: Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), netMxn: args.amount - Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), balance: meDup?.walletBalanceMxn ?? 0, pendingVerification: true, verificationId: recentVerif.id };
+          return { depositId: 0, reference: recentVerif.reference, grossMxn: args.amount, feeMxn: walletDepositBreakdown(args.amount).fee, feeIvaMxn: walletDepositBreakdown(args.amount).feeIva, totalFeeMxn: walletDepositBreakdown(args.amount).totalFee, netMxn: walletDepositBreakdown(args.amount).net, balance: meDup?.walletBalanceMxn ?? 0, pendingVerification: true, verificationId: recentVerif.id };
         }
         const bytes = decodeImageUpload(args.proofImage.dataBase64, args.proofImage.mimeType);
         const proofBlobKey = unguessableBlobKey("payment-proofs", args.userId, "proof");
@@ -10544,10 +10651,12 @@ export const Actions = {
             notify(db, a.id, "payment", `Depósito SPEI por verificar: ${moneyFmt(args.amount)} a KYVA WALLET (referencia ${reference}). Revisa el comprobante en KYVA ADMIN → Verificación de pagos.`, "admin"));
         }
         ctx.invalidateQueries();
-        return { depositId: 0, reference, grossMxn: args.amount, feeMxn: Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), netMxn: args.amount - Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE), balance: meRow[0]?.walletBalanceMxn ?? 0, pendingVerification: true, verificationId: v!.id };
+        return { depositId: 0, reference, grossMxn: args.amount, feeMxn: walletDepositBreakdown(args.amount).fee, feeIvaMxn: walletDepositBreakdown(args.amount).feeIva, totalFeeMxn: walletDepositBreakdown(args.amount).totalFee, netMxn: walletDepositBreakdown(args.amount).net, balance: meRow[0]?.walletBalanceMxn ?? 0, pendingVerification: true, verificationId: v!.id };
       }
-      const feeMxn = Math.round(args.amount * WALLET_DEPOSIT_FEE_RATE);
-      const netMxn = args.amount - feeMxn;
+      // IVA (migración 0046): 16% IVA on the 2% deposit fee.
+      const bd = walletDepositBreakdown(args.amount);
+      const feeMxn = bd.fee;
+      const netMxn = bd.net;
       const reference = ref("KYVA-WALLET");
       // Idempotency (QA E-OBS-1): the deposit is credited BEFORE the
       // confirmation notify — a retry after a 500 used to credit the
@@ -10566,19 +10675,19 @@ export const Actions = {
       const recentDeposit = dupDeposit[0];
       if (recentDeposit?.createdAt && Date.now() - recentDeposit.createdAt.getTime() <= 10 * 60_000) {
         const meDup = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
-        return { depositId: recentDeposit.id, reference: recentDeposit.reference, grossMxn: recentDeposit.grossMxn, feeMxn: recentDeposit.feeMxn, netMxn: recentDeposit.netMxn, balance: meDup?.walletBalanceMxn ?? 0, pendingVerification: false, verificationId: 0 };
+        return { depositId: recentDeposit.id, reference: recentDeposit.reference, grossMxn: recentDeposit.grossMxn, feeMxn: recentDeposit.feeMxn, feeIvaMxn: recentDeposit.feeIvaMxn, totalFeeMxn: recentDeposit.totalFeeMxn, netMxn: recentDeposit.netMxn, balance: meDup?.walletBalanceMxn ?? 0, pendingVerification: false, verificationId: 0 };
       }
       const [d] = await db
         .insert(schema.walletDeposits)
-        .values({ userId: args.userId, grossMxn: args.amount, feeMxn, netMxn, method: args.method, reference })
+        .values({ userId: args.userId, grossMxn: args.amount, feeMxn, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn, method: args.method, reference })
         .returning({ id: schema.walletDeposits.id });
       const me = await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1);
       const balance = (me[0]?.walletBalanceMxn ?? 0) + netMxn;
       await db.update(schema.users).set({ walletBalanceMxn: balance }).where(eq(schema.users.id, args.userId));
       await bestEffort("depositWallet notify", () =>
-        notifyUser(ctx, db, args.userId, "payment", `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.` }));
+        notifyUser(ctx, db, args.userId, "payment", `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN + IVA 16% ${bd.feeIva.toLocaleString("es-MX")} MXN = ${bd.totalFee.toLocaleString("es-MX")} MXN descontados, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN + IVA 16% ${bd.feeIva.toLocaleString("es-MX")} MXN = ${bd.totalFee.toLocaleString("es-MX")} MXN descontados, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.` }));
       ctx.invalidateQueries();
-      return { depositId: d!.id, reference, grossMxn: args.amount, feeMxn, netMxn, balance, pendingVerification: false, verificationId: 0 };
+      return { depositId: d!.id, reference, grossMxn: args.amount, feeMxn, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn, balance, pendingVerification: false, verificationId: 0 };
     },
   }),
 
@@ -10675,7 +10784,9 @@ export const Actions = {
         if (await hasPendingVerification(db, args.userId, "contract", c.id, null)) {
           throw new Error("Ya tienes un pago SPEI en verificación para esta contratación. Espera la revisión de KYVA antes de pagar por otro canal.");
         }
-        amountMxn = c.amount;
+        // IVA (migración 0046): the agreed price is the base; the
+        // Mercado Pago charge is the total with IVA.
+        amountMxn = addIva(c.amount).total;
         contractId = c.id;
       } else if (args.purpose === "subscription") {
         if (!args.plan) throw new Error("Falta la membresía a activar.");
@@ -11429,7 +11540,7 @@ export const Actions = {
       if (existing[0] && existing[0].status !== "cancelled") throw new Error("Esta contratación ya tiene una factura solicitada o emitida.");
       const eff = pay.commissionMxn > 0 || pay.proNetMxn > 0
         ? { commission: pay.commissionMxn, proNet: pay.proNetMxn }
-        : splitServicePayment(pay.amount);
+        : splitServicePayment(paymentBase(pay));
       const values = {
         paymentId: pay.id,
         clientId: c.clientId,
@@ -11446,6 +11557,9 @@ export const Actions = {
         totalMxn: pay.amount,
         commissionMxn: eff.commission,
         proNetMxn: eff.proNet,
+        // IVA (migración 0046): the CFDI desglose is base / IVA / total.
+        baseMxn: paymentBase(pay),
+        ivaMxn: paymentIva(pay),
         folio: "",
         cancelReason: "",
         requestedAt: new Date(),
@@ -11478,7 +11592,7 @@ export const Actions = {
           "",
           `Contratación: ${c.title} (#${c.id})`,
           `Cliente: ${invClient?.name ?? ""} (${invClient?.email ?? ""})`,
-          `Total: ${moneyFmt(pay.amount)} · Comisión KYVA (5%): ${moneyFmt(eff.commission)} · Neto profesional (95%): ${moneyFmt(eff.proNet)}`,
+          `Total: ${moneyFmt(pay.amount)} (base ${moneyFmt(paymentBase(pay))} + IVA 16% ${moneyFmt(paymentIva(pay))}) · Comisión KYVA (5% sobre la base): ${moneyFmt(eff.commission)} · Neto profesional (95%): ${moneyFmt(eff.proNet)}`,
           `RFC receptor: ${rfc} · Razón social: ${args.razonSocial}`,
           `Régimen: ${args.regimenFiscal} · CP: ${args.codigoPostal} · Uso CFDI: ${args.usoCfdi}`,
         ].join("\n"),
@@ -11512,6 +11626,8 @@ export const Actions = {
           totalMxn: z.number(),
           commissionMxn: z.number(),
           proNetMxn: z.number(),
+          baseMxn: z.number(),
+          ivaMxn: z.number(),
           folio: z.string(),
           cancelReason: z.string(),
           requestedAt: z.string(),
@@ -11766,6 +11882,8 @@ export const Actions = {
           totalMxn: z.number(),
           commissionMxn: z.number(),
           proNetMxn: z.number(),
+          baseMxn: z.number(),
+          ivaMxn: z.number(),
           folio: z.string(),
           cancelReason: z.string(),
           requestedAt: z.string(),
@@ -12578,17 +12696,18 @@ export const Actions = {
           contracts: allContracts.length,
           paymentsTotal: allPayments.filter((p) => p.status === "confirmed_test").reduce((a, p) => a + p.amount, 0),
           // KYVA's own revenue (Stripe Connect model): 5% commission on
-          // service contracts + 100% of subscription payments. Pre-split
-          // service payments derive their 5% from the amount.
+          // IVA (migración 0046): revenue is always WITHOUT IVA —
+          // service contracts + 100% of the subscription BASE. Pre-split
+          // service payments derive their 5% from the base.
           commissionRevenue: allPayments
             .filter((p) => p.status === "confirmed_test" && p.kind === "service")
-            .reduce((a, p) => a + (p.commissionMxn > 0 ? p.commissionMxn : Math.round(p.amount * PAYMENT_PROVIDER.commissionRate)), 0),
+            .reduce((a, p) => a + (p.commissionMxn > 0 ? p.commissionMxn : Math.round(paymentBase(p) * PAYMENT_PROVIDER.commissionRate)), 0),
           subscriptionRevenue: allPayments
             .filter((p) => p.status === "confirmed_test" && p.kind === "subscription")
-            .reduce((a, p) => a + p.amount, 0),
+            .reduce((a, p) => a + (p.commissionMxn > 0 ? p.commissionMxn : p.amount), 0),
           platformRevenue: allPayments
             .filter((p) => p.status === "confirmed_test")
-            .reduce((a, p) => a + (p.kind === "subscription" ? p.amount : p.commissionMxn > 0 ? p.commissionMxn : Math.round(p.amount * PAYMENT_PROVIDER.commissionRate)), 0),
+            .reduce((a, p) => a + (p.kind === "subscription" ? (p.commissionMxn > 0 ? p.commissionMxn : p.amount) : p.commissionMxn > 0 ? p.commissionMxn : Math.round(paymentBase(p) * PAYMENT_PROVIDER.commissionRate)), 0),
           verifiedProfessionals: allProfiles.filter((p) => p.identityVerified).length,
           openReports: repRows.filter((r) => r.status === "open").length,
           disputedContracts: allContracts.filter((c) => c.status === "disputed").length,
@@ -12681,7 +12800,7 @@ export const Actions = {
             const eff = pay
               ? pay.commissionMxn > 0 || pay.proNetMxn > 0
                 ? { commission: pay.commissionMxn, proNet: pay.proNetMxn }
-                : splitServicePayment(pay.amount)
+                : splitServicePayment(paymentBase(pay))
               : splitServicePayment(c.amount);
             // The latest request row for this contract carries the
             // reason, evidence and decision state Dilan sees.
@@ -14682,7 +14801,7 @@ export const Actions = {
       if (!pay) throw new Error("No hay un pago confirmado que reembolsar en esta contratación.");
       const eff = pay.commissionMxn > 0 || pay.proNetMxn > 0
         ? { commission: pay.commissionMxn, proNet: pay.proNetMxn }
-        : splitServicePayment(pay.amount);
+        : splitServicePayment(paymentBase(pay));
       // The client gets back what they actually paid (amount minus the
       // KYVA-funded referral discount they never paid). The full
       // commission and the full professional net are still reversed,
@@ -14740,7 +14859,7 @@ export const Actions = {
     description: "Public support wall: the sponsorship tiers with their monthly prices, the active sponsors KYVA ADMIN has approved, recent public donors, and real transparency totals (donations received, active sponsors and collaborators).",
     request: z.object({}),
     response: z.object({
-      tiers: z.array(z.object({ id: z.string(), priceMxn: z.number() })),
+      tiers: z.array(z.object({ id: z.string(), priceMxn: z.number(), baseMxn: z.number(), ivaMxn: z.number(), totalMxn: z.number() })),
       sponsors: z.array(
         z.object({ id: z.number(), name: z.string(), organization: z.string(), tier: z.string() }),
       ),
@@ -14761,7 +14880,12 @@ export const Actions = {
       const sponsors = rows.filter((r) => r.kind === "sponsorship" && r.status === "active");
       const donations = rows.filter((r) => r.kind === "donation" && r.status === "completed");
       return {
-        tiers: Object.entries(SPONSOR_TIERS).map(([id, priceMxn]) => ({ id, priceMxn })),
+        // IVA (migración 0046): the tier price is the BASE; the total
+        // the sponsor pays is base × 1.16. Donations carry no IVA.
+        tiers: Object.entries(SPONSOR_TIERS).map(([id, priceMxn]) => {
+          const iva = addIva(priceMxn);
+          return { id, priceMxn, baseMxn: iva.base, ivaMxn: iva.iva, totalMxn: iva.total };
+        }),
         sponsors: sponsors.map((r) => ({
           id: r.id,
           name: r.name,
@@ -14905,6 +15029,10 @@ export const Actions = {
 
       let tier: "" | "aliado" | "impulsor" | "principal" = "";
       let amountMxn = 0;
+      // IVA (migración 0046): sponsorships are base + 16% IVA on top;
+      // donations are voluntary, not a sale, so they carry NO IVA.
+      let ivaMxn = 0;
+      let totalMxn = 0;
       let status: "pending" | "completed" = "pending";
       let reference = "";
       if (args.kind === "sponsorship") {
@@ -14913,9 +15041,13 @@ export const Actions = {
         }
         tier = args.tier;
         amountMxn = SPONSOR_TIERS[args.tier] ?? 0;
+        const iva = addIva(amountMxn);
+        ivaMxn = iva.iva;
+        totalMxn = iva.total;
       } else if (args.kind === "donation") {
         if (args.amountMxn < 10) throw new Error("El monto mínimo de una donación es $10 MXN.");
         amountMxn = args.amountMxn;
+        totalMxn = args.amountMxn;
         status = "completed";
         reference = ref("KYVA-DONATE");
       }
@@ -14927,6 +15059,8 @@ export const Actions = {
         organization: args.organization,
         tier,
         amountMxn,
+        ivaMxn,
+        totalMxn,
         message: args.message,
         donorPublic: args.donorPublic,
         status,
@@ -14941,7 +15075,7 @@ export const Actions = {
         args.kind === "donation"
           ? `Nueva donación voluntaria de ${amountMxn.toLocaleString("es-MX")} MXN de ${args.name} (KYVA PAY, modo de pruebas, comprobante ${reference}).`
           : args.kind === "sponsorship"
-            ? `Nueva solicitud de patrocinio (${tier}, ${amountMxn.toLocaleString("es-MX")} MXN/mes): ${args.name}${args.organization ? ` · ${args.organization}` : ""}. Revísala en KYVA ADMIN → Patrocinios y colaboraciones.`
+            ? `Nueva solicitud de patrocinio (${tier}, ${totalMxn.toLocaleString("es-MX")} MXN/mes con IVA incluido: base ${amountMxn.toLocaleString("es-MX")} + IVA ${ivaMxn.toLocaleString("es-MX")}): ${args.name}${args.organization ? ` · ${args.organization}` : ""}. Revísala en KYVA ADMIN → Patrocinios y colaboraciones.`
             : `Nueva propuesta de colaboración de ${args.name}${args.organization ? ` · ${args.organization}` : ""}. Revísala en KYVA ADMIN → Patrocinios y colaboraciones.`;
       for (const a of admins) await notify(db, a.id, "support", note, "admin");
       await notifyKyvaForm(ctx, db, {
@@ -14950,7 +15084,7 @@ export const Actions = {
         subject: args.kind === "donation"
           ? `[KYVA] Donación voluntaria de ${moneyFmt(amountMxn)} de ${args.name}`
           : args.kind === "sponsorship"
-            ? `[KYVA] Solicitud de patrocinio (${tier}, ${moneyFmt(amountMxn)}/mes): ${args.name}`
+            ? `[KYVA] Solicitud de patrocinio (${tier}, ${moneyFmt(totalMxn)}/mes con IVA): ${args.name}`
             : `[KYVA] Propuesta de colaboración de ${args.name}`,
         bodyText: [
           args.kind === "donation"
@@ -14962,7 +15096,7 @@ export const Actions = {
           `Nombre: ${args.name}`,
           `Correo: ${args.email}`,
           `Organización: ${args.organization || "—"}`,
-          args.kind === "sponsorship" ? `Nivel: ${tier} · ${moneyFmt(amountMxn)}/mes` : "",
+          args.kind === "sponsorship" ? `Nivel: ${tier} · base ${moneyFmt(amountMxn)}/mes + IVA 16% ${moneyFmt(ivaMxn)} = total ${moneyFmt(totalMxn)}/mes` : "",
           args.kind === "donation" ? `Monto: ${moneyFmt(amountMxn)} · Comprobante: ${reference} · Mostrar en el muro: ${args.donorPublic ? "sí" : "no"}` : "",
           "",
           "Mensaje:",
@@ -14987,7 +15121,7 @@ export const Actions = {
           bodyText: args.kind === "donation"
             ? `Gracias por tu donación voluntaria de ${moneyFmt(amountMxn)} a KYVA AGENCY.\n\nComprobante: ${reference}\n${args.donorPublic ? "Tu nombre aparecerá en el muro de donantes." : "Pediste no aparecer en el muro de donantes: tu donación queda anónima."}\n\nGracias por ayudar a que KYVA siga creciendo.`
             : args.kind === "sponsorship"
-              ? `Recibimos tu solicitud de patrocinio (${tier}, ${moneyFmt(amountMxn)}/mes) en KYVA AGENCY.\n\nEl equipo de KYVA la revisará y te responderá a este mismo correo. Gracias por querer impulsar KYVA.`
+              ? `Recibimos tu solicitud de patrocinio (${tier}, ${moneyFmt(totalMxn)}/mes con IVA incluido: base ${moneyFmt(amountMxn)} + IVA 16% ${moneyFmt(ivaMxn)}) en KYVA AGENCY.\n\nEl equipo de KYVA la revisará y te responderá a este mismo correo. Gracias por querer impulsar KYVA.`
               : `Recibimos tu propuesta de colaboración en KYVA AGENCY.\n\nEl equipo de KYVA la revisará y te responderá a este mismo correo. Gracias por escribirnos.`,
           subjectEn: args.kind === "donation"
             ? "Thank you for your donation to KYVA AGENCY"
@@ -14997,7 +15131,7 @@ export const Actions = {
           bodyTextEn: args.kind === "donation"
             ? `Thank you for your voluntary donation of ${moneyFmt(amountMxn)} to KYVA AGENCY.\n\nReceipt: ${reference}\n${args.donorPublic ? "Your name will appear on the donors wall." : "You asked not to appear on the donors wall: your donation stays anonymous."}\n\nThank you for helping KYVA keep growing.`
             : args.kind === "sponsorship"
-              ? `We received your sponsorship request (${tier}, ${moneyFmt(amountMxn)}/month) at KYVA AGENCY.\n\nThe KYVA team will review it and reply to this same email address. Thank you for wanting to support KYVA.`
+              ? `We received your sponsorship request (${tier}, ${moneyFmt(totalMxn)}/month, VAT included: base ${moneyFmt(amountMxn)} + 16% VAT ${moneyFmt(ivaMxn)}) at KYVA AGENCY.\n\nThe KYVA team will review it and reply to this same email address. Thank you for wanting to support KYVA.`
               : `We received your collaboration proposal at KYVA AGENCY.\n\nThe KYVA team will review it and reply to this same email address. Thank you for writing to us.`,
         }),
       );
@@ -16442,7 +16576,7 @@ export const Actions = {
   // ---------- Mi contabilidad (panel fiscal del profesional) ----------
 
   accounting: defineAction({
-    description: "Mi contabilidad: the professional's fiscal panel computed only from real ledger rows — monthly gross income, KYVA commissions, guaranteed and held settlements, wallet deposits with their 2% fee, referral credits, and a per-entry list ready to export for their accountant.",
+    description: "Mi contabilidad: the professional's fiscal panel computed only from real ledger rows — monthly gross income (base, without IVA), KYVA commissions, the 16% IVA charged on top of each payment (tax, never income), guaranteed and held settlements, wallet deposits with their 2% fee plus IVA on the fee, referral credits, and a per-entry list ready to export for their accountant.",
     request: z.object({ userId: z.number().int().positive() }),
     response: z.object({
       months: z.array(z.object({
@@ -16453,32 +16587,34 @@ export const Actions = {
         heldIncome: z.number(),
         depositsGross: z.number(),
         depositsFee: z.number(),
+        depositsFeeIva: z.number(),
         depositsNet: z.number(),
         referralCredits: z.number(),
         subscriptionsPaid: z.number(),
+        ivaMxn: z.number(),
       })),
       entries: z.array(z.object({
         date: z.string(), kind: z.string(), concept: z.string(),
-        gross: z.number(), commission: z.number(), net: z.number(), reference: z.string(),
+        gross: z.number(), commission: z.number(), net: z.number(), reference: z.string(), iva: z.number(),
       })),
       totals: z.object({
         grossIncome: z.number(), commission: z.number(), netIncome: z.number(),
-        heldIncome: z.number(), referralCredits: z.number(),
+        heldIncome: z.number(), referralCredits: z.number(), ivaMxn: z.number(),
       }),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await processEscrowAutoReleases(db, ctx);
       const monthKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-      interface MonthAgg { grossIncome: number; commission: number; netIncome: number; heldIncome: number; depositsGross: number; depositsFee: number; depositsNet: number; referralCredits: number; subscriptionsPaid: number }
-      const blank = (): MonthAgg => ({ grossIncome: 0, commission: 0, netIncome: 0, heldIncome: 0, depositsGross: 0, depositsFee: 0, depositsNet: 0, referralCredits: 0, subscriptionsPaid: 0 });
+      interface MonthAgg { grossIncome: number; commission: number; netIncome: number; heldIncome: number; depositsGross: number; depositsFee: number; depositsFeeIva: number; depositsNet: number; referralCredits: number; subscriptionsPaid: number; ivaMxn: number }
+      const blank = (): MonthAgg => ({ grossIncome: 0, commission: 0, netIncome: 0, heldIncome: 0, depositsGross: 0, depositsFee: 0, depositsFeeIva: 0, depositsNet: 0, referralCredits: 0, subscriptionsPaid: 0, ivaMxn: 0 });
       const byMonth = new Map<string, MonthAgg>();
       const agg = (key: string): MonthAgg => {
         const m = byMonth.get(key) ?? blank();
         byMonth.set(key, m);
         return m;
       };
-      const entries: Array<{ date: string; kind: string; concept: string; gross: number; commission: number; net: number; reference: string }> = [];
+      const entries: Array<{ date: string; kind: string; concept: string; gross: number; commission: number; net: number; reference: string; iva: number }> = [];
       // Income: confirmed service payments where the user is the pro.
       const income = await db
         .select()
@@ -16488,20 +16624,23 @@ export const Actions = {
       const payoutRows = await db.select().from(schema.payouts).where(eq(schema.payouts.professionalId, args.userId));
       const payoutByPayment = new Map(payoutRows.map((p) => [p.paymentId, p]));
       for (const p of income) {
-        const eff = p.commissionMxn > 0 || p.proNetMxn > 0 ? { commission: p.commissionMxn, proNet: p.proNetMxn } : splitServicePayment(p.amount);
+        const eff = p.commissionMxn > 0 || p.proNetMxn > 0 ? { commission: p.commissionMxn, proNet: p.proNetMxn } : splitServicePayment(paymentBase(p));
         const contract = p.contractId
           ? (await db.select().from(schema.contracts).where(eq(schema.contracts.id, p.contractId)).limit(1))[0]
           : undefined;
         const po = payoutByPayment.get(p.id);
         const m = agg(monthKey(p.createdAt));
-        m.grossIncome += p.amount;
+        // Gross income is the BASE (IVA is tax the client paid on top,
+        // never income); the month also totals the IVA charged.
+        m.grossIncome += paymentBase(p);
+        m.ivaMxn += paymentIva(p);
         m.commission += eff.commission;
         if (po?.status === "held") m.heldIncome += eff.proNet;
         else m.netIncome += eff.proNet;
         entries.push({
           date: p.createdAt.toISOString(), kind: po?.status === "held" ? "Ingreso retenido (KYVA ESCROW)" : "Ingreso por contratación",
-          concept: contract?.title ?? "Contratación", gross: p.amount, commission: eff.commission, net: eff.proNet,
-          reference: po?.reference ?? p.reference,
+          concept: contract?.title ?? "Contratación", gross: paymentBase(p), commission: eff.commission, net: eff.proNet,
+          reference: po?.reference ?? p.reference, iva: paymentIva(p),
         });
       }
       // Wallet deposits (the user funding their own wallet).
@@ -16510,8 +16649,9 @@ export const Actions = {
         const m = agg(monthKey(d.createdAt));
         m.depositsGross += d.grossMxn;
         m.depositsFee += d.feeMxn;
+        m.depositsFeeIva += d.feeIvaMxn ?? 0;
         m.depositsNet += d.netMxn;
-        entries.push({ date: d.createdAt.toISOString(), kind: "Depósito a KYVA WALLET", concept: "Fondeo de wallet (cargo por depósito 2%)", gross: d.grossMxn, commission: d.feeMxn, net: d.netMxn, reference: d.reference });
+        entries.push({ date: d.createdAt.toISOString(), kind: "Depósito a KYVA WALLET", concept: "Fondeo de wallet (cargo por depósito 2% + IVA 16% sobre el cargo)", gross: d.grossMxn, commission: d.feeMxn, net: d.netMxn, reference: d.reference, iva: d.feeIvaMxn ?? 0 });
       }
       // Subscriptions the user paid (100% to KYVA).
       const subs = await db
@@ -16520,7 +16660,7 @@ export const Actions = {
         .where(and(eq(schema.payments.userId, args.userId), eq(schema.payments.kind, "subscription"), eq(schema.payments.status, "confirmed_test")));
       for (const p of subs) {
         agg(monthKey(p.createdAt)).subscriptionsPaid += p.amount;
-        entries.push({ date: p.createdAt.toISOString(), kind: "Membresía KYVA", concept: planDisplayName(p.plan as PlanKey), gross: p.amount, commission: 0, net: -p.amount, reference: p.reference });
+        entries.push({ date: p.createdAt.toISOString(), kind: "Membresía KYVA", concept: planDisplayName(p.plan as PlanKey), gross: p.amount, commission: 0, net: -p.amount, reference: p.reference, iva: paymentIva(p) });
       }
       // Referral credits (real wallet money, both directions of the row).
       const refs = await db
@@ -16533,7 +16673,7 @@ export const Actions = {
         entries.push({
           date: r.rewardedAt.toISOString(), kind: "Crédito por referido",
           concept: r.referrerId === args.userId ? "Recompensa por invitar (primera contratación del invitado)" : "Recompensa de bienvenida por invitación",
-          gross: r.rewardMxn, commission: 0, net: r.rewardMxn, reference: `KYVA-REF-${r.id}`,
+          gross: r.rewardMxn, commission: 0, net: r.rewardMxn, reference: `KYVA-REF-${r.id}`, iva: 0,
         });
       }
       entries.sort((a, b) => b.date.localeCompare(a.date));
@@ -16552,8 +16692,9 @@ export const Actions = {
           netIncome: a.netIncome + m.netIncome,
           heldIncome: a.heldIncome + m.heldIncome,
           referralCredits: a.referralCredits + m.referralCredits,
+          ivaMxn: a.ivaMxn + m.ivaMxn,
         }),
-        { grossIncome: 0, commission: 0, netIncome: 0, heldIncome: 0, referralCredits: 0 },
+        { grossIncome: 0, commission: 0, netIncome: 0, heldIncome: 0, referralCredits: 0, ivaMxn: 0 },
       );
       return { months, entries: entries.slice(0, 300), totals };
     },
@@ -16847,6 +16988,9 @@ export const Actions = {
         donationsTotalMxn: z.number(),
         donationsCount: z.number(),
         totalMxn: z.number(),
+        // IVA (16%, migración 0046) collected on every charge, kept
+        // apart from revenue: it is tax for the SAT, never KYVA income.
+        ivaCollectedMxn: z.number(),
       }),
       generatedAt: z.string(),
     }),
@@ -16863,23 +17007,27 @@ export const Actions = {
       // KYVA's money, from real ledger rows only. Confirmed test
       // payments only; a refunded payment flips to refunded_test and
       // drops out of every total at once. Service commission is the
-      // recorded 5% (derived from the amount when an old row has none);
-      // subscriptions pay 100% to KYVA, so their whole amount counts.
+      // recorded 5% (derived from the base when an old row has none);
+      // subscriptions pay 100% of their BASE to KYVA — the IVA on top
+      // is tax, never revenue, so it is summed apart (ivaCollectedMxn)
+      // and totalMxn stays revenue-only (donations carry no IVA).
       const pays = await db
         .select()
         .from(schema.payments)
         .where(eq(schema.payments.status, "confirmed_test"));
       const serviceCommission = pays
         .filter((p) => p.kind === "service")
-        .reduce((a, p) => a + (p.commissionMxn > 0 ? p.commissionMxn : Math.round(p.amount * PAYMENT_PROVIDER.commissionRate)), 0);
+        .reduce((a, p) => a + (p.commissionMxn > 0 ? p.commissionMxn : Math.round(paymentBase(p) * PAYMENT_PROVIDER.commissionRate)), 0);
       const subscriptionRevenue = pays
         .filter((p) => p.kind === "subscription")
-        .reduce((a, p) => a + p.amount, 0);
+        .reduce((a, p) => a + (p.commissionMxn > 0 ? p.commissionMxn : p.amount), 0);
+      const ivaFromPayments = pays.reduce((a, p) => a + paymentIva(p), 0);
       const deposits = await db
         .select()
         .from(schema.walletDeposits)
         .where(eq(schema.walletDeposits.status, "confirmed_test"));
       const walletFees = deposits.reduce((a, d) => a + d.feeMxn, 0);
+      const walletFeeIva = deposits.reduce((a, d) => a + (d.feeIvaMxn ?? 0), 0);
       const support = await db.select().from(schema.supportEntries);
       const activeSponsors = support.filter((s) => s.kind === "sponsorship" && s.status === "active");
       const sponsorshipMrr = activeSponsors.reduce((a, s) => a + s.amountMxn, 0);
@@ -16914,8 +17062,10 @@ export const Actions = {
           donationsTotalMxn: donationsTotal,
           donationsCount: donations.length,
           // Sponsorships enter as one monthly fee per active sponsor
-          // (their MRR); the label next to the number says so.
+          // (their MRR, on the BASE without IVA); the label next to the
+          // number says so.
           totalMxn: serviceCommission + subscriptionRevenue + walletFees + sponsorshipMrr + donationsTotal,
+          ivaCollectedMxn: round2(ivaFromPayments + walletFeeIva + activeSponsors.reduce((a, sp) => a + (sp.ivaMxn ?? 0), 0)),
         },
         generatedAt: new Date().toISOString(),
       };

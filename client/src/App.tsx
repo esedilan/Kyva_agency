@@ -954,7 +954,7 @@ export function App() {
               kind: "plan",
               plan: target,
               title: target === "client" ? "KYVA CLIENT" : "KYVA PROFESSIONAL",
-              amount: 50,
+              amount: 75,
             });
           }}
           onDone={() => {

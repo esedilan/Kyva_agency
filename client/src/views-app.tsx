@@ -13,7 +13,7 @@ import { api, type ApiResponse } from "./api";
 import type { Shell } from "./types";
 import {
 Avatar, AttachmentPicker, Chip, EmptyState, FIELDS, LevelBadge, PasswordChecklist, PasswordField, PlanFlowStepper, CopyButton, RatingSummary, ShareButtons, Stars, VerifiedBadges,
-contractStatus, fmtDate, fmtDateTime, modalityLabel, money, moneyShort, placeLabel, useTopOnSwap,
+contractStatus, fmtDate, fmtDateTime, modalityLabel, money, money2, moneyShort, placeLabel, useTopOnSwap,
 passwordMeetsPolicy, proposalStatus, urgencyLabel, COUNTRIES,
 } from "./ui";
 import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody, rewrapChatKeyBackup } from "./e2ee";
@@ -549,7 +549,12 @@ export function PublishProject({ shell }: { shell: Shell }) {
             <input id="pp-price" {...FIELDS.createService.price} type="number" inputMode="numeric" value={svc.price} onChange={(e) => setSvc({ ...svc, price: e.target.value })} className={inputCls} />
           </div>
         </div>
-        {svc.billingType === "hourly" && <p className="text-xs leading-relaxed text-[var(--dim)]">Al contratarlo se crea un contrato por hora activo, sin pago anticipado: registras tu tiempo con el temporizador y cobras cada semana que el cliente apruebe, con el reparto 95/5. Los paquetes y extras no aplican a proyectos por hora.</p>}
+        {svc.billingType === "hourly" && <p className="text-xs leading-relaxed text-[var(--dim)]">Al contratarlo se crea un contrato por hora activo, sin pago anticipado: registras tu tiempo con el temporizador y cobras cada semana que el cliente apruebe, con el reparto 95/5. A cada semana pagada se le suma el IVA del 16% sobre su monto. Los paquetes y extras no aplican a proyectos por hora.</p>}
+        {/* IVA (migración 0046): el precio es la base; el IVA se suma al cobrar. Lenguaje claro, con ejemplo. */}
+        <div className="rounded-2xl bg-[var(--amber-soft)] px-4 py-3">
+          <p className="text-sm font-extrabold text-[var(--text)]">{t("publishProject.ivaTitle")}</p>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{t("publishProject.ivaBody")}</p>
+        </div>
         <div>
           <label htmlFor="pp-desc" className={labelCls}>{t("publishProject.descLabel")}</label>
           <textarea id="pp-desc" {...FIELDS.createService.description} value={svc.description} onChange={(e) => setSvc({ ...svc, description: e.target.value })} rows={2} className={inputCls} />
@@ -597,7 +602,7 @@ export function Dashboard({ shell }: { shell: Shell }) {
 
 // ---------------- Company panel (KYVA BUSINESS) ----------------
 
-// The company panel: one $99 membership unlocks both sides, so the
+// The company panel: one $120 membership unlocks both sides, so the
 // first thing on the page is the explicit Solicitud ⇄ Proyecto
 // switcher — two cards side by side, each with its role chip —
 // followed by the company's requests, projects and recent contracts.
@@ -629,7 +634,7 @@ function CompanyDashboard({ shell }: { shell: Shell }) {
         </div>
       ) : (
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#f0d9a8] bg-[var(--amber-soft)] px-5 py-4">
-          <p className="text-sm font-semibold text-[var(--text)]">Activa KYVA BUSINESS ($99 MXN/mes) para solicitar y ofrecer con una sola membresía: mensajería privada, propuestas y cobros con KYVA PAY en ambos lados.</p>
+          <p className="text-sm font-semibold text-[var(--text)]">Activa KYVA BUSINESS ($120 MXN/mes, precio final con IVA incluido) para solicitar y ofrecer con una sola membresía: mensajería privada, propuestas y cobros con KYVA PAY en ambos lados.</p>
           <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Ver planes</button>
         </div>
       )}
@@ -749,7 +754,7 @@ function ClientDashboard({ shell }: { shell: Shell }) {
       {!activeSub && (
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#f0d9a8] bg-[var(--amber-soft)] px-5 py-4">
           <p className="text-sm font-semibold text-[var(--text)]">
-            Tu KYVA CLIENT no está activo: puedes explorar y publicar gratis, pero la mensajería privada requiere la membresía ($50 MXN/mes).
+            Tu KYVA CLIENT no está activo: puedes explorar y publicar gratis, pero la mensajería privada requiere la membresía ($75 MXN/mes, precio final con IVA incluido).
           </p>
           <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Activar KYVA CLIENT</button>
         </div>
@@ -876,7 +881,7 @@ function ProDashboard({ shell }: { shell: Shell }) {
       )}
       {shell.profile && !activeSub && (
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#f0d9a8] bg-[var(--amber-soft)] px-5 py-4">
-          <p className="text-sm font-semibold text-[var(--text)]">Activa KYVA PROFESSIONAL ($50 MXN/mes) para enviar propuestas, conversar con clientes y cobrar con KYVA PAY.</p>
+          <p className="text-sm font-semibold text-[var(--text)]">Activa KYVA PROFESSIONAL ($75 MXN/mes, precio final con IVA incluido) para enviar propuestas, conversar con clientes y cobrar con KYVA PAY.</p>
           <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Ver planes</button>
         </div>
       )}
@@ -1594,9 +1599,11 @@ export function invoiceStatusChip(status: string) {
 export function InvoiceBreakdown({ inv }: { inv: Omit<InvoiceData, "role"> }) {
   return (
     <dl className="space-y-1.5 text-sm">
-      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Total facturado (lo que pagó el cliente)</dt><dd className="font-bold text-[var(--text)]">{money(inv.totalMxn)}</dd></div>
-      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Comisión KYVA (5%)</dt><dd className="font-bold text-[var(--text)]">{money(inv.commissionMxn)}</dd></div>
-      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Neto del profesional (95%)</dt><dd className="font-bold text-[var(--text)]">{money(inv.proNetMxn)}</dd></div>
+      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Base (precio del servicio, sin IVA)</dt><dd className="font-bold text-[var(--text)]">{money2(inv.baseMxn ?? inv.totalMxn)}</dd></div>
+      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">IVA 16%</dt><dd className="font-bold text-[var(--text)]">{money2(inv.ivaMxn ?? 0)}</dd></div>
+      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Total facturado (lo que pagó el cliente)</dt><dd className="font-bold text-[var(--text)]">{money2(inv.totalMxn)}</dd></div>
+      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Comisión KYVA (5% sobre la base)</dt><dd className="font-bold text-[var(--text)]">{money(inv.commissionMxn)}</dd></div>
+      <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Neto del profesional (95% de la base)</dt><dd className="font-bold text-[var(--text)]">{money(inv.proNetMxn)}</dd></div>
       <div className="flex justify-between gap-3 border-t border-[var(--border)] pt-1.5"><dt className="text-[var(--dim)]">Receptor</dt><dd className="text-right font-bold text-[var(--text)]">{inv.receptorRazonSocial} · {inv.receptorRfc}</dd></div>
       <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Uso de CFDI</dt><dd className="font-bold text-[var(--text)]">{inv.usoCfdi}</dd></div>
       {inv.emisorRfc && <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Emisor</dt><dd className="text-right font-bold text-[var(--text)]">{inv.emisorRazonSocial} · {inv.emisorRfc}</dd></div>}
@@ -1697,7 +1704,7 @@ function InvoicePanel({ shell, contractId, role }: { shell: Shell; contractId: n
       ) : role === "client" ? (
         <div className="mt-2.5">
           <p className="text-sm leading-relaxed text-[var(--dim)]">
-            Esta contratación está pagada y completada: puedes pedir tu factura (CFDI) con tus datos fiscales. El desglose mostrará el total, la comisión KYVA del 5% y el neto del profesional (95%).
+            Esta contratación está pagada y completada: puedes pedir tu factura (CFDI) con tus datos fiscales. El desglose mostrará la base, el IVA del 16%, el total, la comisión KYVA del 5% y el neto del profesional (95%).
             {cancelledInv ? " La solicitud anterior fue cancelada; puedes pedirla de nuevo." : ""}
           </p>
           {!open ? (
@@ -4401,7 +4408,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                           ) : planBlocked ? (
                             <>
                               <p className="text-[13px] font-extrabold leading-snug text-[var(--text)]">La mensajería privada requiere {thread.data?.needsPlan} activo</p>
-                              <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">$50 MXN al mes. Leer la conversación siempre es gratis; la membresía desbloquea escribir y responder.</p>
+                              <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">$75 MXN al mes (precio final con IVA incluido). Leer la conversación siempre es gratis; la membresía desbloquea escribir y responder.</p>
                               <button type="button" onClick={() => shell.go({ name: "plans" })} className="mt-2 rounded-lg bg-[var(--navy)] px-3.5 py-2 text-[13px] font-bold text-white transition hover:opacity-90 active:scale-[0.98]">Activar mi membresía</button>
                             </>
                           ) : (
@@ -4882,12 +4889,17 @@ export function MyPayments({ shell }: { shell: Shell }) {
               </span>
               {p.kind === "service" && (
                 <span className="block text-xs text-[var(--faint)]">
-                  Reparto: el profesional recibe {money(p.proNetMxn > 0 ? p.proNetMxn : p.amount - Math.round(p.amount * 0.05))} (95%) · Comisión KYVA {money(p.commissionMxn > 0 ? p.commissionMxn : Math.round(p.amount * 0.05))} (5%)
+                  Base {money2(p.baseMxn > 0 ? p.baseMxn : p.amount)} + {t("iva.iva")} {money2(p.ivaMxn ?? 0)} = total {money2(p.amount)} · Reparto sobre la base: el profesional recibe {money(p.proNetMxn > 0 ? p.proNetMxn : (p.baseMxn > 0 ? p.baseMxn : p.amount) - Math.round((p.baseMxn > 0 ? p.baseMxn : p.amount) * 0.05))} (95%) · Comisión KYVA {money(p.commissionMxn > 0 ? p.commissionMxn : Math.round((p.baseMxn > 0 ? p.baseMxn : p.amount) * 0.05))} (5%)
+                </span>
+              )}
+              {p.kind === "subscription" && (p.ivaMxn ?? 0) > 0 && (
+                <span className="block text-xs text-[var(--faint)]">
+                  {t("iva.finalPrice")}: base {money2(p.baseMxn)} + {t("iva.iva")} {money2(p.ivaMxn)} = total {money2(p.amount)}
                 </span>
               )}
             </span>
             <span className="text-right">
-              <span className="block font-extrabold text-[var(--text)]">{money(p.amount)}</span>
+              <span className="block font-extrabold text-[var(--text)]">{money2(p.amount)}</span>
               <Chip tone="green">Confirmado (prueba)</Chip>
             </span>
           </li>
@@ -4954,9 +4966,13 @@ export function WalletView({ shell }: { shell: Shell }) {
     onError: (e) => setDepNotice(e instanceof Error ? e.message : "No se pudo registrar el depósito."),
   });
   const pendingWalletSlips = (mpMine.data?.payments ?? []).filter((p) => p.purpose === "wallet_deposit" && p.status === "pending");
+  // IVA (migración 0046): 16% IVA on the 2% deposit fee — the net is
+  // gross minus fee minus IVA (ej. $1,000 → $20 + $3.20 = $976.80).
   const depGross = Number(depAmount || 0);
   const depFee = Math.round(depGross * 0.02);
-  const depNet = depGross - depFee;
+  const depFeeIva = Math.round(depFee * 0.16 * 100) / 100;
+  const depTotalFee = Math.round((depFee + depFeeIva) * 100) / 100;
+  const depNet = Math.round((depGross - depTotalFee) * 100) / 100;
   const rows = wallet.data?.received ?? [];
   const payout = wallet.data?.payout;
   return (
@@ -5039,7 +5055,7 @@ export function WalletView({ shell }: { shell: Shell }) {
           <div>
             <label htmlFor="dep-amount" className={labelCls}>Meter dinero a mi wallet (MXN)</label>
             <input id="dep-amount" {...FIELDS.depositWallet.amount} type="number" inputMode="numeric" value={depAmount} onChange={(e) => setDepAmount(e.target.value)} placeholder="Ej. 1000" className={inputCls} />
-            <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Para qué sirve: con saldo en tu wallet pagas contrataciones y penalizaciones sin volver a pasar por el banco. Al depositar se cobra un cargo por depósito del 2% para KYVA; el resto se acredita íntegro a tu saldo.</p>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Para qué sirve: con saldo en tu wallet pagas contrataciones y penalizaciones sin volver a pasar por el banco. Al depositar se cobra un cargo por depósito del 2% para KYVA más el IVA del 16% sobre ese cargo; el resto se acredita a tu saldo.</p>
             <span className="mt-2 flex flex-wrap items-center gap-2" aria-hidden="true">
               <span className="logo-drift inline-flex"><CardLogos height={17} /></span>
               <span className="logo-drift-2 inline-flex"><SpeiLogo height={17} /></span>
@@ -5072,7 +5088,8 @@ export function WalletView({ shell }: { shell: Shell }) {
             <dl className="space-y-1.5 rounded-2xl bg-[var(--surface-2)] p-4 text-sm sm:col-span-2">
               <div className="flex justify-between gap-2"><dt className="text-[var(--dim)]">Depósito</dt><dd className="font-bold text-[var(--text)]">{money(depGross)}</dd></div>
               <div className="flex justify-between gap-2"><dt className="text-[var(--dim)]">Cargo por depósito KYVA · 2%</dt><dd className="font-bold text-[var(--text)]">−{money(depFee)}</dd></div>
-              <div className="flex justify-between gap-2 border-t border-[var(--border)] pt-1.5"><dt className="font-bold text-[var(--text)]">Se acredita a tu wallet</dt><dd className="font-extrabold text-[var(--accent-strong)]">{money(depNet)}</dd></div>
+              <div className="flex justify-between gap-2"><dt className="text-[var(--dim)]">{t("iva.iva")} sobre el cargo</dt><dd className="font-bold text-[var(--text)]">−{money2(depFeeIva)}</dd></div>
+              <div className="flex justify-between gap-2 border-t border-[var(--border)] pt-1.5"><dt className="font-bold text-[var(--text)]">Se acredita a tu wallet</dt><dd className="font-extrabold text-[var(--accent-strong)]">{money2(depNet)}</dd></div>
             </dl>
           )}
           <div className="sm:col-span-2">
@@ -5109,7 +5126,7 @@ export function WalletView({ shell }: { shell: Shell }) {
               {wallet.data?.deposits.map((d) => (
                 <li key={d.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-2)] px-3.5 py-2.5 text-sm">
                   <span className="text-[var(--dim)]">{fmtDateTime(d.createdAt)} · {payMethodLabel(d.method)} · Ref. {d.reference}</span>
-                  <span className="font-bold text-[var(--text)]">+{money(d.netMxn)} <span className="font-semibold text-[var(--faint)]">(depósito {money(d.grossMxn)} − 2% {money(d.feeMxn)})</span></span>
+                  <span className="font-bold text-[var(--text)]">+{money2(d.netMxn)} <span className="font-semibold text-[var(--faint)]">(depósito {money(d.grossMxn)} − 2% {money(d.feeMxn)} − {t("iva.iva")} {money2(d.feeIvaMxn ?? 0)})</span></span>
                 </li>
               ))}
             </ul>
@@ -5126,7 +5143,7 @@ export function WalletView({ shell }: { shell: Shell }) {
             <span className="min-w-0 flex-1">
               <span className="block truncate font-extrabold text-[var(--text)]">{p.contractTitle || "Servicio"}</span>
               <span className="block text-xs text-[var(--faint)]">Cliente: {p.clientName} · {fmtDateTime(p.createdAt)} · {payMethodLabel(p.method)} · Ref. {p.reference}</span>
-              <span className="block text-xs text-[var(--faint)]">Bruto {money(p.amount)} · Comisión KYVA 5%: −{money(p.commissionMxn)}{p.payoutReference ? ` · Liquidación ${p.payoutReference}` : ""}</span>
+              <span className="block text-xs text-[var(--faint)]">{t("iva.base")} {money2(p.baseMxn ?? p.amount)} + {t("iva.iva")} {money2(p.ivaMxn ?? 0)} = total {money2(p.amount)} · Comisión KYVA 5% (sobre la base): −{money(p.commissionMxn)}{p.payoutReference ? ` · Liquidación ${p.payoutReference}` : ""}</span>
             </span>
             <span className="text-right">
               <span className="block font-extrabold text-[var(--text)]">+{money(p.proNetMxn)}</span>
@@ -5402,15 +5419,15 @@ export function Accounting({ shell }: { shell: Shell }) {
   const exportCsv = () => {
     const esc = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
     const lines = [
-      ["Fecha", "Tipo", "Concepto", "Bruto (MXN)", "Comisión KYVA (MXN)", "Neto (MXN)", "Folio"].map(esc).join(","),
-      ...entries.map((e) => [fmtDate(e.date), e.kind, e.concept, e.gross, e.commission, e.net, e.reference].map(esc).join(",")),
+      ["Fecha", "Tipo", "Concepto", "Bruto base sin IVA (MXN)", "IVA 16% (MXN)", "Comisión KYVA (MXN)", "Neto (MXN)", "Folio"].map(esc).join(","),
+      ...entries.map((e) => [fmtDate(e.date), e.kind, e.concept, e.gross, e.iva ?? 0, e.commission, e.net, e.reference].map(esc).join(",")),
     ];
     download(`kyva-contabilidad-${selected?.month ?? "periodo"}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
   };
   const exportReport = () => {
     if (!selected) return;
-    const rows = entries.map((e) => `<tr><td>${fmtDate(e.date)}</td><td>${e.kind}</td><td>${e.concept}</td><td style="text-align:right">${money(e.gross)}</td><td style="text-align:right">${money(e.commission)}</td><td style="text-align:right">${money(e.net)}</td><td>${e.reference}</td></tr>`).join("");
-    const html = `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>KYVA · Mi contabilidad · ${monthLabel(selected.month)}</title><style>body{font-family:Arial,sans-serif;color:#111318;margin:32px}h1{font-size:20px}table{border-collapse:collapse;width:100%;margin-top:16px}th,td{border:1px solid #ccc;padding:6px 8px;font-size:12px;text-align:left}th{background:#eef0f3}.tot{margin-top:16px;font-size:13px;line-height:1.7}</style></head><body><h1>KYVA AGENCY — Mi contabilidad</h1><p>Profesional: ${shell.user!.name} · Periodo: ${monthLabel(selected.month)} · Generado: ${fmtDate(new Date().toISOString())}</p><div class="tot">Ingresos brutos: <b>${money(selected.grossIncome)}</b> · Comisión KYVA (5%): <b>${money(selected.commission)}</b> · Ingreso neto garantizado: <b>${money(selected.netIncome)}</b> · Retenido en KYVA ESCROW: <b>${money(selected.heldIncome)}</b> · Depósitos a wallet: <b>${money(selected.depositsGross)}</b> (cargo 2%: ${money(selected.depositsFee)}, acreditado: ${money(selected.depositsNet)}) · Créditos por referidos: <b>${money(selected.referralCredits)}</b> · Membresías pagadas: <b>${money(selected.subscriptionsPaid)}</b></div><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto</th><th>Bruto</th><th>Comisión</th><th>Neto</th><th>Folio</th></tr></thead><tbody>${rows || '<tr><td colspan="7">Sin movimientos en este mes.</td></tr>'}</tbody></table><p style="font-size:11px;color:#666">Documento generado desde los registros reales de KYVA (entorno de pruebas de KYVA PAY: ningún cargo es real todavía). Entrégalo a tu contador junto con tus CFDI.</p></body></html>`;
+    const rows = entries.map((e) => `<tr><td>${fmtDate(e.date)}</td><td>${e.kind}</td><td>${e.concept}</td><td style="text-align:right">${money(e.gross)}</td><td style="text-align:right">${money2(e.iva ?? 0)}</td><td style="text-align:right">${money(e.commission)}</td><td style="text-align:right">${money(e.net)}</td><td>${e.reference}</td></tr>`).join("");
+    const html = `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>KYVA · Mi contabilidad · ${monthLabel(selected.month)}</title><style>body{font-family:Arial,sans-serif;color:#111318;margin:32px}h1{font-size:20px}table{border-collapse:collapse;width:100%;margin-top:16px}th,td{border:1px solid #ccc;padding:6px 8px;font-size:12px;text-align:left}th{background:#eef0f3}.tot{margin-top:16px;font-size:13px;line-height:1.7}</style></head><body><h1>KYVA AGENCY — Mi contabilidad</h1><p>Profesional: ${shell.user!.name} · Periodo: ${monthLabel(selected.month)} · Generado: ${fmtDate(new Date().toISOString())}</p><div class="tot">Ingresos brutos (base, sin IVA): <b>${money(selected.grossIncome)}</b> · IVA 16% cobrado en tus contrataciones (impuesto, no es ingreso): <b>${money2(selected.ivaMxn ?? 0)}</b> · Comisión KYVA (5% sobre la base): <b>${money(selected.commission)}</b> · Ingreso neto garantizado: <b>${money(selected.netIncome)}</b> · Retenido en KYVA ESCROW: <b>${money(selected.heldIncome)}</b> · Depósitos a wallet: <b>${money(selected.depositsGross)}</b> (cargo 2%: ${money(selected.depositsFee)} + IVA sobre el cargo: ${money2(selected.depositsFeeIva ?? 0)}, acreditado: ${money2(selected.depositsNet)}) · Créditos por referidos: <b>${money(selected.referralCredits)}</b> · Membresías pagadas: <b>${money(selected.subscriptionsPaid)}</b></div><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto</th><th>Bruto (base)</th><th>IVA 16%</th><th>Comisión</th><th>Neto</th><th>Folio</th></tr></thead><tbody>${rows || '<tr><td colspan="8">Sin movimientos en este mes.</td></tr>'}</tbody></table><p style="font-size:11px;color:#666">Documento generado desde los registros reales de KYVA (entorno de pruebas de KYVA PAY: ningún cargo es real todavía). Entrégalo a tu contador junto con tus CFDI.</p></body></html>`;
     download(`kyva-contabilidad-${selected.month}.html`, html, "text/html;charset=utf-8");
   };
   return (
@@ -5438,12 +5455,14 @@ export function Accounting({ shell }: { shell: Shell }) {
           <p className="mt-2 text-xs text-[var(--faint)]">El reporte se descarga como página imprimible: ábrelo en tu navegador y elige “Guardar como PDF” al imprimir. El CSV se abre directo en Excel.</p>
           <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
             {[
-              { label: "Ingresos brutos del mes", value: money(selected.grossIncome) },
-              { label: "Comisión KYVA (5%)", value: money(selected.commission) },
+              { label: "Ingresos brutos del mes (base, sin IVA)", value: money(selected.grossIncome) },
+              { label: "IVA 16% cobrado en el mes (impuesto)", value: money2(selected.ivaMxn ?? 0) },
+              { label: "Comisión KYVA (5% sobre la base)", value: money(selected.commission) },
               { label: "Tu ingreso neto garantizado", value: money(selected.netIncome) },
               { label: "Retenido en KYVA ESCROW", value: money(selected.heldIncome) },
-              { label: "Depósitos a tu wallet", value: `${money(selected.depositsNet)} acreditados` },
+              { label: "Depósitos a tu wallet", value: `${money2(selected.depositsNet)} acreditados` },
               { label: "Cargo por depósitos (2%)", value: money(selected.depositsFee) },
+              { label: "IVA sobre el cargo por depósitos", value: money2(selected.depositsFeeIva ?? 0) },
               { label: "Créditos por referidos", value: money(selected.referralCredits) },
               { label: "Membresías que pagaste", value: money(selected.subscriptionsPaid) },
             ].map((c) => (
@@ -5460,7 +5479,8 @@ export function Accounting({ shell }: { shell: Shell }) {
                   <th className="px-4 py-3 font-extrabold">Fecha</th>
                   <th className="hidden px-4 py-3 font-extrabold md:table-cell">Tipo</th>
                   <th className="px-4 py-3 font-extrabold">Concepto</th>
-                  <th className="hidden px-4 py-3 text-right font-extrabold sm:table-cell">Bruto</th>
+                  <th className="hidden px-4 py-3 text-right font-extrabold sm:table-cell">Bruto (base)</th>
+                  <th className="hidden px-4 py-3 text-right font-extrabold lg:table-cell">IVA 16%</th>
                   <th className="hidden px-4 py-3 text-right font-extrabold lg:table-cell">Comisión</th>
                   <th className="px-4 py-3 text-right font-extrabold">Neto</th>
                   <th className="hidden px-4 py-3 font-extrabold lg:table-cell">Folio</th>
@@ -5473,19 +5493,20 @@ export function Accounting({ shell }: { shell: Shell }) {
                     <td className="hidden px-4 py-2.5 font-semibold text-[var(--text)] md:table-cell">{e.kind}</td>
                     <td className="px-4 py-2.5 text-[var(--dim)]">{e.concept}<span className="block text-xs text-[var(--faint)] md:hidden">{e.kind} · {e.reference}</span></td>
                     <td className="hidden px-4 py-2.5 text-right font-semibold text-[var(--text)] sm:table-cell">{money(e.gross)}</td>
+                    <td className="hidden px-4 py-2.5 text-right text-[var(--dim)] lg:table-cell">{(e.iva ?? 0) ? money2(e.iva ?? 0) : "—"}</td>
                     <td className="hidden px-4 py-2.5 text-right text-[var(--dim)] lg:table-cell">{e.commission ? `−${money(e.commission)}` : "—"}</td>
                     <td className="px-4 py-2.5 text-right font-extrabold text-[var(--text)]">{money(e.net)}</td>
                     <td className="hidden px-4 py-2.5 text-xs text-[var(--faint)] lg:table-cell">{e.reference}</td>
                   </tr>
                 ))}
                 {entries.length === 0 && (
-                  <tr><td colSpan={7} className="px-4 py-6 text-center text-[var(--dim)]">Sin movimientos en {monthLabel(selected.month)}. Cuando cobres contrataciones o fondees tu wallet, aparecerán aquí con su folio.</td></tr>
+                  <tr><td colSpan={8} className="px-4 py-6 text-center text-[var(--dim)]">Sin movimientos en {monthLabel(selected.month)}. Cuando cobres contrataciones o fondees tu wallet, aparecerán aquí con su folio.</td></tr>
                 )}
               </tbody>
             </table>
           </div>
           <p className="mt-4 text-xs leading-relaxed text-[var(--faint)]">
-            Últimos 12 meses en total: bruto {money(acc.data.totals.grossIncome)} · comisión KYVA {money(acc.data.totals.commission)} · tu neto garantizado {money(acc.data.totals.netIncome)} · retenido en escrow {money(acc.data.totals.heldIncome)} · referidos {money(acc.data.totals.referralCredits)}. KYVA PAY opera en entorno de pruebas: los importes son registros con folio, ningún cargo es real todavía.
+            Últimos 12 meses en total: bruto (base, sin IVA) {money(acc.data.totals.grossIncome)} · IVA 16% cobrado {money2(acc.data.totals.ivaMxn ?? 0)} (impuesto, no es ingreso) · comisión KYVA {money(acc.data.totals.commission)} · tu neto garantizado {money(acc.data.totals.netIncome)} · retenido en escrow {money(acc.data.totals.heldIncome)} · referidos {money(acc.data.totals.referralCredits)}. KYVA PAY opera en entorno de pruebas: los importes son registros con folio, ningún cargo es real todavía.
           </p>
         </>
       )}
@@ -5687,14 +5708,15 @@ export function Membership({ shell }: { shell: Shell }) {
   const subPayments = (payments.data?.payments ?? []).filter((p) => p.kind === "subscription");
   const isCompany = shell.user?.accountType === "company";
   const planName = (plan: string) => (plan === "client" ? "KYVA CLIENT" : plan === "professional" ? "KYVA PROFESSIONAL" : "KYVA BUSINESS");
-  // Companies manage KYVA BUSINESS ($99, both sides); a legacy $50
-  // role plan only shows when one already exists on the account.
-  // Personal accounts manage the two $50 role plans.
+  // Companies manage KYVA BUSINESS ($120, both sides); a legacy $50
+  // role plan only shows when one already exists on the account, and
+  // it keeps its own stored price (never repriced). Personal accounts
+  // manage the two $75 role plans (final prices with IVA included).
   const planDefs = (
     [
-      { key: "client", name: "KYVA CLIENT", price: 50 },
-      { key: "professional", name: "KYVA PROFESSIONAL", price: 50 },
-      { key: "company", name: "KYVA BUSINESS", price: 99 },
+      { key: "client", name: "KYVA CLIENT", price: 75 },
+      { key: "professional", name: "KYVA PROFESSIONAL", price: 75 },
+      { key: "company", name: "KYVA BUSINESS", price: 120 },
     ] as const
   ).filter((p) => {
     if (p.key === "company") return isCompany || shell.subscriptions.some((s) => s.plan === "company");
@@ -5721,7 +5743,7 @@ export function Membership({ shell }: { shell: Shell }) {
               {sub ? (
                 <>
                   <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-3">
-                    <div><dt className="font-bold text-[var(--faint)]">Precio</dt><dd className="font-extrabold text-[var(--text)]">${price} MXN / mes</dd></div>
+                    <div><dt className="font-bold text-[var(--faint)]">Precio</dt><dd className="font-extrabold text-[var(--text)]">${sub.priceMxn} MXN / mes</dd><dd className="mt-0.5 text-xs font-semibold text-[var(--dim)]">{t("iva.base")} {money2(sub.baseMxn)} + {t("iva.iva")} {money2(sub.ivaMxn)} · {t("iva.included")}</dd></div>
                     <div><dt className="font-bold text-[var(--faint)]">Inicio</dt><dd className="font-semibold text-[var(--text)]">{fmtDate(sub.startedAt)}</dd></div>
                     <div><dt className="font-bold text-[var(--faint)]">Vigente hasta</dt><dd className="font-semibold text-[var(--text)]">{fmtDate(sub.currentPeriodEnd)}</dd></div>
                   </dl>
@@ -5736,7 +5758,7 @@ export function Membership({ shell }: { shell: Shell }) {
                 </>
               ) : (
                 <>
-                  <p className="mt-3 text-sm text-[var(--dim)]">Actívala por ${price} MXN al mes y desbloquea la mensajería privada y tus herramientas de gestión.</p>
+                  <p className="mt-3 text-sm text-[var(--dim)]">Actívala por ${price} MXN al mes ({t("iva.finalPrice").toLowerCase()}: base {money2(Math.round((price / 1.16) * 100) / 100)} + IVA {money2(Math.round((price - price / 1.16) * 100) / 100)}) y desbloquea la mensajería privada y tus herramientas de gestión.</p>
                   <button type="button" onClick={() => shell.go({ name: "checkout", kind: "plan", plan, title: name, amount: price })} className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Activar {name}</button>
                 </>
               )}
@@ -6055,6 +6077,16 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   const contracts = useQuery({ queryKey: ["contracts", userId], queryFn: () => api.listContracts({ userId }), enabled: kind === "contract" });
   const contract = contracts.data?.contracts.find((c) => c.id === contractId);
   const total = kind === "contract" ? (contract?.amount ?? 0) : amount;
+  // IVA (migración 0046): a contract's price is the BASE and the client
+  // pays base × 1.16; a membership price is FINAL with IVA included
+  // (base = total / 1.16). The 95/5 split is always on the base.
+  // money2 keeps the centavos visible ($64.66 + $10.34 = $75.00).
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const base = kind === "contract" ? total : round2(total / 1.16);
+  const iva = kind === "contract" ? round2(total * 0.16) : round2(total - base);
+  const totalPay = kind === "contract" ? round2(total + iva) : total;
+  const commission = Math.round(base * 0.05);
+  const proNet = base - commission;
   const displayTitle = kind === "contract" ? (contract?.title ?? title) : title;
   const referral = useQuery({ queryKey: ["referralInfo", userId], queryFn: () => api.referralInfo({ userId }), enabled: kind === "contract" });
   const discountPending = kind === "contract" && (referral.data?.myDiscountPending ?? false) && total > (referral.data?.discountMxn ?? 100);
@@ -6185,7 +6217,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
                 ? "Tu pago quedó protegido con KYVA ESCROW: el profesional recibe su 95% cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes. El detalle está en tu contratación."
                 : "El pago quedó registrado con KYVA PAY y la liquidación del profesional quedó garantizada al instante (historial verificado). Tu comprobante está en Mis pagos."
               : "Tu membresía quedó activa por 30 días. El comprobante está en Mis pagos y la vigencia en Mi membresía."}
-            {kind === "contract" && (done.discountApplied ?? 0) > 0 && ` Se aplicó tu descuento de referido de ${money(done.discountApplied ?? 0)}, cubierto por KYVA: tu total a pagar fue ${money(total - (done.discountApplied ?? 0))}.`}
+            {kind === "contract" && (done.discountApplied ?? 0) > 0 && ` Se aplicó tu descuento de referido de ${money(done.discountApplied ?? 0)}, cubierto por KYVA: tu total a pagar fue ${money(totalPay - (done.discountApplied ?? 0))}.`}
           </p>
           <p className="mt-3 text-sm font-bold text-[var(--text)]">Referencia: {done.reference}</p>
           <p className="mt-1 text-xs text-[var(--faint)]">Operación registrada en el entorno de pruebas de KYVA PAY: no se realizó ningún cargo real.</p>
@@ -6256,20 +6288,25 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
             {kind === "contract" && contract && <p className="text-sm text-[var(--dim)]">Profesional: {contract.professionalName}</p>}
             {kind === "plan" && <p className="text-sm text-[var(--dim)]">Renovación mensual · Cancela cuando quieras</p>}
           </div>
-          <p className="text-2xl font-extrabold text-[var(--text)]">{money(total)}</p>
+          <p className="text-2xl font-extrabold text-[var(--text)]">{money2(totalPay)}</p>
         </div>
         <dl className="space-y-1.5 py-4 text-sm">
-          <div className="flex justify-between"><dt className="text-[var(--dim)]">{kind === "contract" ? "Precio del servicio" : "Membresía mensual"}</dt><dd className="font-bold text-[var(--text)]">{money(total)}</dd></div>
+          <div className="flex justify-between"><dt className="text-[var(--dim)]">{kind === "contract" ? "Precio del servicio (base)" : "Membresía mensual (precio final)"}</dt><dd className="font-bold text-[var(--text)]">{money2(kind === "contract" ? base : total)}</dd></div>
+          {kind === "plan" && (
+            <div className="flex justify-between"><dt className="text-[var(--dim)]">{t("iva.base")}</dt><dd className="font-bold text-[var(--text)]">{money2(base)}</dd></div>
+          )}
+          <div className="flex justify-between"><dt className="text-[var(--dim)]">{t("iva.iva")}</dt><dd className="font-bold text-[var(--text)]">{money2(iva)}</dd></div>
           {kind === "contract" ? (
             <>
-              <div className="flex justify-between"><dt className="text-[var(--dim)]">El profesional recibe (95%)</dt><dd className="font-bold text-[var(--text)]">{money(total - Math.round(total * 0.05))}</dd></div>
-              <div className="flex justify-between"><dt className="text-[var(--dim)]">Comisión KYVA (5%, vía Stripe Connect)</dt><dd className="font-bold text-[var(--text)]">{money(Math.round(total * 0.05))}</dd></div>
+              <div className="flex justify-between"><dt className="text-[var(--dim)]">{t("iva.proNet")}</dt><dd className="font-bold text-[var(--text)]">{money2(proNet)}</dd></div>
+              <div className="flex justify-between"><dt className="text-[var(--dim)]">{t("iva.kyvaFee")} (vía Stripe Connect)</dt><dd className="font-bold text-[var(--text)]">{money2(commission)}</dd></div>
             </>
           ) : (
-            <div className="flex justify-between"><dt className="text-[var(--dim)]">Destino</dt><dd className="font-bold text-[var(--text)]">Íntegra a KYVA, sin reparto</dd></div>
+            <div className="flex justify-between"><dt className="text-[var(--dim)]">Destino</dt><dd className="font-bold text-[var(--text)]">{t("iva.toKyva")}, sin reparto</dd></div>
           )}
-          <div className="flex justify-between border-t border-[var(--border)] pt-2"><dt className="font-extrabold text-[var(--text)]">Total a pagar</dt><dd className="font-extrabold text-[var(--text)]">{money(total)}</dd></div>
+          <div className="flex justify-between border-t border-[var(--border)] pt-2"><dt className="font-extrabold text-[var(--text)]">{t("iva.total")}</dt><dd className="font-extrabold text-[var(--text)]">{money2(totalPay)}</dd></div>
         </dl>
+        <p className="mb-4 text-xs leading-relaxed text-[var(--dim)]">{kind === "contract" ? t("iva.contractNote") : t("iva.membershipNote")}</p>
         {kind === "contract" && (
           <p className="mb-4 flex items-start gap-2 rounded-xl bg-[var(--green-soft)] px-3.5 py-2.5 text-xs font-semibold leading-relaxed text-[#14704f]">
             <ShieldCheck size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
@@ -6279,7 +6316,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
         {discountPending && (
           <p className="mb-4 flex items-start gap-2 rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-xs font-semibold leading-relaxed text-[var(--accent-strong)]">
             <BadgeCheck size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
-            Tienes un descuento de referido de {money(referral.data?.discountMxn ?? 100)} para esta, tu primera contratación: se aplica al pagar y KYVA cubre la diferencia — el profesional recibe su 95% completo. Tu total a pagar será {money(total - (referral.data?.discountMxn ?? 100))}.
+            Tienes un descuento de referido de {money(referral.data?.discountMxn ?? 100)} para esta, tu primera contratación: se aplica al pagar y KYVA cubre la diferencia — el profesional recibe su 95% completo. Tu total a pagar será {money(totalPay - (referral.data?.discountMxn ?? 100))}.
           </p>
         )}
 
@@ -9090,7 +9127,7 @@ export function Admin({ shell }: { shell: Shell }) {
             [t("deploy.build"), data.data.deployment.buildCommand],
             [t("deploy.output"), data.data.deployment.outputDirectory],
             [t("deploy.payments"), t("deploy.paymentsTest")],
-            [t("deploy.commission"), `${Math.round(data.data.deployment.commissionRate * 100)}% KYVA · 95% profesional · membresías $50 íntegras a KYVA`],
+            [t("deploy.commission"), `${Math.round(data.data.deployment.commissionRate * 100)}% KYVA · 95% profesional · membresías $75/$120 (base, sin IVA) íntegras a KYVA`],
             [t("deploy.ssl"), data.data.deployment.ssl],
           ] as Array<[string, string]>).map(([label, value]) => (
             <div key={label} className="rounded-xl bg-[var(--surface-2)] p-3.5">
@@ -9784,12 +9821,13 @@ function SuperAdminStats({ superAdminId }: { superAdminId: number }) {
       <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
         <p className="text-sm font-extrabold text-[var(--text)]">Desglose del dinero para KYVA</p>
         <ul className="mt-3 space-y-2 text-sm">
-          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Comisiones del 5% en contrataciones (pagos confirmados)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.serviceCommissionMxn)}</span></li>
-          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Membresías $50 MXN/mes (pagos confirmados, íntegras para KYVA)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.subscriptionRevenueMxn)}</span></li>
-          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Cargo del 2% por depósitos a KYVA WALLET</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.walletFeeMxn)}</span></li>
-          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Patrocinios activos (ingreso mensual recurrente, {d.money.activeSponsorships} activos)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.sponsorshipMrrMxn)}</span></li>
-          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Donaciones completadas ({d.money.donationsCount})</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.donationsTotalMxn)}</span></li>
-          <li className="flex items-center justify-between gap-3 border-t border-[var(--border)] pt-2"><span className="font-extrabold text-[var(--text)]">Total para KYVA</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.totalMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Comisiones del 5% en contrataciones (sobre la base sin IVA, pagos confirmados)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.serviceCommissionMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Membresías $75/$120 MXN/mes (base sin IVA, pagos confirmados, íntegras para KYVA)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money2(d.money.subscriptionRevenueMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Cargo del 2% por depósitos a KYVA WALLET (sin IVA)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.walletFeeMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Patrocinios activos (base sin IVA, ingreso mensual recurrente, {d.money.activeSponsorships} activos)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.sponsorshipMrrMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">Donaciones completadas ({d.money.donationsCount}, sin IVA)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money(d.money.donationsTotalMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3 border-t border-[var(--border)] pt-2"><span className="font-extrabold text-[var(--text)]">Total para KYVA (sin IVA)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money2(d.money.totalMxn)}</span></li>
+          <li className="flex items-center justify-between gap-3"><span className="text-[var(--dim)]">IVA 16% cobrado (impuesto para el SAT, no es ingreso de KYVA)</span><span className="shrink-0 font-extrabold text-[var(--text)]">{money2(d.money.ivaCollectedMxn ?? 0)}</span></li>
         </ul>
       </div>
     </section>

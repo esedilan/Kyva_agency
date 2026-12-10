@@ -13,7 +13,7 @@ import type { Shell } from "./types";
 import {
 Avatar, AttachmentGallery, AttachmentPicker, Chip, CountUp, DragRail, EmptyState, FIELDS, Kubi, LevelBadge, Logo, PasswordChecklist, PasswordField, PlanFlowStepper, ShareButtons, availabilityInfo, modalityLabel,
 ProCard, RequestCard, Reveal, Stars, TrustPassport, urgencyLabel, passwordMeetsPolicy,
-VerifiedBadges, fmtDate, fmtSize, money, moneyShort, useParallax, useTopOnSwap, COUNTRIES, placeLabel, type Profile
+VerifiedBadges, fmtDate, fmtSize, money, money2, moneyShort, useParallax, useTopOnSwap, COUNTRIES, placeLabel, type Profile
 } from "./ui";
 import { categoryImage, heroPros, phone3d, shield3d } from "./catimg";
 import { cmsHidden, cmsImage, cmsText } from "./cms";
@@ -1933,9 +1933,14 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
               <span className="inline-flex items-center gap-1"><Sparkles size={14} aria-hidden="true" /> {profile.successStoriesCount} {t("dir.stories")}</span>
               <span className="inline-flex items-center gap-1"><CalendarClock size={14} aria-hidden="true" /> {profile.activeProjectsCount} {profile.activeProjectsCount === 1 ? t("dir.activeProject") : t("dir.activeProjects")}</span>
               {isOwn && (
-                <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="glass-chip inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-extrabold text-white transition hover:opacity-90">
-                  {t("profile.changeCover")}
-                </button>
+                <>
+                  <button type="button" onClick={() => shell.go({ name: "publishProject" })} className="glass-chip inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-3 py-1.5 text-[12px] font-extrabold text-white transition hover:opacity-90">
+                    {t("projects.publishCta")}
+                  </button>
+                  <button type="button" onClick={() => shell.go({ name: "profileEdit" })} className="glass-chip inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-extrabold text-white transition hover:opacity-90">
+                    {t("profile.changeCover")}
+                  </button>
+                </>
               )}
             </div>
         </div>
@@ -3432,7 +3437,7 @@ export function RequestDetail({ shell, requestId }: { shell: Shell; requestId: n
       {needsProPlan && (
         <section className="mt-6 rounded-[var(--radius)] border border-[#f0d9a8] bg-[var(--amber-soft)] p-5">
           <h2 className="font-extrabold text-[var(--text)]">¿Quieres enviar una propuesta?</h2>
-          <p className="mt-1 text-sm text-[var(--dim)]">Enviar propuestas y conversar con clientes requiere KYVA PROFESSIONAL activo ($50 MXN/mes). Explorar solicitudes siempre es gratis.</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">Enviar propuestas y conversar con clientes requiere KYVA PROFESSIONAL activo ($75 MXN/mes, precio final con IVA incluido). Explorar solicitudes siempre es gratis.</p>
           <button type="button" onClick={() => shell.go({ name: "plans" })} className="mt-3 rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Ver KYVA PROFESSIONAL</button>
         </section>
       )}
@@ -3597,7 +3602,7 @@ export function Plans({ shell }: { shell: Shell }) {
       key: "client",
       name: "KYVA CLIENT",
       tagline: "Para quien contrata servicios",
-      price: 50,
+      price: 75,
       items: [
         "Navegación y consulta de perfiles siempre gratuitas",
         "Publicación gratuita de solicitudes",
@@ -3611,7 +3616,7 @@ export function Plans({ shell }: { shell: Shell }) {
       key: "professional",
       name: "KYVA PROFESSIONAL",
       tagline: "Para quien ofrece servicios",
-      price: 50,
+      price: 75,
       items: [
         "Perfil profesional y publicación de servicios",
         "Presencia en el marketplace y buscador",
@@ -3625,7 +3630,7 @@ export function Plans({ shell }: { shell: Shell }) {
       key: "company",
       name: "KYVA BUSINESS",
       tagline: "Para empresas: solicita y ofrece con una sola membresía",
-      price: 99,
+      price: 120,
       items: [
         "Todo lo de KYVA CLIENT y KYVA PROFESSIONAL",
         "Publica solicitudes y proyectos con la misma cuenta",
@@ -3685,17 +3690,17 @@ export function Plans({ shell }: { shell: Shell }) {
             </p>
             <div className="blur-in mt-6 flex flex-wrap items-end gap-x-5 gap-y-2" style={{ animationDelay: "470ms" }}>
               <p className="leading-none">
-                <span className="text-[44px] font-extrabold tracking-tight">{money(50)}</span>
+                <span className="text-[44px] font-extrabold tracking-tight">{money(75)}</span>
                 <span className="ml-2 text-sm font-bold text-white/60">/ mes por rol</span>
               </p>
               <p className="pb-1 text-xs font-semibold leading-snug text-white/50">
-                Comisión transparente del 5% solo<br />cuando se concreta una contratación.<br />KYVA BUSINESS: {money(99)} / mes, ambos lados.
+                Comisión transparente del 5% sobre el precio sin IVA,<br />solo cuando se concreta una contratación.<br />KYVA BUSINESS: {money(120)} / mes, ambos lados.<br />Precios finales con IVA incluido.
               </p>
             </div>
             <div className="blur-in mt-7 flex flex-wrap gap-3" style={{ animationDelay: "540ms" }}>
-              {heroCta("client", "KYVA CLIENT", 50, true)}
-              {heroCta("professional", "KYVA PROFESSIONAL", 50, false)}
-              {heroCta("company", "KYVA BUSINESS", 99, false)}
+              {heroCta("client", "KYVA CLIENT", 75, true)}
+              {heroCta("professional", "KYVA PROFESSIONAL", 75, false)}
+              {heroCta("company", "KYVA BUSINESS", 120, false)}
             </div>
             <p className="blur-in mt-4 text-xs font-medium text-white/45" style={{ animationDelay: "600ms" }}>
               Explorar el marketplace y publicar solicitudes siempre es gratis.
@@ -3714,7 +3719,8 @@ export function Plans({ shell }: { shell: Shell }) {
               </p>
               {/* money() already returns "$50 MXN" — the "MXN" suffix
                   here duplicated the currency ("$50 MXN MXN / mes"). */}
-              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(50)} <span className="text-xs font-bold text-white/55">/ mes</span></p>
+              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(75)} <span className="text-xs font-bold text-white/55">/ mes</span></p>
+              <p className="mt-1 text-[11px] font-semibold text-white/55">{t("iva.base")} {money2(64.66)} + {t("iva.iva")} {money2(10.34)} · {t("iva.included")}</p>
               <ul className="mt-3.5 space-y-1.5 text-xs font-semibold text-white/80">
                 <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Perfil y servicios en el marketplace</li>
                 <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Recibes el 95% de cada contratación</li>
@@ -3728,7 +3734,8 @@ export function Plans({ shell }: { shell: Shell }) {
               </p>
               {/* Same duplicated currency as the PROFESSIONAL pass above:
                   money() already includes "MXN". */}
-              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(50)} <span className="text-xs font-bold text-white/55">/ mes</span></p>
+              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(75)} <span className="text-xs font-bold text-white/55">/ mes</span></p>
+              <p className="mt-1 text-[11px] font-semibold text-white/55">{t("iva.base")} {money2(64.66)} + {t("iva.iva")} {money2(10.34)} · {t("iva.included")}</p>
               <ul className="mt-3.5 space-y-1.5 text-xs font-semibold text-white/80">
                 <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Publica solicitudes gratis y compara propuestas</li>
                 <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Chat privado KYVA CONNECT, cifrado de extremo a extremo</li>
@@ -3780,7 +3787,7 @@ export function Plans({ shell }: { shell: Shell }) {
           Tienes dos opciones, siempre explicadas antes de confirmar: <strong className="font-bold text-[var(--text)]">1)</strong> pagar
           también la membresía del otro rol y conservar todo, o <strong className="font-bold text-[var(--text)]">2)</strong> cambiar
           gratis, con lo cual los datos de tu rol anterior (tu perfil de proveedor y tus servicios, o tus solicitudes abiertas)
-          se borran de forma permanente y no podrán recuperarse. Las empresas usan KYVA BUSINESS ($99 MXN/mes) con ambos lados incluidos y no cambian de rol.
+          se borran de forma permanente y no podrán recuperarse. Las empresas usan KYVA BUSINESS ($120 MXN/mes, precio final con IVA incluido) con ambos lados incluidos y no cambian de rol.
         </p>
       </div>
       <div className="mt-8 grid gap-5 md:grid-cols-2 lg:grid-cols-3">
@@ -3790,6 +3797,7 @@ export function Plans({ shell }: { shell: Shell }) {
             <div key={p.key} className="flex flex-col rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-7">
               <p className="text-xs font-extrabold tracking-[0.22em] text-[var(--accent)]">{p.name}</p>
               <p className="mt-3 text-4xl font-extrabold text-[var(--text)]">{money(p.price)} <span className="text-base font-bold text-[var(--faint)]">/ mes</span></p>
+              <p className="mt-1 text-xs font-semibold text-[var(--dim)]">{t("iva.base")} {money2(Math.round((p.price / 1.16) * 100) / 100)} + {t("iva.iva")} {money2(Math.round((p.price - p.price / 1.16) * 100) / 100)} · {t("iva.finalPrice")}</p>
               <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{p.tagline}</p>
               <ul className="mt-5 flex-1 space-y-2.5 text-sm font-medium text-[var(--text)]">
                 {p.items.map((i) => (
@@ -3820,7 +3828,7 @@ export function Plans({ shell }: { shell: Shell }) {
       </div>
       <div className="mt-8 grid gap-4 sm:grid-cols-3">
         {[
-          { Icon: ShieldCheck, t: "Sin patrones engañosos", d: "El precio es el precio: $50 MXN al mes por rol, $99 para empresas. La vigencia se muestra siempre en tu panel." },
+          { Icon: ShieldCheck, t: "Sin patrones engañosos", d: "El precio es el precio: $75 MXN al mes por rol, $120 para empresas, precios finales con IVA incluido. La vigencia se muestra siempre en tu panel." },
           { Icon: CreditCard, t: "Tarjeta, SPEI, Mercado Pago y OXXO", d: "Paga tu membresía y tus contrataciones con tarjeta, transferencia SPEI, Mercado Pago o en OXXO dentro de KYVA PAY. Después de una contratación completada puedes pedir tu CFDI." },
           { Icon: Zap, t: "Activa al instante", d: "En el entorno de pruebas la activación es inmediata; tus comprobantes quedan en Mis pagos." },
         ].map(({ Icon, t, d }) => (
@@ -3954,7 +3962,7 @@ export function Help({ shell }: { shell: Shell }) {
     { t: "Garantía KYVA y pago protegido", d: "En relaciones nuevas tu pago queda retenido con KYVA ESCROW y se libera al aprobar la entrega o a las 48 horas; los profesionales con historial verificado cobran su 95% garantizado al instante. Lee las reglas completas: qué cubre, plazos y cómo se resuelve.", action: () => shell.go({ name: "guarantee" }), cta: "Leer la Garantía KYVA" },
     { t: "KYVA VERIFIED", d: "Correo, teléfono, identidad y credenciales son verificaciones distintas. Envía tu documentación desde el centro de verificación y un administrador la revisa.", action: () => shell.go({ name: "verification" }), cta: "Centro de verificación" },
     { t: "Disputas y reembolsos", d: "Desde el detalle de una contratación puedes solicitar reembolso o abrir una disputa. El equipo KYVA revisa el caso con el historial de la conversación y los comprobantes. Si el reembolso se aprueba, recibes el 100% del importe: KYVA solo conserva su comisión del 5% en contrataciones completadas.", action: () => shell.go({ name: "contracts" }), cta: "Abrir mis contrataciones" },
-    { t: "Membresías", d: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $50 MXN/mes cada una, se renuevan de forma transparente y se cancelan en un paso desde tu panel, sin cargos ocultos.", action: () => shell.go({ name: "plans" }), cta: "Ver planes" },
+    { t: "Membresías", d: "KYVA CLIENT y KYVA PROFESSIONAL cuestan $75 MXN/mes cada una (precio final con IVA incluido), se renuevan de forma transparente y se cancelan en un paso desde tu panel, sin cargos ocultos.", action: () => shell.go({ name: "plans" }), cta: "Ver planes" },
     { t: "Invita y gana $100", d: "Comparte tu código de referido desde tu panel: cuando tu invitado complete su primera contratación, ambos reciben $100 MXN reales en su KYVA WALLET. Tu invitado además paga $100 MXN menos en esa primera contratación, y KYVA cubre la diferencia.", action: () => shell.go({ name: "dashboard" }), cta: "Ver mi código de referido" },
     { t: shell.lang === "en" ? "Suspended account: 30 days to appeal" : "Cuenta suspendida: 30 días para apelar", d: shell.lang === "en" ? "If your account is suspended, sign in and you will see the reason and the 30-day deadline. File your appeal from that screen with your version and evidence images. If it is upheld, your chats and everything you had are restored exactly as you left them; if 30 days pass without an appeal, or it is rejected, the account is permanently deleted and you are banned for life." : "Si tu cuenta está suspendida, al iniciar sesión verás el motivo y la fecha límite de 30 días. Apela desde esa pantalla con tu versión y evidencia en imágenes. Si sale a tu favor, tus chats y todo lo que tenías se restablecen como los dejaste; si pasan 30 días sin apelar, o no procede, la cuenta se elimina de forma permanente y quedas vetado de por vida.", action: () => shell.go({ name: "login" }), cta: shell.lang === "en" ? "Sign in to appeal" : "Iniciar sesión para apelar" },
     { t: shell.lang === "en" ? "Appeal a lifetime ban" : "Apelar un veto de por vida", d: shell.lang === "en" ? "If your account was permanently deleted and you were banned, appeal the ban from the public form — no sign-in needed. If it is upheld, the ban is lifted and you can register again with a new account; the deleted account cannot be restored." : "Si tu cuenta fue eliminada de forma permanente y quedaste vetado, apela el veto desde el formulario público, sin iniciar sesión. Si sale a tu favor se levanta el veto y podrás volver a registrarte con una cuenta nueva; la cuenta eliminada no se puede restaurar.", action: () => shell.go({ name: "ban-appeal" }), cta: shell.lang === "en" ? "Appeal the ban" : "Apelar el veto" },
@@ -4041,8 +4049,8 @@ export function Help({ shell }: { shell: Shell }) {
 /**
  * TÉRMINOS Y CONDICIONES — the platform's complete legal section.
  * Every clause restates a rule the platform actually enforces in code
- * (5% commission kept only on completed contracts, $50 MXN memberships
- * per role, 2% KYVA WALLET deposit fee, verified = cédula profesional
+ * (5% commission kept only on completed contracts, $75/$120 MXN memberships
+ * per role/company with IVA included, 2% KYVA WALLET deposit fee + IVA, verified = cédula profesional
  * comprobada, reviews only from completed paid contracts, KYVA PAY in
  * test mode until live charging is expressly activated, sponsorship
  * never buys ranking/reviews/verification). Nothing here promises a
@@ -4075,7 +4083,7 @@ export function TermsPage({ shell }: { shell: Shell }) {
     {
       title: "4. Membresías y suscripciones",
       body: [
-        "Explorar, registrarse y publicar es gratuito. Las membresías KYVA CLIENT y KYVA PROFESSIONAL cuestan $50.00 MXN mensuales cada una, por rol: la membresía de un rol no cubre el otro. El precio vigente es siempre el publicado en la sección de Planes antes de confirmar el pago.",
+        "Explorar, registrarse y publicar es gratuito. Las membresías KYVA CLIENT y KYVA PROFESSIONAL cuestan $75.00 MXN mensuales cada una, por rol, precio final con IVA incluido (base $64.66 + IVA $10.34); KYVA BUSINESS cuesta $120.00 MXN mensuales (base $103.45 + IVA $16.55). La membresía de un rol no cubre el otro. El precio vigente es siempre el publicado en la sección de Planes antes de confirmar el pago.",
         "La membresía se renueva mensualmente mientras no la canceles. Puedes cancelarla en cualquier momento desde tu panel, en un solo paso y sin penalización; la cancelación detiene renovaciones futuras y no genera reembolso del periodo ya pagado, salvo lo dispuesto en la sección 10.",
         "Cambiar de rol: si cambias de un rol con membresía pagada a un rol sin membresía, la plataforma te ofrece antes (a) activar también la membresía del nuevo rol y conservar todo, o (b) cambiar gratis aceptando que se cancelará la suscripción del rol anterior y se eliminarán de forma permanente los datos propios de ese rol (perfil y servicios de profesional, o solicitudes abiertas de cliente). Los contratos y comprobantes de pago nunca se eliminan, porque también son registros de la contraparte. La regla se muestra siempre antes de confirmar el cambio.",
       ],
@@ -4099,8 +4107,8 @@ export function TermsPage({ shell }: { shell: Shell }) {
     {
       title: "7. Precios y comisión de la plataforma",
       body: [
-        "Por cada contratación pagada, KYVA cobra una comisión del 5% sobre el importe, que se descuenta del pago: el Profesional recibe el 95% y KYVA el 5%. El desglose completo (precio, importe del Profesional y comisión) se muestra antes de pagar y en el comprobante de ambas partes. No existen cargos ocultos por publicar propuestas ni por contactar: KYVA no vende créditos por propuesta o contacto.",
-        "Las membresías ($50 MXN mensuales) se cobran íntegras a favor de KYVA. Los precios se expresan en pesos mexicanos (MXN) e incluyen los impuestos que les correspondan conforme a la legislación fiscal aplicable; los comprobantes y registros de cada operación permanecen disponibles en tu cuenta.",
+        "Por cada contratación pagada, KYVA cobra una comisión del 5% sobre el precio base sin IVA, que se descuenta del pago: el Profesional recibe el 95% de la base y KYVA el 5%. Al precio acordado (base) se le suma el IVA del 16% al cobrar, así que el cliente paga base + IVA. El desglose completo (base, IVA, total, importe del Profesional y comisión) se muestra antes de pagar y en el comprobante de ambas partes. No existen cargos ocultos por publicar propuestas ni por contactar: KYVA no vende créditos por propuesta o contacto.",
+        "Las membresías ($75 MXN mensuales por rol, $120 para empresas) se cobran íntegras a favor de KYVA sobre su base sin IVA; el IVA es impuesto y se destina a las obligaciones fiscales que correspondan. Los precios se expresan en pesos mexicanos (MXN) e incluyen el IVA del 16% conforme a la legislación fiscal aplicable; los comprobantes y registros de cada operación permanecen disponibles en tu cuenta.",
       ],
     },
     {
@@ -5084,7 +5092,7 @@ export function Register({ shell }: { shell: Shell }) {
       </div>
       <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3.5 py-3 text-xs font-medium leading-relaxed text-[var(--dim)]">
         Elige cómo empiezas; podrás usar el otro rol cuando quieras. Solo recuerda la regla, sin sorpresas:
-        cada rol tiene su propia membresía de $50 MXN al mes. Si pagas la de un rol y luego quieres cambiar,
+        cada rol tiene su propia membresía de $75 MXN al mes (precio final con IVA incluido). Si pagas la de un rol y luego quieres cambiar,
         podrás pagar también la del otro rol y conservar todo, o cambiar gratis borrando de forma permanente
         los datos del rol anterior (no podrán recuperarse). El cambio nunca es automático ni silencioso:
         siempre verás las dos opciones antes de confirmar.
@@ -5197,7 +5205,19 @@ export function SupportPage({ shell: _shell }: { shell: Shell }) {
   const [done, setDone] = useState<{ reference: string } | null>(null);
   useTopOnSwap(_shell.top, [done]);
 
-  const priceFor = (id: string) => info.data?.tiers.find((x) => x.id === id)?.priceMxn ?? TIER_FALLBACK[id] ?? 0;
+  // IVA (migración 0046): the tier price is the BASE; the sponsor pays
+  // base + 16% IVA. Fallback computes the same split when the server
+  // data has not loaded yet.
+  const tierFor = (id: string) => {
+    const t = info.data?.tiers.find((x) => x.id === id);
+    const base = t?.priceMxn ?? TIER_FALLBACK[id] ?? 0;
+    return {
+      base,
+      iva: t?.ivaMxn ?? Math.round(base * 0.16 * 100) / 100,
+      total: t?.totalMxn ?? Math.round(base * 1.16 * 100) / 100,
+    };
+  };
+  const priceFor = (id: string) => tierFor(id).total;
   const scrollToForm = () => formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   const pickTier = (id: TierId) => { setKind("sponsorship"); setTier(id); setDone(null); scrollToForm(); };
   const pickDonation = (amt: number) => { setKind("donation"); setAmount(String(amt)); setDone(null); scrollToForm(); };
@@ -5287,6 +5307,7 @@ export function SupportPage({ shell: _shell }: { shell: Shell }) {
                   <span className="text-[30px] font-extrabold leading-none text-[var(--text)]">{money(priceFor(id))}</span>
                   <span className="ml-1 text-sm font-bold text-[var(--dim)]">MXN{t("support.perMonth")}</span>
                 </p>
+                <p className="mt-1 text-xs font-semibold text-[var(--dim)]">{t("iva.base")} {money(tierFor(id).base)} + {t("iva.iva")} {money2(tierFor(id).iva)} · {t("iva.included")}</p>
                 <ul className="mt-4 flex-1 space-y-2.5">
                   {(TIER_BENEFITS[id] ?? []).map((k) => (
                     <li key={k} className="flex gap-2 text-sm leading-snug text-[var(--dim)]">

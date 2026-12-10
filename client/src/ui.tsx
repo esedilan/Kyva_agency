@@ -31,6 +31,11 @@ export type Subscription = ApiResponse<typeof api, "getSession">["subscriptions"
 // as US dollars when the language switches.
 export const money = (n: number) => `$${n.toLocaleString(locale())} MXN`;
 
+/** Money with exactly 2 decimals, for IVA breakdowns where centavos
+ *  matter ($64.66 + $10.34 = $75.00, $976.80 credited). */
+export const money2 = (n: number) =>
+  `$${n.toLocaleString(locale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} MXN`;
+
 export const moneyShort = (n: number) => `MX$${n.toLocaleString(locale())}`;
 
 export const fmtDate = (iso: string) =>

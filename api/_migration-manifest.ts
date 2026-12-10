@@ -190,7 +190,11 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0045_user_emails_transparency.sql",
     "sha256": "36c1293ba969a9b94d714e5a3289cfe24359167fc3501b2a3b06a626ccc71db2"
+  },
+  {
+    "name": "0046_iva_amounts.sql",
+    "sha256": "fbbd4771aa067e95e0eea2d1b80e8f9e36e5344de913f84638eaab49fe2f6580"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 45;
+export const EXPECTED_MIGRATION_COUNT: number = 46;
