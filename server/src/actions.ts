@@ -503,6 +503,24 @@ async function refundHeldEscrowContract(db: Db, c: ContractRow, ctx?: Ctx | null
     db.update(schema.payouts).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.payouts.paymentId, pay.id)),
   ]);
   await notifyUser(ctx, db, c.clientId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.` });
+  // FASE 7 — copia al CEO del reembolso (dinero devuelto al cliente).
+  await bestEffort("ceo copy contract refund", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "contract_refund",
+      sourceId: c.id,
+      subject: `[KYVA] Reembolso: “${c.title}” — ${moneyFmt(refundable)} devueltos al cliente`,
+      bodyText: ceoCopyBody("Reembolso de contrato", [
+        "Evento: reembolso ejecutado (entorno de pruebas) del pago retenido en KYVA ESCROW.",
+        `Contrato: “${c.title}” (#${c.id})`,
+        `Cliente (recibe la devolución): ${await ceoPerson(db, c.clientId)}`,
+        `Profesional: ${await ceoPerson(db, c.professionalId)}`,
+        `Devuelto al cliente (100% de lo pagado): ${moneyFmt(refundable)}`,
+        `Comprobante original: ${pay.reference}`,
+        "Motivo: la cuenta del profesional fue eliminada de forma permanente por KYVA.",
+        "Estado: reembolsado — comisión del 5% y neto del 95% revertidos.",
+      ]),
+    }),
+  );
   return true;
 }
 
@@ -1007,6 +1025,32 @@ async function settleContractPayment(
     await notifyUser(ctx, db, contract.professionalId, "payment", `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote}` });
     await notifyUser(ctx, db, payerId, "payment", `Pago protegido registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}` });
   }
+  // FASE 7 — copia al CEO de la compra (una sola, aunque el cobro
+  // llegue por tarjeta, SPEI, OXXO, Mercado Pago o plan recurrente:
+  // todos pasan por este embudo y el pago tiene un solo id).
+  await bestEffort("ceo copy contract payment", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "payment_contract",
+      sourceId: pay!.id,
+      subject: `[KYVA] Compra: contrato “${contract.title}” — ${moneyFmt(iva.total)}`,
+      bodyText: ceoCopyBody("Compra de contrato", [
+        "Evento: pago de contrato (KYVA PAY, modo de pruebas).",
+        `Contrato: “${contract.title}” (#${contract.id})`,
+        `Cliente (pagó): ${await ceoPerson(db, payerId)}`,
+        `Profesional (recibe): ${await ceoPerson(db, contract.professionalId)}`,
+        `Precio base: ${moneyFmt(contract.amount)}`,
+        `IVA 16%: ${moneyFmt(iva.iva)}`,
+        `Total cobrado: ${moneyFmt(iva.total)}`,
+        `Comisión KYVA 5%: ${moneyFmt(commission)}`,
+        `Liquidación profesional 95%: ${moneyFmt(proNet)}`,
+        ...(discountApplied > 0 ? [`Descuento de referido aplicado (lo cubre KYVA): ${moneyFmt(discountApplied)}`] : []),
+        `Comprobante: ${reference}`,
+        `Folio de liquidación: ${payoutReference}`,
+        `Método: ${method}`,
+        `Estado: pagado — liquidación ${mode === "immediate" ? "GARANTIZADA" : "RETENIDA en KYVA ESCROW (se libera cuando el cliente aprueba la entrega o automáticamente 48 horas después de la entrega)"}.`,
+      ]),
+    }),
+  );
   return { paymentId: pay!.id, reference, commission, proNet, payoutId: payout!.id, payoutReference, mode, discountApplied, ivaMxn: iva.iva, totalMxn: iva.total, baseMxn: contract.amount };
 }
 
@@ -1047,6 +1091,27 @@ async function releaseEscrow(db: Db, contract: ContractRow, auto: boolean, ctx?:
     : `Liberaste el pago protegido de “${contract.title}”: el profesional ya tiene garantizado su 95% (${moneyFmt(net)}).`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: auto
     ? `KYVA ESCROW liberó automáticamente el pago de “${contract.title}” al cumplirse 48 horas desde la entrega sin tu respuesta. Si algo salió mal, aún puedes abrir una disputa en KYVA RESOLVE.`
     : `Liberaste el pago protegido de “${contract.title}”: el profesional ya tiene garantizado su 95% (${moneyFmt(net)}).` });
+  // FASE 7 — copia al CEO de la liberación del escrow (el dinero
+  // retenido pasa a garantizado para el profesional). Una sola por
+  // contrato: el guard de escrowStatus ya impide liberarlo dos veces.
+  const payoutRow = (await db.select().from(schema.payouts).where(eq(schema.payouts.paymentId, pay.id)).limit(1))[0];
+  await bestEffort("ceo copy escrow release", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "escrow_release",
+      sourceId: contract.id,
+      subject: `[KYVA] Escrow liberado: “${contract.title}” — ${moneyFmt(net)} al profesional`,
+      bodyText: ceoCopyBody("Liberación de KYVA ESCROW", [
+        `Evento: liberación del pago retenido en KYVA ESCROW (${auto ? "automática, 48 horas después de la entrega" : "el cliente aprobó la entrega"}).`,
+        `Contrato: “${contract.title}” (#${contract.id})`,
+        `Cliente: ${await ceoPerson(db, contract.clientId)}`,
+        `Profesional (recibe): ${await ceoPerson(db, contract.professionalId)}`,
+        `Liquidación neta garantizada (95%): ${moneyFmt(net)}`,
+        `Comprobante del pago: ${pay.reference}`,
+        `Folio de liquidación: ${payoutRow?.reference ?? "—"}`,
+        "Estado: liquidación GARANTIZADA a nombre del profesional en KYVA WALLET.",
+      ]),
+    }),
+  );
   return true;
 }
 
@@ -1095,6 +1160,26 @@ async function maybeRewardReferral(db: Db, clientId: number, ctx?: Ctx | null): 
   const guest = await db.select().from(schema.users).where(eq(schema.users.id, clientId)).limit(1);
   await notifyUser(ctx, db, r.referrerId, "referral", `¡Tu invitado ${guest[0]?.name ?? ""} completó su primera contratación en KYVA! Te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET (no son créditos: no vencen).`, "wallet", { kind: "referral", subject: "KYVA WALLET: tu recompensa de referido", bodyText: `¡Tu invitado ${guest[0]?.name ?? ""} completó su primera contratación en KYVA! Te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET (no son créditos: no vencen).` });
   await notifyUser(ctx, db, clientId, "referral", `Completaste tu primera contratación en KYVA: te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET por haber llegado con invitación. ¡Gracias por confiar en KYVA!`, "wallet", { kind: "referral", subject: "KYVA WALLET: tu recompensa de referido", bodyText: `Completaste tu primera contratación en KYVA: te acreditamos ${moneyFmt(REFERRAL_REWARD_MXN)} reales en tu KYVA WALLET por haber llegado con invitación. ¡Gracias por confiar en KYVA!` });
+  // FASE 7 — copia al CEO de la recompensa de referido (dinero real
+  // acreditado en dos wallets). Una sola por referido: la fila ya
+  // quedó en estado "rewarded" y no se vuelve a premiar.
+  const referrer = await db.select().from(schema.users).where(eq(schema.users.id, r.referrerId)).limit(1);
+  await bestEffort("ceo copy referral reward", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "referral_reward",
+      sourceId: r.id,
+      subject: `[KYVA] Recompensa de referido: ${moneyFmt(REFERRAL_REWARD_MXN)} a cada lado`,
+      bodyText: ceoCopyBody("Recompensa de referido", [
+        "Evento: el invitado completó su primera contratación y ambos recibieron su recompensa en KYVA WALLET.",
+        `Referente (recibe): ${await ceoPerson(db, r.referrerId)}`,
+        `Invitado (recibe): ${await ceoPerson(db, clientId)}`,
+        `Recompensa a cada uno: ${moneyFmt(REFERRAL_REWARD_MXN)}`,
+        `Total acreditado: ${moneyFmt(REFERRAL_REWARD_MXN * 2)}`,
+        `Código de referido: ${referrer[0]?.referralCode ?? "—"}`,
+        "Estado: acreditado en ambas wallets (dinero real, no vence).",
+      ]),
+    }),
+  );
 }
 
 /** Generates the account's shareable referral code on first use. */
@@ -2156,6 +2241,146 @@ async function retryFormEmailRow(
     // The row keeps its previous state; the retry itself still ran.
   }
   return sent.status === "sent";
+}
+
+// ---------- CEO copy for every purchase / money movement (FASE 7, 2026-12-10) ----------
+// Dilan's rule: for EVERY purchase — contracts, memberships, wallet
+// deposits, sponsorships — and for every donation or collaboration,
+// the CEO (dilanduranmtz@gmail.com) gets an email copy with ALL the
+// case information (what was bought/donated, amounts with base/IVA/
+// total where they apply, who paid, who receives, date/time, folio
+// or reference, and state). Platform FORMS already had that copy
+// through notifyKyvaForm (donations, sponsorships and collaborations
+// arrive there as form "support"; refund requests as "refund_request");
+// what was missing was every MONEY event, which only emailed the
+// client and the professional (transparency rule 0045). This is the
+// ONE helper every money path calls — no second implementation.
+// It reuses the same table (form_submission_emails, recipientRole
+// "ceo") and the same sender (sendResendTo) as the form copies, so a
+// CEO copy shows up in KYVA ADMIN → Avisos por correo with its own
+// delivery state and can be re-sent from there with the existing
+// retry, exactly like a form copy. The free-plan sender only
+// delivers to the Resend account owner's address, which IS the CEO's
+// address, so this copy delivers today. Dedup: one row per
+// (form, sourceId) — a second call for the same event (a retry, a
+// second rail, a re-run of the settlement funnel) finds the row and
+// sends nothing, so the CEO never gets the same purchase twice.
+// Never throws and never blocks the money action: without a ctx the
+// row is still stored as queued for the admin retry.
+type CeoCopyForm =
+  | "payment_contract"
+  | "payment_weekly_log"
+  | "payment_subscription"
+  | "payment_wallet_deposit"
+  | "payment_contest_prize"
+  | "contest_winner"
+  | "contest_refund"
+  | "contract_refund"
+  | "escrow_release"
+  | "withdrawal_request"
+  | "withdrawal_approved"
+  | "payout_claim"
+  | "contest_settlement_claim"
+  | "referral_reward"
+  | "booking_cancel_fee";
+
+async function hasCeoCopy(db: Db, form: CeoCopyForm, sourceId: number): Promise<boolean> {
+  try {
+    const rows = await db
+      .select({ id: schema.formSubmissionEmails.id })
+      .from(schema.formSubmissionEmails)
+      .where(
+        and(
+          eq(schema.formSubmissionEmails.form, form),
+          eq(schema.formSubmissionEmails.sourceId, sourceId),
+          eq(schema.formSubmissionEmails.recipientRole, "ceo"),
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** "Name (email)" for a user id, or "—" when the account is gone. */
+async function ceoPerson(db: Db, userId: number): Promise<string> {
+  try {
+    const u = (await db.select().from(schema.users).where(eq(schema.users.id, userId)).limit(1))[0];
+    if (!u) return `usuario #${userId}`;
+    return `${u.name} (${u.email || "sin correo registrado"})`;
+  } catch {
+    return `usuario #${userId}`;
+  }
+}
+
+/** Shared header/footer for every CEO copy: title + Mexico City date/time. */
+function ceoCopyBody(title: string, lines: string[]): string {
+  const when = new Date().toLocaleString("es-MX", {
+    timeZone: "America/Mexico_City",
+    dateStyle: "full",
+    timeStyle: "short",
+  });
+  return [
+    `Copia al CEO — ${title}`,
+    "",
+    `Fecha y hora (Ciudad de México): ${when}`,
+    "",
+    ...lines,
+    "",
+    "—",
+    "Copia automática al CEO de KYVA AGENCY por cada compra, donación o colaboración (regla del 2026-12-10). Este correo no requiere respuesta.",
+  ].join("\n");
+}
+
+async function notifyCeoCopy(
+  ctx: Ctx | null | undefined,
+  db: Db,
+  opts: { form: CeoCopyForm; sourceId: number; subject: string; bodyText: string; replyTo?: string },
+): Promise<FormEmailStatus> {
+  try {
+    if (await hasCeoCopy(db, opts.form, opts.sourceId)) return "queued";
+    let rowId = 0;
+    try {
+      const [row] = await db
+        .insert(schema.formSubmissionEmails)
+        .values({
+          form: opts.form,
+          sourceId: opts.sourceId,
+          subject: opts.subject,
+          bodyText: opts.bodyText,
+          replyTo: opts.replyTo ?? "",
+          recipientRole: "ceo",
+          recipientEmail: CEO_COPY_EMAIL,
+          status: "queued",
+        })
+        .returning({ id: schema.formSubmissionEmails.id });
+      rowId = row?.id ?? 0;
+    } catch {
+      return "queued";
+    }
+    if (!ctx) return "queued";
+    const sent = await sendResendTo(ctx, db, {
+      to: CEO_COPY_EMAIL,
+      subject: opts.subject,
+      text: opts.bodyText,
+      replyTo: opts.replyTo,
+    });
+    if (rowId > 0) {
+      try {
+        await db
+          .update(schema.formSubmissionEmails)
+          .set({ status: sent.status, error: sent.error, attempts: 1, updatedAt: new Date() })
+          .where(eq(schema.formSubmissionEmails.id, rowId));
+      } catch {
+        // The row is already stored as queued; a failed status update
+        // must never break the money action itself.
+      }
+    }
+    return sent.status;
+  } catch {
+    return "queued";
+  }
 }
 
 // ---------- Transparency emails to users (KYVA 2026-12-09) ----------
@@ -5480,7 +5705,7 @@ async function activateSubscriptionMp(db: Db, userId: number, plan: PlanKey, met
   // IVA (migración 0046): the price is FINAL with IVA included; only
   // the base is KYVA revenue (recorded as the commission), the IVA is tax.
   const { total: price, base, iva } = planPriceBreakdown(plan);
-  await db.insert(schema.payments).values({
+  const [subPay] = await db.insert(schema.payments).values({
     userId,
     kind: "subscription",
     plan,
@@ -5492,7 +5717,7 @@ async function activateSubscriptionMp(db: Db, userId: number, plan: PlanKey, met
     proNetMxn: 0,
     baseMxn: base,
     ivaMxn: iva,
-  });
+  }).returning({ id: schema.payments.id });
   const now = new Date();
   const end = new Date(now.getTime() + 30 * 864e5);
   const cancelled = await db
@@ -5511,15 +5736,55 @@ async function activateSubscriptionMp(db: Db, userId: number, plan: PlanKey, met
       .values({ userId, plan, status: "active", priceMxn: price, baseMxn: base, ivaMxn: iva, startedAt: now, currentPeriodEnd: end });
   }
   await notifyUser(ctx, db, userId, "subscription", `Tu membresía ${planDisplayName(plan)} pagada con Mercado Pago está activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).`, "membership", { kind: "subscription", subject: "Tu membresía KYVA", bodyText: `Tu membresía ${planDisplayName(plan)} pagada con Mercado Pago está activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).` });
+  // FASE 7 — copia al CEO de la compra de membresía (vía Mercado Pago).
+  await bestEffort("ceo copy subscription mp", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "payment_subscription",
+      sourceId: subPay!.id,
+      subject: `[KYVA] Compra: membresía ${planDisplayName(plan)} — ${moneyFmt(price)}/mes`,
+      bodyText: ceoCopyBody("Compra de membresía", [
+        "Evento: compra de membresía (KYVA PAY, modo de pruebas, vía Mercado Pago).",
+        `Membresía: ${planDisplayName(plan)}`,
+        `Usuario (pagó): ${await ceoPerson(db, userId)}`,
+        `Precio final con IVA incluido: ${moneyFmt(price)}/mes`,
+        `Base (ingreso de KYVA): ${moneyFmt(base)}`,
+        `IVA 16%: ${moneyFmt(iva)}`,
+        `Comprobante: ${reference}`,
+        `Método: ${method}`,
+        `Vigencia: hasta el ${end.toLocaleDateString("es-MX")}`,
+        "Estado: activa.",
+      ]),
+    }),
+  );
 }
 
 /** Wallet deposit effect shared by the Mercado Pago rail (2% fee, mirrors `depositWallet`). */
 async function applyWalletDepositMp(db: Db, userId: number, gross: number, method: PayMethod, reference: string, ctx?: Ctx | null): Promise<void> {
   // IVA (migración 0046): 16% IVA on the 2% deposit fee.
   const bd = walletDepositBreakdown(gross);
-  await db.insert(schema.walletDeposits).values({ userId, grossMxn: gross, feeMxn: bd.fee, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn: bd.net, method, reference });
+  const [dep] = await db.insert(schema.walletDeposits).values({ userId, grossMxn: gross, feeMxn: bd.fee, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn: bd.net, method, reference }).returning({ id: schema.walletDeposits.id });
   await creditWallet(db, userId, bd.net);
   await notifyUser(ctx, db, userId, "payment", `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${reference}.` });
+  // FASE 7 — copia al CEO del depósito en wallet (vía Mercado Pago).
+  await bestEffort("ceo copy wallet deposit mp", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "payment_wallet_deposit",
+      sourceId: dep!.id,
+      subject: `[KYVA] Compra: depósito a KYVA WALLET — ${moneyFmt(gross)}`,
+      bodyText: ceoCopyBody("Depósito a KYVA WALLET", [
+        "Evento: depósito a KYVA WALLET (KYVA PAY, modo de pruebas, vía Mercado Pago).",
+        `Usuario (depositó): ${await ceoPerson(db, userId)}`,
+        `Monto bruto: ${moneyFmt(gross)}`,
+        `Cargo por depósito 2%: ${moneyFmt(bd.fee)}`,
+        `IVA 16% sobre el cargo: ${moneyFmt(bd.feeIva)}`,
+        `Cargo total descontado: ${moneyFmt(bd.totalFee)}`,
+        `Acreditado en wallet: ${moneyFmt(bd.net)}`,
+        `Comprobante: ${reference}`,
+        `Método: ${method}`,
+        "Estado: acreditado.",
+      ]),
+    }),
+  );
 }
 
 /**
@@ -5677,6 +5942,30 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
   await db.update(schema.contracts).set({ amount: paidTotal, updatedAt: now }).where(eq(schema.contracts.id, c.id));
   await notifyUser(ctx, db, c.professionalId, "payment", `Semana pagada (entorno de pruebas): ${moneyFmt(iva.total)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Semana pagada (entorno de pruebas): ${moneyFmt(iva.total)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.` });
   await notifyUser(ctx, db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.` });
+  // FASE 7 — copia al CEO del pago semanal (contrato por hora). Una
+  // sola por semana: el registro ya quedó marcado como pagado.
+  await bestEffort("ceo copy weekly log payment", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "payment_weekly_log",
+      sourceId: pay!.id,
+      subject: `[KYVA] Compra: semana del ${log.weekStart} de “${c.title}” — ${moneyFmt(iva.total)}`,
+      bodyText: ceoCopyBody("Pago de registro semanal (contrato por hora)", [
+        "Evento: pago de una semana trabajada (KYVA PAY, modo de pruebas).",
+        `Contrato: “${c.title}” (#${c.id}) · Semana del ${log.weekStart}`,
+        `Cliente (pagó): ${await ceoPerson(db, payerId)}`,
+        `Profesional (recibe): ${await ceoPerson(db, c.professionalId)}`,
+        `Precio base (semana): ${moneyFmt(log.totalAmountMxn)}`,
+        `IVA 16%: ${moneyFmt(iva.iva)}`,
+        `Total cobrado: ${moneyFmt(iva.total)}`,
+        `Comisión KYVA 5%: ${moneyFmt(commission)}`,
+        `Liquidación profesional 95%: ${moneyFmt(proNet)}`,
+        `Comprobante: ${reference}`,
+        `Folio de liquidación: ${payoutReference}`,
+        `Método: ${method}`,
+        "Estado: pagado — liquidación GARANTIZADA a nombre del profesional.",
+      ]),
+    }),
+  );
   return { paymentId: pay!.id, reference, commission, proNet, payoutReference, ivaMxn: iva.iva, totalMxn: iva.total, baseMxn: log.totalAmountMxn };
 }
 
@@ -5719,9 +6008,31 @@ async function applyPaymentVerification(db: Db, v: PaymentVerificationRow, ctx?:
   if (v.kind === "wallet_deposit") {
     // IVA (migración 0046): 16% IVA on the 2% deposit fee.
     const bd = walletDepositBreakdown(v.amountMxn);
-    await db.insert(schema.walletDeposits).values({ userId: v.userId, grossMxn: v.amountMxn, feeMxn: bd.fee, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn: bd.net, method: "spei", reference: v.reference });
+    const [dep] = await db.insert(schema.walletDeposits).values({ userId: v.userId, grossMxn: v.amountMxn, feeMxn: bd.fee, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn: bd.net, method: "spei", reference: v.reference }).returning({ id: schema.walletDeposits.id });
     await creditWallet(db, v.userId, bd.net);
     await notifyUser(ctx, db, v.userId, "payment", `Depósito SPEI verificado y acreditado a tu KYVA WALLET: ${moneyFmt(v.amountMxn)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${v.reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito SPEI verificado y acreditado a tu KYVA WALLET: ${moneyFmt(v.amountMxn)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${v.reference}.` });
+    // FASE 7 — copia al CEO del depósito SPEI verificado (la vía de
+    // tarjeta tiene su propia copia en depositWallet; la de Mercado
+    // Pago en applyWalletDepositMp; esta es la tercera vía).
+    await bestEffort("ceo copy wallet deposit spei", async () =>
+      notifyCeoCopy(ctx, db, {
+        form: "payment_wallet_deposit",
+        sourceId: dep!.id,
+        subject: `[KYVA] Compra: depósito a KYVA WALLET — ${moneyFmt(v.amountMxn)}`,
+        bodyText: ceoCopyBody("Depósito a KYVA WALLET", [
+          "Evento: depósito a KYVA WALLET verificado por KYVA ADMIN (SPEI, comprobante revisado).",
+          `Usuario (depositó): ${await ceoPerson(db, v.userId)}`,
+          `Monto bruto: ${moneyFmt(v.amountMxn)}`,
+          `Cargo por depósito 2%: ${moneyFmt(bd.fee)}`,
+          `IVA 16% sobre el cargo: ${moneyFmt(bd.feeIva)}`,
+          `Cargo total descontado: ${moneyFmt(bd.totalFee)}`,
+          `Acreditado en wallet: ${moneyFmt(bd.net)}`,
+          `Comprobante: ${v.reference}`,
+          "Método: SPEI (verificado por KYVA ADMIN)",
+          "Estado: acreditado.",
+        ]),
+      }),
+    );
     return;
   }
   // Subscription paid by SPEI through KYVA PAY.
@@ -5731,7 +6042,7 @@ async function applyPaymentVerification(db: Db, v: PaymentVerificationRow, ctx?:
   const { total: price, base, iva } = planPriceBreakdown(plan);
   const current = await activeSub(db, v.userId, plan);
   if (current) throw new Error("El usuario ya tiene esta membresía activa: el pago llegó después de otra activación. Revisa la devolución manualmente.");
-  await db.insert(schema.payments).values({ userId: v.userId, kind: "subscription", plan, amount: price, method: "spei", status: "confirmed_test", reference: v.reference, commissionMxn: base, proNetMxn: 0, baseMxn: base, ivaMxn: iva });
+  const [subPay] = await db.insert(schema.payments).values({ userId: v.userId, kind: "subscription", plan, amount: price, method: "spei", status: "confirmed_test", reference: v.reference, commissionMxn: base, proNetMxn: 0, baseMxn: base, ivaMxn: iva }).returning({ id: schema.payments.id });
   const now = new Date();
   const end = new Date(now.getTime() + 30 * 864e5);
   const cancelled = await db
@@ -5745,6 +6056,28 @@ async function applyPaymentVerification(db: Db, v: PaymentVerificationRow, ctx?:
     await db.insert(schema.subscriptions).values({ userId: v.userId, plan, status: "active", priceMxn: price, baseMxn: base, ivaMxn: iva, startedAt: now, currentPeriodEnd: end });
   }
   await notifyUser(ctx, db, v.userId, "subscription", `Tu membresía ${planDisplayName(plan)} pagada por SPEI quedó activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).`, "membership", { kind: "subscription", subject: "Tu membresía KYVA", bodyText: `Tu membresía ${planDisplayName(plan)} pagada por SPEI quedó activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).` });
+  // FASE 7 — copia al CEO de la membresía SPEI verificada (la vía de
+  // tarjeta tiene su propia copia en subscribe; la de Mercado Pago en
+  // activateSubscriptionMp; esta es la tercera vía).
+  await bestEffort("ceo copy subscription spei", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "payment_subscription",
+      sourceId: subPay!.id,
+      subject: `[KYVA] Compra: membresía ${planDisplayName(plan)} — ${moneyFmt(price)}/mes`,
+      bodyText: ceoCopyBody("Compra de membresía", [
+        "Evento: compra de membresía verificada por KYVA ADMIN (SPEI, comprobante revisado).",
+        `Membresía: ${planDisplayName(plan)}`,
+        `Usuario (pagó): ${await ceoPerson(db, v.userId)}`,
+        `Precio final con IVA incluido: ${moneyFmt(price)}/mes`,
+        `Base (ingreso de KYVA): ${moneyFmt(base)}`,
+        `IVA 16%: ${moneyFmt(iva)}`,
+        `Comprobante: ${v.reference}`,
+        "Método: SPEI (verificado por KYVA ADMIN)",
+        `Vigencia: hasta el ${end.toLocaleDateString("es-MX")}`,
+        "Estado: activa.",
+      ]),
+    }),
+  );
 }
 
 // ---------- Fiscal data (CFDI) ----------
@@ -6195,6 +6528,27 @@ async function refundContestEscrow(
     bodyTextEn: `Refund completed (test environment) for your contest "${c.title}": 100% of what you paid for the prize, ${moneyFmt(refundable)}, was returned to your original payment method. Receipt ${pay.reference}.\n\nReason: ${reason}`,
     sourceId: c.id,
   });
+  // FASE 7 — copia al CEO del reembolso del premio del concurso.
+  // Una sola por concurso: el escrow ya quedó en "refunded".
+  await bestEffort("ceo copy contest refund", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "contest_refund",
+      sourceId: c.id,
+      subject: `[KYVA] Reembolso: premio del concurso “${c.title}” — ${moneyFmt(refundable)}`,
+      bodyText: ceoCopyBody("Reembolso del premio de concurso", [
+        "Evento: reembolso del premio retenido en KYVA ESCROW (entorno de pruebas).",
+        `Concurso: “${c.title}” (#${c.id})`,
+        `Cliente (recibe la devolución): ${await ceoPerson(db, c.clientId)}`,
+        `Premio base: ${moneyFmt(pay.baseMxn > 0 ? pay.baseMxn : c.prizeMxn)}`,
+        `IVA 16%: ${moneyFmt(pay.ivaMxn)}`,
+        `Total cobrado: ${moneyFmt(pay.amount)}`,
+        `Devuelto al cliente (100%): ${moneyFmt(refundable)}`,
+        `Comprobante original: ${pay.reference}`,
+        `Motivo: ${reason}`,
+        "Estado: reembolsado — concurso cerrado sin ganadora.",
+      ]),
+    }),
+  );
   // Los participantes también lo saben: su entrada ya no compite.
   const entrants = await db.select().from(schema.contestEntries).where(eq(schema.contestEntries.contestId, c.id));
   const seen = new Set<number>();
@@ -6277,6 +6631,29 @@ async function awardContestWinner(
     bodyTextEn: `You picked the winning entry for your contest "${c.title}".\n\nThe prize was released from escrow: the winner received their 95% (${moneyFmt(proNet)}) under folio ${settlementReference} and KYVA kept its 5% commission (${moneyFmt(commission)}).`,
     sourceId: c.id,
   });
+  // FASE 7 — copia al CEO de la liquidación del premio a la ganadora.
+  // Una sola por liquidación: la anterior, si la había, ya se revirtió.
+  await bestEffort("ceo copy contest winner", async () =>
+    notifyCeoCopy(ctx, db, {
+      form: "contest_winner",
+      sourceId: settlement!.id,
+      subject: `[KYVA] Concurso: ganadora de “${c.title}” — premio neto ${moneyFmt(proNet)}`,
+      bodyText: ceoCopyBody("Premio de concurso liquidado a la ganadora", [
+        "Evento: el premio retenido en KYVA ESCROW se liberó a la entrada ganadora.",
+        `Concurso: “${c.title}” (#${c.id})`,
+        `Cliente (pagó el premio): ${await ceoPerson(db, c.clientId)}`,
+        `Ganadora (recibe): ${await ceoPerson(db, entry.professionalId)}`,
+        `Premio base: ${moneyFmt(c.prizeMxn)}`,
+        `IVA 16%: ${moneyFmt(iva.iva)}`,
+        `Total cobrado al cliente: ${moneyFmt(pay.amount)}`,
+        `Comisión KYVA 5%: ${moneyFmt(commission)}`,
+        `Premio neto de la ganadora 95%: ${moneyFmt(proNet)}`,
+        `Comprobante del pago del premio: ${pay.reference}`,
+        `Folio de liquidación: ${settlementReference}`,
+        "Estado: premio GARANTIZADO a nombre de la ganadora (lo reclama a su KYVA WALLET).",
+      ]),
+    }),
+  );
   return { settlementId: settlement!.id, reference: settlementReference, netMxn: proNet, commissionMxn: commission };
 }
 
@@ -8489,6 +8866,27 @@ export const Actions = {
         bodyTextEn: `Prize paid (test environment): ${moneyFmt(iva.total)} for your contest "${c.title}" (base prize ${moneyFmt(c.prizeMxn)} + 16% VAT ${moneyFmt(iva.iva)}). Receipt ${reference}.\n\nThe prize stays HELD in KYVA ESCROW: the winner gets their 95% (${moneyFmt(proNet)}) when you pick them; if there is no winner, you get 100% back. Your contest is now open for entries until ${c.deadlineAt.toLocaleDateString("es-MX")}.`,
         sourceId: c.id,
       });
+      // FASE 7 — copia al CEO del pago del premio del concurso.
+      await bestEffort("ceo copy contest prize", async () =>
+        notifyCeoCopy(ctx, db, {
+          form: "payment_contest_prize",
+          sourceId: pay!.id,
+          subject: `[KYVA] Compra: premio del concurso “${c.title}” — ${moneyFmt(iva.total)}`,
+          bodyText: ceoCopyBody("Pago del premio de concurso", [
+            "Evento: pago del premio de un concurso (KYVA PAY, modo de pruebas).",
+            `Concurso: “${c.title}” (#${c.id})`,
+            `Cliente (pagó): ${await ceoPerson(db, args.userId)}`,
+            `Premio base: ${moneyFmt(c.prizeMxn)}`,
+            `IVA 16%: ${moneyFmt(iva.iva)}`,
+            `Total cobrado: ${moneyFmt(iva.total)}`,
+            `Comisión KYVA 5%: ${moneyFmt(commission)}`,
+            `Premio neto de la ganadora 95%: ${moneyFmt(proNet)}`,
+            `Comprobante: ${reference}`,
+            `Recibe participaciones hasta: ${c.deadlineAt.toLocaleDateString("es-MX")}`,
+            "Estado: premio RETENIDO en KYVA ESCROW hasta elegir ganadora (o devolución del 100% si no hay ganadora).",
+          ]),
+        }),
+      );
       ctx.invalidateQueries();
       return { paymentId: pay!.id, reference, totalMxn: iva.total, baseMxn: c.prizeMxn, ivaMxn: iva.iva, winnerNetMxn: proNet, commissionMxn: commission };
     },
@@ -8809,6 +9207,26 @@ export const Actions = {
       }
       const balance = await creditWallet(db, args.userId, total);
       await notifyUser(ctx, db, args.userId, "payment", `Pasaste ${moneyFmt(total)} de premios de concursos ganados a tu KYVA WALLET (${claimable.length} ${claimable.length === 1 ? "premio" : "premios"}). Ya puedes retirarlos a tu banco desde Retirar dinero a mi banco.`, "wallet", { kind: "payment", subject: "KYVA PAY: premios de concursos en tu wallet", bodyText: `Pasaste ${moneyFmt(total)} de premios de concursos ganados a tu KYVA WALLET.` });
+      // FASE 7 — copia al CEO del reclamo de premios de concurso a la
+      // wallet. Una sola por lote (la primera liquidación lo identifica).
+      const contests = await db.select().from(schema.contests).where(inArray(schema.contests.id, claimable.map((p) => p.contestId)));
+      await bestEffort("ceo copy contest settlement claim", async () =>
+        notifyCeoCopy(ctx, db, {
+          form: "contest_settlement_claim",
+          sourceId: claimable[0]!.id,
+          subject: `[KYVA] Premios de concurso a wallet: ${moneyFmt(total)} (${claimable.length})`,
+          bodyText: ceoCopyBody("Premios de concurso pasados a KYVA WALLET", [
+            "Evento: la ganadora pasó sus premios de concurso garantizados a su KYVA WALLET.",
+            `Ganadora (recibe): ${await ceoPerson(db, args.userId)}`,
+            `Premios reclamados: ${claimable.length}`,
+            `Total acreditado: ${moneyFmt(total)}`,
+            `Concursos: ${claimable.map((p) => `“${contests.find((c) => c.id === p.contestId)?.title ?? `concurso #${p.contestId}`}”`).join(", ")}`,
+            `Folios: ${claimable.map((p) => p.reference).join(", ")}`,
+            `Nuevo saldo en wallet: ${moneyFmt(balance)}`,
+            "Estado: acreditado — ya puede retirarlo a su banco.",
+          ]),
+        }),
+      );
       ctx.invalidateQueries();
       return { claimedCount: claimable.length, claimedMxn: total, balance };
     },
@@ -8975,6 +9393,30 @@ export const Actions = {
           await db.update(schema.contestSettlements).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.contestSettlements.id, live.id));
           await db.update(schema.contests).set({ status: "closed_no_winner", escrowStatus: "refunded", winnerEntryId: null, winnerId: null, closeReason: `Disputa resuelta por KYVA ADMIN: ${args.resolution}`, updatedAt: new Date() }).where(eq(schema.contests.id, c.id));
           await db.update(schema.contestEntries).set({ status: "not_selected", updatedAt: new Date() }).where(and(eq(schema.contestEntries.contestId, c.id), eq(schema.contestEntries.status, "winner")));
+          // FASE 7 — copia al CEO de este reembolso. (La otra rama
+          // pasa por refundContestEscrow, que ya envía la suya con el
+          // mismo form+sourceId; el dedup impide duplicarla.)
+          const refundedPay = (await db.select().from(schema.payments).where(eq(schema.payments.id, live.paymentId)).limit(1))[0];
+          await bestEffort("ceo copy contest dispute refund", async () =>
+            notifyCeoCopy(ctx, db, {
+              form: "contest_refund",
+              sourceId: c.id,
+              subject: `[KYVA] Reembolso: premio del concurso “${c.title}” — ${moneyFmt(refundedPay?.amount ?? c.prizeMxn)}`,
+              bodyText: ceoCopyBody("Reembolso del premio de concurso (disputa resuelta)", [
+                "Evento: KYVA ADMIN resolvió una disputa de concurso con reembolso del premio ya liquidado (la ganadora aún no lo había reclamado).",
+                `Concurso: “${c.title}” (#${c.id})`,
+                `Cliente (recibe la devolución): ${await ceoPerson(db, c.clientId)}`,
+                `Ganadora anterior (liquidación revertida): ${await ceoPerson(db, live.professionalId)}`,
+                `Premio base: ${moneyFmt(c.prizeMxn)}`,
+                `Total cobrado originalmente: ${moneyFmt(refundedPay?.amount ?? 0)}`,
+                `Devuelto al cliente (100%): ${moneyFmt(refundableAmount(refundedPay!))}`,
+                `Comprobante original: ${refundedPay?.reference ?? "—"}`,
+                `Resuelto por: ${admin[0]?.name ?? "KYVA ADMIN"}`,
+                `Resolución: ${args.resolution}`,
+                "Estado: reembolsado — liquidación de la ganadora revertida.",
+              ]),
+            }),
+          );
         } else {
           const ok = await refundContestEscrow(db, c, "closed_no_winner", `Disputa resuelta por KYVA ADMIN: ${args.resolution}`, ctx);
           if (!ok) throw new Error("No se pudo devolver el premio: no hay un pago confirmado que reembolsar.");
@@ -11286,7 +11728,7 @@ export const Actions = {
       // Subscriptions go 100% to KYVA on the BASE (no professional
       // split): the base is recorded as platform revenue on the payment
       // row and the IVA apart, as tax — never as KYVA income.
-      await db.insert(schema.payments).values({
+      const [subPay] = await db.insert(schema.payments).values({
         userId: args.userId,
         kind: "subscription",
         plan: args.plan,
@@ -11298,7 +11740,7 @@ export const Actions = {
         proNetMxn: 0,
         baseMxn: base,
         ivaMxn: iva,
-      });
+      }).returning({ id: schema.payments.id });
       const now = new Date();
       const end = new Date(now.getTime() + 30 * 864e5);
       // Reactivate a cancelled row if one exists.
@@ -11323,6 +11765,28 @@ export const Actions = {
         sub = s!;
       }
       await notifyUser(ctx, db, args.userId, "subscription", `Tu membresía ${planDisplayName(args.plan)} está activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} al mes (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).`, "membership", { kind: "subscription", subject: "Tu membresía KYVA", bodyText: `Tu membresía ${planDisplayName(args.plan)} está activa hasta el ${end.toLocaleDateString("es-MX")}. Precio final ${moneyFmt(price)} al mes (base ${moneyFmt(base)} + IVA 16% ${moneyFmt(iva)}).` });
+      // FASE 7 — copia al CEO de la compra de membresía (tarjeta).
+      // La vía SPEI no cobra aquí: queda pendiente de verificación y
+      // su copia sale al aprobarse en applyPaymentVerification.
+      await bestEffort("ceo copy subscription card", async () =>
+        notifyCeoCopy(ctx, db, {
+          form: "payment_subscription",
+          sourceId: subPay!.id,
+          subject: `[KYVA] Compra: membresía ${planDisplayName(args.plan)} — ${moneyFmt(price)}/mes`,
+          bodyText: ceoCopyBody("Compra de membresía", [
+            "Evento: compra de membresía (KYVA PAY, modo de pruebas).",
+            `Membresía: ${planDisplayName(args.plan)}`,
+            `Usuario (pagó): ${await ceoPerson(db, args.userId)}`,
+            `Precio final con IVA incluido: ${moneyFmt(price)}/mes`,
+            `Base (ingreso de KYVA): ${moneyFmt(base)}`,
+            `IVA 16%: ${moneyFmt(iva)}`,
+            `Comprobante: ${reference}`,
+            `Método: ${args.method}`,
+            `Vigencia: hasta el ${end.toLocaleDateString("es-MX")}`,
+            "Estado: activa.",
+          ]),
+        }),
+      );
       ctx.invalidateQueries();
       return { subscription: toSub(sub), reference, pendingVerification: false, verificationId: 0, totalMxn: price, baseMxn: base, ivaMxn: iva };
     },
@@ -11782,6 +12246,29 @@ export const Actions = {
       await db.update(schema.users).set({ walletBalanceMxn: balance }).where(eq(schema.users.id, args.userId));
       await bestEffort("depositWallet notify", () =>
         notifyUser(ctx, db, args.userId, "payment", `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN + IVA 16% ${bd.feeIva.toLocaleString("es-MX")} MXN = ${bd.totalFee.toLocaleString("es-MX")} MXN descontados, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN + IVA 16% ${bd.feeIva.toLocaleString("es-MX")} MXN = ${bd.totalFee.toLocaleString("es-MX")} MXN descontados, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.` }));
+      // FASE 7 — copia al CEO del depósito en wallet (tarjeta). La vía
+      // SPEI no acredita aquí: queda pendiente de verificación y su
+      // copia sale al aprobarse en applyPaymentVerification.
+      await bestEffort("ceo copy wallet deposit card", async () =>
+        notifyCeoCopy(ctx, db, {
+          form: "payment_wallet_deposit",
+          sourceId: d!.id,
+          subject: `[KYVA] Compra: depósito a KYVA WALLET — ${moneyFmt(args.amount)}`,
+          bodyText: ceoCopyBody("Depósito a KYVA WALLET", [
+            "Evento: depósito a KYVA WALLET (KYVA PAY, modo de pruebas).",
+            `Usuario (depositó): ${await ceoPerson(db, args.userId)}`,
+            `Monto bruto: ${moneyFmt(args.amount)}`,
+            `Cargo por depósito 2%: ${moneyFmt(feeMxn)}`,
+            `IVA 16% sobre el cargo: ${moneyFmt(bd.feeIva)}`,
+            `Cargo total descontado: ${moneyFmt(bd.totalFee)}`,
+            `Acreditado en wallet: ${moneyFmt(netMxn)}`,
+            `Nuevo saldo: ${moneyFmt(balance)}`,
+            `Comprobante: ${reference}`,
+            `Método: ${args.method}`,
+            "Estado: acreditado.",
+          ]),
+        }),
+      );
       ctx.invalidateQueries();
       return { depositId: d!.id, reference, grossMxn: args.amount, feeMxn, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn, balance, pendingVerification: false, verificationId: 0 };
     },
@@ -12002,6 +12489,25 @@ export const Actions = {
       for (const a of admins) {
         await notify(db, a.id, "payment", `Retiro por revisar: ${moneyFmt(args.amountMxn)} por ${args.method} (folio ${reference}). Revísalo en KYVA ADMIN → Retiros.`, "admin");
       }
+      // FASE 7 — copia al CEO de la solicitud de retiro (el dinero aún
+      // no sale: queda en la wallet hasta que KYVA ADMIN lo apruebe).
+      await bestEffort("ceo copy withdrawal request", async () =>
+        notifyCeoCopy(ctx, db, {
+          form: "withdrawal_request",
+          sourceId: w!.id,
+          subject: `[KYVA] Retiro solicitado: ${moneyFmt(args.amountMxn)} por ${args.method}`,
+          bodyText: ceoCopyBody("Solicitud de retiro wallet → banco", [
+            "Evento: solicitud de retiro de KYVA WALLET a banco.",
+            `Usuario (solicita): ${await ceoPerson(db, args.userId)}`,
+            `Monto: ${moneyFmt(args.amountMxn)} (base, sin IVA)`,
+            `Método: ${args.method === "stripe" ? "Stripe Connect (a su cuenta bancaria vinculada)" : `PayPal (a ${destination})`}`,
+            `Destino: ${destination}`,
+            `Folio: ${reference}`,
+            `Saldo en wallet al solicitar: ${moneyFmt(balance)}`,
+            "Estado: solicitado — pendiente de revisión en KYVA ADMIN; el dinero sigue en la wallet.",
+          ]),
+        }),
+      );
       ctx.invalidateQueries();
       return { withdrawalId: w!.id, reference, status: "requested", amountMxn: args.amountMxn, method: args.method, destination };
     },
@@ -12057,6 +12563,25 @@ export const Actions = {
       }
       const balance = await creditWallet(db, args.userId, total);
       await notifyUser(ctx, db, args.userId, "payment", `Pasaste ${moneyFmt(total)} de liquidaciones garantizadas a tu KYVA WALLET (${claimable.length} ${claimable.length === 1 ? "liquidación" : "liquidaciones"}). Ya puedes retirarlas a tu banco desde Retirar dinero a mi banco.`, "wallet", { kind: "payment", subject: "KYVA PAY: liquidaciones en tu wallet", bodyText: `Pasaste ${moneyFmt(total)} de liquidaciones garantizadas a tu KYVA WALLET.` });
+      // FASE 7 — copia al CEO del reclamo de liquidaciones a la wallet.
+      // Una sola por lote: cada liquidación solo se reclama una vez y
+      // la de mayor id identifica el lote sin repetirse.
+      await bestEffort("ceo copy payout claim", async () =>
+        notifyCeoCopy(ctx, db, {
+          form: "payout_claim",
+          sourceId: claimable[claimable.length - 1]!.id,
+          subject: `[KYVA] Liquidaciones a wallet: ${moneyFmt(total)} (${claimable.length})`,
+          bodyText: ceoCopyBody("Liquidaciones garantizadas pasadas a KYVA WALLET", [
+            "Evento: el profesional pasó sus liquidaciones garantizadas a su KYVA WALLET.",
+            `Profesional (recibe): ${await ceoPerson(db, args.userId)}`,
+            `Liquidaciones reclamadas: ${claimable.length}`,
+            `Total acreditado: ${moneyFmt(total)}`,
+            `Folios: ${claimable.map((p) => p.reference).join(", ")}`,
+            `Nuevo saldo en wallet: ${moneyFmt(balance)}`,
+            "Estado: acreditado — ya puede retirarlo a su banco.",
+          ]),
+        }),
+      );
       ctx.invalidateQueries();
       return { claimedCount: claimable.length, claimedMxn: total, balance };
     },
@@ -12166,6 +12691,27 @@ export const Actions = {
         }
         await notifyUser(ctx, db, w.userId, "payment", `KYVA aprobó tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) y ya se envió por ${w.method === "stripe" ? "Stripe Connect a tu cuenta bancaria" : `PayPal a ${w.destination}`}. Referencia externa ${externalReference}. En modo de pruebas el envío es de prueba: el dinero real llega solo con el cobro en vivo.`, "wallet", { kind: "payment", subject: "KYVA PAY: tu retiro fue aprobado", bodyText: `Tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) fue aprobado y enviado. Referencia externa ${externalReference}.` });
         await logAdminAction(db, { actorId: admin.id, actorName: admin.name, actorRole: "admin", action: "withdrawal_approved", targetType: "withdrawal", targetId: w.id, targetName: w.reference, detail: `Retiro de ${moneyFmt(w.amountMxn)} por ${w.method} enviado. Referencia externa ${externalReference}.` });
+        // FASE 7 — copia al CEO del retiro aprobado (el dinero ya salió
+        // de la wallet hacia el banco del usuario).
+        await bestEffort("ceo copy withdrawal approved", async () =>
+          notifyCeoCopy(ctx, db, {
+            form: "withdrawal_approved",
+            sourceId: w.id,
+            subject: `[KYVA] Retiro aprobado: ${moneyFmt(w.amountMxn)} a ${w.method === "stripe" ? "banco (Stripe Connect)" : "PayPal"}`,
+            bodyText: ceoCopyBody("Retiro wallet → banco aprobado y enviado", [
+              "Evento: retiro de KYVA WALLET aprobado por KYVA ADMIN y enviado (modo de pruebas).",
+              `Usuario (recibe): ${await ceoPerson(db, w.userId)}`,
+              `Monto: ${moneyFmt(w.amountMxn)} (base, sin IVA)`,
+              `Método: ${w.method === "stripe" ? "Stripe Connect (a su cuenta bancaria vinculada)" : `PayPal (a ${w.destination})`}`,
+              `Destino: ${w.destination}`,
+              `Folio: ${w.reference}`,
+              `Referencia externa: ${externalReference}`,
+              `Aprobado por: ${admin.name}`,
+              `Saldo restante en wallet: ${moneyFmt(newBalance)}`,
+              "Estado: enviado (en pruebas).",
+            ]),
+          }),
+        );
         ctx.invalidateQueries();
         return { withdrawalId: w.id, status: "processing", externalReference, balance: newBalance };
       } catch (err) {
@@ -15872,6 +16418,31 @@ export const Actions = {
           : `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET — ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} para la otra parte y ${moneyFmt(BOOKING_CANCEL_FEE_PLATFORM_MXN)} para KYVA.`, "bookings", { kind: "booking", subject: "Tu cita en KYVA", bodyText: otherSuspended
           ? `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET. Los ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} de la otra parte quedaron RETENIDOS porque su cuenta está suspendida: se le acreditarán si su cuenta se reactiva.`
           : `Cancelaste la cita del ${b.date} a las ${b.time}: se aplicó la tarifa de cancelación de ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} desde tu KYVA WALLET — ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} para la otra parte y ${moneyFmt(BOOKING_CANCEL_FEE_PLATFORM_MXN)} para KYVA.` });
+        // FASE 7 — copia al CEO de la tarifa de cancelación (dinero
+        // movido entre wallets). Una sola por cita: ya quedó cancelada.
+        const bookingContract = b.contractId
+          ? (await db.select().from(schema.contracts).where(eq(schema.contracts.id, b.contractId)).limit(1))[0]
+          : undefined;
+        await bestEffort("ceo copy booking cancel fee", async () =>
+          notifyCeoCopy(ctx, db, {
+            form: "booking_cancel_fee",
+            sourceId: b.id,
+            subject: `[KYVA] Tarifa de cancelación de cita: ${moneyFmt(BOOKING_CANCEL_FEE_MXN)} — ${b.date} ${b.time}`,
+            bodyText: ceoCopyBody("Tarifa de cancelación de cita (KYVA AGENDA)", [
+              "Evento: cancelación de una cita con tarifa de $100 MXN liquidada por KYVA WALLET.",
+              `Asesoría: “${bookingContract?.title ?? "—"}” (contrato #${b.contractId ?? "—"})`,
+              `Cita: ${b.date} a las ${b.time}`,
+              `Quien canceló (pagó la tarifa): ${await ceoPerson(db, args.userId)}`,
+              `Otra parte: ${await ceoPerson(db, otherId)}`,
+              `Tarifa total: ${moneyFmt(BOOKING_CANCEL_FEE_MXN)}`,
+              otherSuspended
+                ? `Para la otra parte: ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} RETENIDOS (cuenta suspendida; se le acreditan al reactivarse)`
+                : `Para la otra parte: ${moneyFmt(BOOKING_CANCEL_FEE_OTHER_MXN)} acreditados en su KYVA WALLET`,
+              `Para KYVA: ${moneyFmt(BOOKING_CANCEL_FEE_PLATFORM_MXN)}`,
+              "Estado: cancelada — tarifa liquidada.",
+            ]),
+          }),
+        );
       } else {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(args.date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(args.time)) {
           throw new Error("Para reprogramar indica la nueva fecha y hora.");
@@ -16325,6 +16896,34 @@ export const Actions = {
       await maybeReverseReferralReward(db, c.clientId, ctx);
       await notifyUser(ctx, db, c.clientId, "payment", `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${money(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó.${discount > 0 ? ` Tu descuento de referido de ${money(discount)} no se devuelve: lo cubrió KYVA y nunca lo pagaste.` : ""} Motivo registrado: ${args.note}`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${money(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó.${discount > 0 ? ` Tu descuento de referido de ${money(discount)} no se devuelve: lo cubrió KYVA y nunca lo pagaste.` : ""} Motivo registrado: ${args.note}` });
       await notifyUser(ctx, db, c.professionalId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(refundable)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(refundable)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}` });
+      // FASE 7 — copia al CEO del reembolso aprobado. (La solicitud ya
+      // le llegó como form "refund_request"; esta es la DECISIÓN con
+      // el dinero ya movido. La decide el súper admin — Dilan o
+      // dia.admin — así que la copia también cubre decisiones de
+      // dia.admin.)
+      await bestEffort("ceo copy refund approved", async () =>
+        notifyCeoCopy(ctx, db, {
+          form: "contract_refund",
+          sourceId: c.id,
+          subject: `[KYVA] Reembolso aprobado: “${c.title}” — ${money(refundable)}`,
+          bodyText: ceoCopyBody("Reembolso aprobado por el súper admin", [
+            "Evento: reembolso aprobado y ejecutado (entorno de pruebas).",
+            `Contrato: “${c.title}” (#${c.id})`,
+            `Cliente (recibe la devolución): ${await ceoPerson(db, c.clientId)}`,
+            `Profesional: ${await ceoPerson(db, c.professionalId)}`,
+            `Total cobrado originalmente: ${money(pay.amount)}`,
+            `Devuelto al cliente (100% de lo pagado): ${money(refundable)}`,
+            ...(discount > 0 ? [`Descuento de referido (lo cubrió KYVA, no se devuelve): ${money(discount)}`] : []),
+            `Comisión KYVA 5% revertida: ${money(eff.commission)}`,
+            `Liquidación profesional 95% revertida: ${money(eff.proNet)}`,
+            `Comprobante original: ${pay.reference}`,
+            ...(stripeRefundId ? [`Reembolso en Stripe: ${stripeRefundId}`] : []),
+            `Decidido por: ${admin.name}`,
+            `Motivo registrado: ${args.note}`,
+            "Estado: reembolsado.",
+          ]),
+        }),
+      );
             await logAdminAction(db, {
         actorId: admin.id,
         actorName: admin.name,

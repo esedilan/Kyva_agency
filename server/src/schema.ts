@@ -1839,7 +1839,13 @@ export const formSubmissionEmails = sqliteTable("form_submission_emails", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   // Machine key of the form: contact | support | registration |
   // request | proposal | verification | identity_verification |
-  // report | dispute | skill_test | invoice | success_story | booking.
+  // report | dispute | skill_test | invoice | success_story | booking,
+  // plus the FASE 7 CEO copies of money events (no KYVA-mailbox twin):
+  // payment_contract | payment_weekly_log | payment_subscription |
+  // payment_wallet_deposit | payment_contest_prize | contest_winner |
+  // contest_refund | contract_refund | escrow_release |
+  // withdrawal_request | withdrawal_approved | payout_claim |
+  // contest_settlement_claim | referral_reward | booking_cancel_fee.
   form: text("form").notNull(),
   sourceId: integer("source_id").notNull().default(0), // id of the stored row (request, proposal, ...)
   subject: text("subject").notNull().default(""),
