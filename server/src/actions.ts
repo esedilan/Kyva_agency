@@ -9317,6 +9317,13 @@ export const Actions = {
           ndaStatus: z.string(),
           recurringPlanId: z.number(),
           referralDiscountMxn: z.number(),
+          // IVA (migración 0046, D2): el desglose real del pago del
+          // contrato — base, IVA y total pagado — para que el detalle
+          // del contrato muestre lo mismo que el comprobante en Mis
+          // pagos. 0 cuando aún no hay pago registrado.
+          paidBaseMxn: z.number(),
+          paidIvaMxn: z.number(),
+          paidTotalMxn: z.number(),
           // Real refund state: the latest request row (pending /
           // approved / rejected + the recorded reason and decision note)
           // so both parties see what is happening without promises.
@@ -9393,6 +9400,11 @@ export const Actions = {
           ndaStatus: ndaStatusOf(c.ndaRequired, ndaByContract.get(c.id) ?? []),
           recurringPlanId: c.recurringPlanId ?? 0,
           referralDiscountMxn: pay[0]?.referralDiscountMxn ?? 0,
+          // D2: el pago real (paymentBase/paymentIva ya resuelven los
+          // pagos pre-0046: base = amount, IVA = 0).
+          paidBaseMxn: pay[0] ? paymentBase(pay[0]) : 0,
+          paidIvaMxn: pay[0] ? paymentIva(pay[0]) : 0,
+          paidTotalMxn: pay[0]?.amount ?? 0,
           refundStatus: reqRow[0]?.status ?? "",
           refundReason: reqRow[0]?.reason ?? "",
           refundDecisionNote: reqRow[0]?.decisionNote ?? "",

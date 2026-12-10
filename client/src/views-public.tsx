@@ -2267,7 +2267,6 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
                   ) : (
                     <span className="mt-1.5 block text-[30px] font-extrabold tracking-tight text-[var(--text)]">{moneyShort(profile.priceFrom)}</span>
                   )}
-                  <span className="ml-1 text-xs font-bold text-[var(--faint)]">MXN</span>
                 </p>
                 {profile.rating !== null && (
                   <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-extrabold text-[var(--text)]">
@@ -3601,57 +3600,57 @@ export function Plans({ shell }: { shell: Shell }) {
     {
       key: "client",
       name: "KYVA CLIENT",
-      tagline: "Para quien contrata servicios",
+      tagline: t("plans.clientTag"),
       price: 75,
       items: [
-        "Navegación y consulta de perfiles siempre gratuitas",
-        "Publicación gratuita de solicitudes",
-        "Recepción y comparación de propuestas",
-        "Mensajería privada KYVA CONNECT",
-        "Gestión de contrataciones y pagos",
-        "Historial de contactos y notificaciones",
+        t("plans.clientI1"),
+        t("plans.clientI2"),
+        t("plans.clientI3"),
+        t("plans.clientI4"),
+        t("plans.clientI5"),
+        t("plans.clientI6"),
       ],
     },
     {
       key: "professional",
       name: "KYVA PROFESSIONAL",
-      tagline: "Para quien ofrece servicios",
+      tagline: t("plans.proTag"),
       price: 75,
       items: [
-        "Perfil profesional y publicación de servicios",
-        "Presencia en el marketplace y buscador",
-        "Acceso a solicitudes y envío de propuestas",
-        "Chat privado con clientes",
-        "Portafolio, reputación y estadísticas",
-        "Recepción de pagos con KYVA PAY y KYVA WALLET",
+        t("plans.proI1"),
+        t("plans.proI2"),
+        t("plans.proI3"),
+        t("plans.proI4"),
+        t("plans.proI5"),
+        t("plans.proI6"),
       ],
     },
     {
       key: "company",
       name: "KYVA BUSINESS",
-      tagline: "Para empresas: solicita y ofrece con una sola membresía",
+      tagline: t("plans.companyTag"),
       price: 120,
       items: [
-        "Todo lo de KYVA CLIENT y KYVA PROFESSIONAL",
-        "Publica solicitudes y proyectos con la misma cuenta",
-        "Perfil de empresa con distintivo de Empresa",
-        "Mensajería privada KYVA CONNECT en ambos lados",
-        "Gestión de contrataciones y pagos con KYVA PAY",
-        "Reputación verificable y estadísticas",
+        t("plans.bizI1"),
+        t("plans.bizI2"),
+        t("plans.bizI3"),
+        t("plans.bizI4"),
+        t("plans.bizI5"),
+        t("plans.bizI6"),
       ],
     },
   ];
   const heroCta = (key: "client" | "professional" | "company", name: string, price: number, primary: boolean) =>
     shell.hasPlan(key) ? (
       <span key={key} className="inline-flex items-center gap-2 rounded-full bg-white/12 px-5 py-3 text-sm font-extrabold text-white ring-1 ring-white/25">
-        <BadgeCheck size={16} className="text-[#3ddc97]" aria-hidden="true" /> {name} activa
+        <BadgeCheck size={16} className="text-[#3ddc97]" aria-hidden="true" /> {name} {t("plans.activeShort")}
       </span>
     ) : key === "company" && shell.user && shell.user.accountType !== "company" ? (
       // KYVA BUSINESS is for company accounts only (the server
       // rejects it for personal accounts): show the rule instead of
       // a button that would fail at checkout.
       <span key={key} className="inline-flex items-center gap-2 rounded-full bg-white/10 px-5 py-3 text-sm font-extrabold text-white/70 ring-1 ring-white/25">
-        {name} · solo cuentas de empresa
+        {name} · {t("plans.companyOnly")}
       </span>
     ) : (
       <button
@@ -3660,7 +3659,7 @@ export function Plans({ shell }: { shell: Shell }) {
         onClick={() => (shell.requireAuth() ? shell.go({ name: "checkout", kind: "plan", plan: key, title: name, amount: price }) : undefined)}
         className={`rounded-full px-5 py-3 text-sm font-extrabold transition active:scale-95 ${primary ? "bg-[var(--accent)] text-white shadow-[0_14px_30px_rgba(36,107,253,0.5)] hover:opacity-90" : "bg-white/10 text-white ring-1 ring-white/30 backdrop-blur hover:bg-white/20"}`}
       >
-        Activar {name}
+        {t("plans.activate")} {name}
       </button>
     );
   return (
@@ -3678,23 +3677,23 @@ export function Plans({ shell }: { shell: Shell }) {
         <div className="relative grid gap-9 p-7 sm:p-10 lg:grid-cols-[1.12fr_0.88fr] lg:items-center">
           <div>
             <p className="blur-in inline-flex items-center gap-2 rounded-full bg-white/10 px-3.5 py-1.5 text-[11px] font-extrabold uppercase tracking-[0.18em] text-white ring-1 ring-white/20 backdrop-blur" style={{ animationDelay: "60ms" }}>
-              <Sparkles size={13} className="text-[#7fb0ff]" aria-hidden="true" /> Membresías KYVA · Sin permanencia
+              <Sparkles size={13} className="text-[#7fb0ff]" aria-hidden="true" /> {t("plans.heroBadge")}
             </p>
             <h1 id="plans-h" className="font-display mt-5 uppercase">
-              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "140ms" }}>{cmsText("plans.hero.line1", "Tres planes.")}</span>
-              <span className="serif-accent blur-in my-1 block pl-1 text-[26px] text-[#9fc2ff] sm:text-4xl" style={{ animationDelay: "240ms" }}>{cmsText("plans.hero.line2", "un solo")}</span>
-              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "320ms" }}>{cmsText("plans.hero.line3", "Ecosistema")}<span className="text-[#4384ff]">.</span></span>
+              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "140ms" }}>{cmsText("plans.hero.line1", t("plans.heroLine1"))}</span>
+              <span className="serif-accent blur-in my-1 block pl-1 text-[26px] text-[#9fc2ff] sm:text-4xl" style={{ animationDelay: "240ms" }}>{cmsText("plans.hero.line2", t("plans.heroLine2"))}</span>
+              <span className="blur-in block text-[40px] leading-[1.02] sm:text-6xl" style={{ animationDelay: "320ms" }}>{cmsText("plans.hero.line3", t("plans.heroLine3"))}<span className="text-[#4384ff]">.</span></span>
             </h1>
             <p className="blur-in mt-4 max-w-lg text-[15px] leading-relaxed text-white/70" style={{ animationDelay: "400ms" }}>
-              {cmsText("plans.hero.sub", "Tres membresías para contratar y para ofrecer servicios: chat privado KYVA CONNECT, propuestas sin créditos, pagos con KYVA PAY y reputación verificable, desde el primer día. Las empresas usan KYVA BUSINESS y hacen ambas cosas con una sola membresía.")}
+              {cmsText("plans.hero.sub", t("plans.heroSub"))}
             </p>
             <div className="blur-in mt-6 flex flex-wrap items-end gap-x-5 gap-y-2" style={{ animationDelay: "470ms" }}>
               <p className="leading-none">
                 <span className="text-[44px] font-extrabold tracking-tight">{money(75)}</span>
-                <span className="ml-2 text-sm font-bold text-white/60">/ mes por rol</span>
+                <span className="ml-2 text-sm font-bold text-white/60">{t("plans.perRole")}</span>
               </p>
               <p className="pb-1 text-xs font-semibold leading-snug text-white/50">
-                Comisión transparente del 5% sobre el precio sin IVA,<br />solo cuando se concreta una contratación.<br />KYVA BUSINESS: {money(120)} / mes, ambos lados.<br />Precios finales con IVA incluido.
+                {t("plans.heroNote1")}<br />{t("plans.heroNote2")}<br />KYVA BUSINESS: {money(120)} {t("plans.heroNote3")}<br />{t("plans.heroNote4")}
               </p>
             </div>
             <div className="blur-in mt-7 flex flex-wrap gap-3" style={{ animationDelay: "540ms" }}>
@@ -3703,7 +3702,7 @@ export function Plans({ shell }: { shell: Shell }) {
               {heroCta("company", "KYVA BUSINESS", 120, false)}
             </div>
             <p className="blur-in mt-4 text-xs font-medium text-white/45" style={{ animationDelay: "600ms" }}>
-              Explorar el marketplace y publicar solicitudes siempre es gratis.
+              {t("plans.heroFree")}
             </p>
           </div>
           {/* No stock render here anymore: the visual IS the offer —
@@ -3715,44 +3714,44 @@ export function Plans({ shell }: { shell: Shell }) {
             <div className="glass-dark kyva-float ml-auto w-[88%] rotate-[2.5deg] rounded-[26px] p-5 pb-12 shadow-[0_26px_50px_rgba(0,0,0,0.4)]" style={{ animationDelay: "1.2s" }}>
               <p className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-extrabold tracking-[0.22em] text-[#7fb0ff]">KYVA PROFESSIONAL</span>
-                <span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-extrabold text-white/80">Para ofrecer</span>
+                <span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-extrabold text-white/80">{t("plans.passPro")}</span>
               </p>
               {/* money() already returns "$50 MXN" — the "MXN" suffix
                   here duplicated the currency ("$50 MXN MXN / mes"). */}
-              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(75)} <span className="text-xs font-bold text-white/55">/ mes</span></p>
+              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(75)} <span className="text-xs font-bold text-white/55">{t("plans.perMonthShort")}</span></p>
               <p className="mt-1 text-[11px] font-semibold text-white/55">{t("iva.base")} {money2(64.66)} + {t("iva.iva")} {money2(10.34)} · {t("iva.included")}</p>
               <ul className="mt-3.5 space-y-1.5 text-xs font-semibold text-white/80">
-                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Perfil y servicios en el marketplace</li>
-                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Recibes el 95% de cada contratación</li>
-                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Reputación verificable, sin créditos por propuesta</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> {t("plans.passProB1")}</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> {t("plans.passProB2")}</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> {t("plans.passProB3")}</li>
               </ul>
             </div>
             <div className="glass-dark kyva-float relative z-10 -mt-7 w-[88%] -rotate-[1.5deg] rounded-[26px] p-5 shadow-[0_30px_60px_rgba(0,0,0,0.5)] ring-1 ring-white/25">
               <p className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-extrabold tracking-[0.22em] text-[#3ddc97]">KYVA CLIENT</span>
-                <span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-extrabold text-white/80">Para contratar</span>
+                <span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-extrabold text-white/80">{t("plans.passClient")}</span>
               </p>
               {/* Same duplicated currency as the PROFESSIONAL pass above:
                   money() already includes "MXN". */}
-              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(75)} <span className="text-xs font-bold text-white/55">/ mes</span></p>
+              <p className="mt-2.5 text-[26px] font-extrabold leading-none">{money(75)} <span className="text-xs font-bold text-white/55">{t("plans.perMonthShort")}</span></p>
               <p className="mt-1 text-[11px] font-semibold text-white/55">{t("iva.base")} {money2(64.66)} + {t("iva.iva")} {money2(10.34)} · {t("iva.included")}</p>
               <ul className="mt-3.5 space-y-1.5 text-xs font-semibold text-white/80">
-                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Publica solicitudes gratis y compara propuestas</li>
-                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Chat privado KYVA CONNECT, cifrado de extremo a extremo</li>
-                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> Pagos con KYVA PAY y comprobante de todo</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> {t("plans.passCliB1")}</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> {t("plans.passCliB2")}</li>
+                <li className="flex items-center gap-1.5"><Check size={13} className="shrink-0 text-[#3ddc97]" aria-hidden="true" /> {t("plans.passCliB3")}</li>
               </ul>
             </div>
             <div className="glass-dark relative z-10 mt-5 rounded-[26px] p-5">
               <p className="flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-[0.18em] text-white/70">
-                <Scale size={14} className="text-[#ffd479]" aria-hidden="true" /> Así se reparte cada contratación pagada
+                <Scale size={14} className="text-[#ffd479]" aria-hidden="true" /> {t("plans.splitTitle")}
               </p>
               <SplitBar />
               <div className="mt-2.5 flex items-start justify-between gap-3 text-xs font-bold">
-                <span className="text-[#7fe3c3]">95% · el profesional</span>
-                <span className="text-right text-[#9fc2ff]">5% · KYVA</span>
+                <span className="text-[#7fe3c3]">{t("plans.splitPro")}</span>
+                <span className="text-right text-[#9fc2ff]">{t("plans.splitKyva")}</span>
               </div>
               <p className="mt-2 text-[11px] font-medium leading-relaxed text-white/50">
-                Sin cargos ocultos: el desglose completo se muestra antes de pagar, y la comisión solo se conserva en contrataciones completadas.
+                {t("plans.splitNote")}
               </p>
             </div>
           </div>
@@ -3761,13 +3760,13 @@ export function Plans({ shell }: { shell: Shell }) {
           <div className="marquee-track items-center gap-10 pr-10">
             {[...Array(2)].flatMap((_, dup) =>
               [
-                "Sin créditos por propuesta ni por contacto",
-                "Comisión del 5% solo al concretar",
-                "Cancela cuando quieras",
-                "Chat privado KYVA CONNECT",
-                "Pagos con tarjeta, SPEI, Mercado Pago u OXXO",
-                "Tus datos no se venden",
-                "El profesional recibe el 95%",
+                t("plans.tick1"),
+                t("plans.tick2"),
+                t("plans.tick3"),
+                t("plans.tick4"),
+                t("plans.tick5"),
+                t("plans.tick6"),
+                t("plans.tick7"),
               ].map((label) => (
                 <span key={`${dup}-${label}`} className="flex shrink-0 items-center gap-2.5 whitespace-nowrap text-[13px] font-bold text-white/75">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#3ddc97]" />
@@ -3782,12 +3781,11 @@ export function Plans({ shell }: { shell: Shell }) {
       <div className="glass mx-auto mt-6 flex max-w-3xl items-start gap-3 rounded-[26px] px-5 py-4 text-left">
         <ArrowLeftRight size={20} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
         <p className="text-sm leading-relaxed text-[var(--dim)]">
-          <strong className="font-extrabold text-[var(--text)]">Importante: la membresía es por rol y no se transfiere.</strong>{" "}
-          Si pagas KYVA PROFESSIONAL y después quieres trabajar como cliente (o al revés), no cambias de rol automáticamente.
-          Tienes dos opciones, siempre explicadas antes de confirmar: <strong className="font-bold text-[var(--text)]">1)</strong> pagar
-          también la membresía del otro rol y conservar todo, o <strong className="font-bold text-[var(--text)]">2)</strong> cambiar
-          gratis, con lo cual los datos de tu rol anterior (tu perfil de proveedor y tus servicios, o tus solicitudes abiertas)
-          se borran de forma permanente y no podrán recuperarse. Las empresas usan KYVA BUSINESS ($120 MXN/mes, precio final con IVA incluido) con ambos lados incluidos y no cambian de rol.
+          <strong className="font-extrabold text-[var(--text)]">{t("plans.roleNoteTitle")}</strong>{" "}
+          {t("plans.roleNoteBody")}
+          <strong className="font-bold text-[var(--text)]"> 1)</strong> {t("plans.roleNoteOpt1")}
+          <strong className="font-bold text-[var(--text)]"> 2)</strong> {t("plans.roleNoteOpt2")}
+          {" "}{t("plans.roleNoteTail")}
         </p>
       </div>
       <div className="mt-8 grid gap-5 md:grid-cols-2 lg:grid-cols-3">
@@ -3796,7 +3794,7 @@ export function Plans({ shell }: { shell: Shell }) {
           return (
             <div key={p.key} className="flex flex-col rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-7">
               <p className="text-xs font-extrabold tracking-[0.22em] text-[var(--accent)]">{p.name}</p>
-              <p className="mt-3 text-4xl font-extrabold text-[var(--text)]">{money(p.price)} <span className="text-base font-bold text-[var(--faint)]">/ mes</span></p>
+              <p className="mt-3 text-4xl font-extrabold text-[var(--text)]">{money(p.price)} <span className="text-base font-bold text-[var(--faint)]">{t("plans.perMonthShort")}</span></p>
               <p className="mt-1 text-xs font-semibold text-[var(--dim)]">{t("iva.base")} {money2(Math.round((p.price / 1.16) * 100) / 100)} + {t("iva.iva")} {money2(Math.round((p.price - p.price / 1.16) * 100) / 100)} · {t("iva.finalPrice")}</p>
               <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{p.tagline}</p>
               <ul className="mt-5 flex-1 space-y-2.5 text-sm font-medium text-[var(--text)]">
@@ -3806,11 +3804,11 @@ export function Plans({ shell }: { shell: Shell }) {
               </ul>
               {active ? (
                 <p className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-sm font-bold text-[#14704f]">
-                  <BadgeCheck size={17} aria-hidden="true" /> Tu membresía está activa
+                  <BadgeCheck size={17} aria-hidden="true" /> {t("plans.active")}
                 </p>
               ) : p.key === "company" && shell.user && shell.user.accountType !== "company" ? (
                 <p className="mt-6 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm font-bold text-[var(--dim)]">
-                  Solo para cuentas de empresa: crea tu cuenta como empresa para activar KYVA BUSINESS.
+                  {t("plans.companyOnlyLong")}
                 </p>
               ) : (
                 <button
@@ -3818,19 +3816,19 @@ export function Plans({ shell }: { shell: Shell }) {
                   onClick={() => (shell.requireAuth() ? shell.go({ name: "checkout", kind: "plan", plan: p.key, title: p.name, amount: p.price }) : undefined)}
                   className="mt-6 rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-white transition hover:bg-[#1f639a]"
                 >
-                  Activar {p.name}
+                  {t("plans.activate")} {p.name}
                 </button>
               )}
-              <p className="mt-3 text-center text-xs text-[var(--faint)]">Renovación mensual transparente · Cancela cuando quieras</p>
+              <p className="mt-3 text-center text-xs text-[var(--faint)]">{t("plans.note")}</p>
             </div>
           );
         })}
       </div>
       <div className="mt-8 grid gap-4 sm:grid-cols-3">
         {[
-          { Icon: ShieldCheck, t: "Sin patrones engañosos", d: "El precio es el precio: $75 MXN al mes por rol, $120 para empresas, precios finales con IVA incluido. La vigencia se muestra siempre en tu panel." },
-          { Icon: CreditCard, t: "Tarjeta, SPEI, Mercado Pago y OXXO", d: "Paga tu membresía y tus contrataciones con tarjeta, transferencia SPEI, Mercado Pago o en OXXO dentro de KYVA PAY. Después de una contratación completada puedes pedir tu CFDI." },
-          { Icon: Zap, t: "Activa al instante", d: "En el entorno de pruebas la activación es inmediata; tus comprobantes quedan en Mis pagos." },
+          { Icon: ShieldCheck, t: t("plans.feat1T"), d: t("plans.feat1D") },
+          { Icon: CreditCard, t: t("plans.feat2T"), d: t("plans.feat2D") },
+          { Icon: Zap, t: t("plans.feat3T"), d: t("plans.feat3D") },
         ].map(({ Icon, t, d }) => (
           <div key={t} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
             <Icon size={22} className="text-[var(--accent)]" aria-hidden="true" />
@@ -3845,9 +3843,9 @@ export function Plans({ shell }: { shell: Shell }) {
           $100 first-hire discount covered by KYVA. The code itself lives
           in the signed-in user's panel (referralInfo). */}
       <div className="mt-8 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6">
-        <h2 className="font-extrabold text-[var(--text)]">Invita y gana $100</h2>
+        <h2 className="font-extrabold text-[var(--text)]">{t("plans.refTitle")}</h2>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-          Comparte tu código de referido: cuando tu invitado complete su primera contratación, ambos reciben $100 MXN reales en su KYVA WALLET. Tu invitado además paga $100 MXN menos en esa primera contratación, y KYVA cubre la diferencia. Tu código está en tu panel, en la sección de referidos.
+          {t("plans.refBody")}
         </p>
         <button
           type="button"
@@ -5305,7 +5303,7 @@ export function SupportPage({ shell: _shell }: { shell: Shell }) {
                 <h3 className="text-lg font-extrabold text-[var(--text)]">{t(`support.tier.${id}`)}</h3>
                 <p className="mt-2">
                   <span className="text-[30px] font-extrabold leading-none text-[var(--text)]">{money(priceFor(id))}</span>
-                  <span className="ml-1 text-sm font-bold text-[var(--dim)]">MXN{t("support.perMonth")}</span>
+                  <span className="ml-1 text-sm font-bold text-[var(--dim)]">{t("support.perMonth")}</span>
                 </p>
                 <p className="mt-1 text-xs font-semibold text-[var(--dim)]">{t("iva.base")} {money(tierFor(id).base)} + {t("iva.iva")} {money2(tierFor(id).iva)} · {t("iva.included")}</p>
                 <ul className="mt-4 flex-1 space-y-2.5">

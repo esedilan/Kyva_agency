@@ -531,7 +531,7 @@ export function PublishProject({ shell }: { shell: Shell }) {
         <fieldset>
           <legend className={labelCls}>{t("publishProject.billingLabel")}</legend>
           <div className="mt-1.5 grid grid-cols-2 gap-2" role="radiogroup" aria-label={t("publishProject.billingLabel")}>
-            {([["fixed", "Precio fijo", "Un importe por el proyecto completo"], ["hourly", "Por hora", "Temporizador + registro semanal aprobado"]] as const).map(([v, label, hint]) => (
+            {([["fixed", t("publish.fixed"), t("publish.fixedHint")], ["hourly", t("publish.hourly"), t("publish.hourlyHint")]] as const).map(([v, label, hint]) => (
               <button key={v} type="button" role="radio" aria-checked={svc.billingType === v} onClick={() => setSvc({ ...svc, billingType: v })} className={`rounded-xl border px-3.5 py-2.5 text-left transition ${svc.billingType === v ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)]"}`}>
                 <span className="block text-sm font-extrabold text-[var(--text)]">{label}</span>
                 <span className="block text-xs text-[var(--dim)]">{hint}</span>
@@ -549,7 +549,7 @@ export function PublishProject({ shell }: { shell: Shell }) {
             <input id="pp-price" {...FIELDS.createService.price} type="number" inputMode="numeric" value={svc.price} onChange={(e) => setSvc({ ...svc, price: e.target.value })} className={inputCls} />
           </div>
         </div>
-        {svc.billingType === "hourly" && <p className="text-xs leading-relaxed text-[var(--dim)]">Al contratarlo se crea un contrato por hora activo, sin pago anticipado: registras tu tiempo con el temporizador y cobras cada semana que el cliente apruebe, con el reparto 95/5. A cada semana pagada se le suma el IVA del 16% sobre su monto. Los paquetes y extras no aplican a proyectos por hora.</p>}
+        {svc.billingType === "hourly" && <p className="text-xs leading-relaxed text-[var(--dim)]">{t("publish.hourlyNote")}</p>}
         {/* IVA (migración 0046): el precio es la base; el IVA se suma al cobrar. Lenguaje claro, con ejemplo. */}
         <div className="rounded-2xl bg-[var(--amber-soft)] px-4 py-3">
           <p className="text-sm font-extrabold text-[var(--text)]">{t("publishProject.ivaTitle")}</p>
@@ -756,7 +756,7 @@ function ClientDashboard({ shell }: { shell: Shell }) {
           <p className="text-sm font-semibold text-[var(--text)]">
             Tu KYVA CLIENT no está activo: puedes explorar y publicar gratis, pero la mensajería privada requiere la membresía ($75 MXN/mes, precio final con IVA incluido).
           </p>
-          <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Activar KYVA CLIENT</button>
+          <button type="button" onClick={() => shell.go({ name: "plans" })} className="rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">{t("plans.activate")} KYVA CLIENT</button>
         </div>
       )}
       {activeSub && (
@@ -1431,8 +1431,8 @@ function HourlyPanel({ contractId, userId, role, hourlyRateMxn, shell, counterpa
                   <span>
                     <label htmlFor={`wl-method-${l.id}`} className="sr-only">Método de pago KYVA PAY</label>
                     <select id={`wl-method-${l.id}`} value={payMethod} onChange={(e) => setPayMethod(e.target.value as "card" | "spei")} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]">
-                      <option value="card">Tarjeta</option>
-                      <option value="spei">SPEI</option>
+                      <option value="card">{t("pay.card")}</option>
+                      <option value="spei">{t("pay.spei")}</option>
                     </select>
                   </span>
                   <button
@@ -2079,6 +2079,17 @@ export function Contracts({ shell, contractId }: { shell: Shell; contractId?: nu
   // a deep link, NEVER fall back to another contract: showing the
   // wrong one would be worse than showing the list.
   const selected = selectedId != null ? list.find((c) => c.id === selectedId) : list[0];
+  // D2 — desglose del pago con IVA: del pago real del contrato
+  // (paidTotalMxn > 0) y, sin pago registrado, del importe acordado
+  // como base + 16%. La comisión y el neto se reparten sobre la base,
+  // igual que en Mis pagos y en el checkout.
+  const paid = selected
+    ? selected.paidTotalMxn > 0
+      ? { base: selected.paidBaseMxn, iva: selected.paidIvaMxn, total: selected.paidTotalMxn }
+      : { base: selected.amount, iva: Math.round(selected.amount * 0.16 * 100) / 100, total: Math.round(selected.amount * 1.16 * 100) / 100 }
+    : null;
+  const paidCommission = paid ? Math.round(paid.base * 0.05) : 0;
+  const paidProNet = paid ? paid.base - paidCommission : 0;
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
@@ -2112,7 +2123,7 @@ export function Contracts({ shell, contractId }: { shell: Shell; contractId?: nu
                 <span className="mt-1 block text-sm text-[var(--dim)]">{c.role === "client" ? c.professionalName : c.clientName} · {money(c.amount)}</span>
                 {c.billingType === "hourly" && (
                   <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    <Chip tone="blue"><Timer size={11} aria-hidden="true" /> Por hora · {money(c.hourlyRateMxn)}/h</Chip>
+                    <Chip tone="blue"><Timer size={11} aria-hidden="true" /> {t("publish.hourly")} · {money(c.hourlyRateMxn)}/h</Chip>
                     <span className="text-xs font-bold text-[var(--dim)]">{fmtHours(c.trackedSeconds)} registrados · {money(c.earnedMxn)} generados</span>
                   </span>
                 )}
@@ -2141,15 +2152,17 @@ export function Contracts({ shell, contractId }: { shell: Shell; contractId?: nu
                 <p className="mt-0.5 text-lg font-extrabold text-[var(--text)]">{selected.role === "client" ? "Cliente" : "Profesional"}</p>
               </div>
             </div>
-            {selected.billingType !== "hourly" && selected.status !== "pending_payment" && selected.status !== "cancelled" && (
+            {selected.billingType !== "hourly" && selected.status !== "pending_payment" && selected.status !== "cancelled" && paid && (
               <div className="mt-4 rounded-xl border border-[var(--border)] p-4">
-                <h3 className="text-sm font-extrabold text-[var(--text)]">Desglose del pago · KYVA PAY</h3>
+                <h3 className="text-sm font-extrabold text-[var(--text)]">{t("contractDetail.title")}</h3>
                 <dl className="mt-2.5 space-y-1.5 text-sm">
-                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Importe del servicio (cobrado al cliente)</dt><dd className="font-bold text-[var(--text)]">{money(selected.amount)}</dd></div>
-                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">Comisión KYVA (5%) — solo se conserva si la contratación se completa</dt><dd className="font-bold text-[var(--text)]">{money(Math.round(selected.amount * 0.05))}</dd></div>
-                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">El profesional recibe (95%), a su cuenta bancaria vía Stripe Connect</dt><dd className="font-bold text-[var(--text)]">{money(selected.amount - Math.round(selected.amount * 0.05))}</dd></div>
+                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">{t("contractDetail.base")}</dt><dd className="font-bold text-[var(--text)]">{money2(paid.base)}</dd></div>
+                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">{t("iva.iva")}</dt><dd className="font-bold text-[var(--text)]">{money2(paid.iva)}</dd></div>
+                  <div className="flex justify-between gap-3 border-t border-[var(--border)] pt-2"><dt className="font-extrabold text-[var(--text)]">{t("contractDetail.totalPaid")}</dt><dd className="font-extrabold text-[var(--text)]">{money2(paid.total)}</dd></div>
+                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">{t("contractDetail.fee")}</dt><dd className="font-bold text-[var(--text)]">{money(paidCommission)}</dd></div>
+                  <div className="flex justify-between gap-3"><dt className="text-[var(--dim)]">{t("contractDetail.proNet")}</dt><dd className="font-bold text-[var(--text)]">{money(paidProNet)}</dd></div>
                 </dl>
-                <p className="mt-2.5 text-xs leading-relaxed text-[var(--faint)]">Entorno de pruebas: ningún cargo real. El mismo desglose quedó registrado en el comprobante de pago de ambas partes.</p>
+                <p className="mt-2.5 text-xs leading-relaxed text-[var(--faint)]">{t("contractDetail.note")}</p>
               </div>
             )}
             {selected.status === "completed" && (
@@ -4790,19 +4803,19 @@ export function MyPayments({ shell }: { shell: Shell }) {
   const mpPending = mpRows.filter((p) => p.status === "pending");
   const mpHistory = mpRows.filter((p) => p.status !== "pending");
   const mpConcept = (p: (typeof mpRows)[number]) =>
-    p.purpose === "contract" ? p.contractTitle || "Contratación" : p.purpose === "subscription" ? `Membresía KYVA ${p.plan === "professional" ? "PROFESSIONAL" : "CLIENT"}` : "Depósito a KYVA WALLET";
+    p.purpose === "contract" ? p.contractTitle || t("payments.contract") : p.purpose === "subscription" ? `Membresía KYVA ${p.plan === "professional" ? "PROFESSIONAL" : "CLIENT"}` : t("payments.walletDeposit");
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
-      <PageTitle title="Mis pagos" sub="Para qué sirve: tu historial completo de KYVA PAY y Mercado Pago — contrataciones, membresías y depósitos, cada uno con su comprobante, referencia única y el estado de su verificación antifraude." />
+      <PageTitle title={t("menu.payments")} sub={t("payments.sub")} />
       <p className="mt-4 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold text-[var(--amber)]">
-        Entorno de pruebas de KYVA PAY: los pagos listados son registros de prueba; ningún cargo real se ha realizado.
+        {t("payments.testNote")}
       </p>
       {(myVerifs.data?.verifications.length ?? 0) > 0 && (
         <section aria-labelledby="pay-verif-h" className="mt-6">
           <h2 id="pay-verif-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
-            <ShieldCheck size={19} className="text-[var(--accent)]" aria-hidden="true" /> Verificaciones de pago ({myVerifs.data?.verifications.length})
+            <ShieldCheck size={19} className="text-[var(--accent)]" aria-hidden="true" /> {t("payments.verifications")} ({myVerifs.data?.verifications.length})
           </h2>
-          <p className="mt-1 text-sm text-[var(--dim)]">Para qué sirve: los pagos por SPEI y OXXO no se aplican con tu palabra — KYVA revisa tu comprobante contra el monto, la referencia y tu identidad verificada. Aquí ves el estado de cada revisión.</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">{t("payments.verifHelp")}</p>
           <ul className="mt-3 space-y-3">
             {(myVerifs.data?.verifications ?? []).map((v) => (
               <li key={v.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
@@ -4810,13 +4823,13 @@ export function MyPayments({ shell }: { shell: Shell }) {
                   {v.status === "verificado" ? <span className="verify-pop inline-flex"><BadgeCheck size={20} aria-hidden="true" /></span> : v.status === "rechazado" ? <TriangleAlert size={20} aria-hidden="true" /> : <Clock size={20} aria-hidden="true" />}
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-extrabold text-[var(--text)]">
-                    {v.kind === "contract" ? v.contractTitle || "Contratación" : v.kind === "subscription" ? `Membresía KYVA ${v.plan === "professional" ? "PROFESSIONAL" : "CLIENT"}` : "Depósito a KYVA WALLET"} · {money(v.amountMxn)}
+                  <span className="block font-extrabold text-[var(--text)]">
+                    {v.kind === "contract" ? v.contractTitle || t("payments.contract") : v.kind === "subscription" ? `Membresía KYVA ${v.plan === "professional" ? "PROFESSIONAL" : "CLIENT"}` : t("payments.walletDeposit")} · {money(v.amountMxn)}
                   </span>
-                  <span className="block text-xs text-[var(--faint)]">{v.channel === "oxxo" ? "OXXO" : "SPEI"} · Pagó {v.payerName} · Ref. {v.reference} · {fmtDateTime(v.createdAt)}</span>
-                  {v.status === "rechazado" && v.reviewNote && <span className="mt-0.5 block text-xs font-semibold text-[var(--red)]">Motivo: {v.reviewNote}</span>}
+                  <span className="block text-xs text-[var(--faint)]">{v.channel === "oxxo" ? "OXXO" : "SPEI"} · {t("payments.paidBy")} {v.payerName} · Ref. {v.reference} · {fmtDateTime(v.createdAt)}</span>
+                  {v.status === "rechazado" && v.reviewNote && <span className="mt-0.5 block text-xs font-semibold text-[var(--red)]">{t("payments.reason")}: {v.reviewNote}</span>}
                 </span>
-                {v.status === "verificado" ? <Chip tone="green">Verificado</Chip> : v.status === "rechazado" ? <Chip tone="red">Rechazado</Chip> : <Chip tone="amber">En verificación</Chip>}
+                {v.status === "verificado" ? <Chip tone="green">{t("payments.verified")}</Chip> : v.status === "rechazado" ? <Chip tone="red">{t("payments.rejected")}</Chip> : <Chip tone="amber">{t("payments.inReview")}</Chip>}
               </li>
             ))}
           </ul>
@@ -4825,25 +4838,25 @@ export function MyPayments({ shell }: { shell: Shell }) {
       {mpPending.length > 0 && (
         <section aria-labelledby="mp-pending-h" className="mt-6">
           <h2 id="mp-pending-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
-            <Clock size={19} className="text-[var(--amber)]" aria-hidden="true" /> Pagos en OXXO pendientes ({mpPending.length})
+            <Clock size={19} className="text-[var(--amber)]" aria-hidden="true" /> {t("payments.oxxoPending")} ({mpPending.length})
           </h2>
-          <p className="mt-1 text-sm text-[var(--dim)]">Estas fichas ya se generaron pero el pago en tienda aún no se verifica: paga en el OXXO, abre la ficha y envía tu comprobante — nada se aplica hasta que KYVA confirme que el efectivo llegó.</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">{t("payments.oxxoPendingHelp")}</p>
           <ul className="mt-3 space-y-3">
             {mpPending.map((p) => (
               <li key={p.id} className="rounded-[var(--radius)] border border-[var(--amber)] bg-[var(--surface)] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="font-extrabold text-[var(--text)]">{mpConcept(p)} · {money(p.amountMxn)}</p>
-                  <Chip tone="amber">Pendiente · vence {p.expiresAt ? fmtDateTime(p.expiresAt) : "—"}</Chip>
+                  <Chip tone="amber">{t("payments.pendingExpires")} {p.expiresAt ? fmtDateTime(p.expiresAt) : "—"}</Chip>
                 </div>
                 {slipId === p.id ? (
                   <div className="mt-3 grid gap-3">
                     <OxxoSlip ticket={p.oxxoTicket} amount={p.amountMxn} expiresAt={p.expiresAt} reference={p.reference} concept={mpConcept(p)} />
                     <OxxoProofForm userId={userId} shell={shell} mpPaymentId={p.id} onSubmitted={() => { setSlipId(null); qc.invalidateQueries({ queryKey: ["myMpPayments", userId] }); qc.invalidateQueries({ queryKey: ["myPaymentVerifications", userId] }); }} />
-                    <button type="button" onClick={() => setSlipId(null)} className="justify-self-start rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">Ocultar ficha</button>
+                    <button type="button" onClick={() => setSlipId(null)} className="justify-self-start rounded-xl border border-[var(--border)] px-4 py-2.5 text-sm font-bold text-[var(--text)]">{t("payments.hideSlip")}</button>
                   </div>
                 ) : (
                   <button type="button" onClick={() => setSlipId(p.id)} className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-2)] px-3 py-2 text-xs font-extrabold text-[var(--text)]">
-                    <Barcode size={14} aria-hidden="true" /> Ver ficha y código de barras
+                    <Barcode size={14} aria-hidden="true" /> {t("payments.viewSlip")}
                   </button>
                 )}
               </li>
@@ -4859,12 +4872,12 @@ export function MyPayments({ shell }: { shell: Shell }) {
               <li key={p.id} className="flex flex-wrap items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
                 <span className="grid h-11 w-11 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]"><Store size={20} aria-hidden="true" /></span>
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-extrabold text-[var(--text)]">{mpConcept(p)}</span>
-                  <span className="block text-xs text-[var(--faint)]">{fmtDateTime(p.createdAt)} · {p.mpMethod === "oxxo" ? "OXXO" : p.mpMethod === "account" ? "Cuenta Mercado Pago" : "Tarjeta vía Mercado Pago"} · Ref. {p.reference}</span>
+                  <span className="block font-extrabold text-[var(--text)]">{mpConcept(p)}</span>
+                  <span className="block text-xs text-[var(--faint)]">{fmtDateTime(p.createdAt)} · {p.mpMethod === "oxxo" ? t("pay.mpOxxo") : p.mpMethod === "account" ? t("pay.mpAccount") : t("pay.mpCard")} · Ref. {p.reference}</span>
                 </span>
                 <span className="text-right">
                   <span className="block font-extrabold text-[var(--text)]">{money(p.amountMxn)}</span>
-                  {p.status === "confirmed_test" ? <Chip tone="green">Confirmado (prueba)</Chip> : p.status === "en_verificacion" ? <Chip tone="amber">En verificación</Chip> : p.status === "expired" ? <Chip tone="red">Ficha vencida</Chip> : <Chip tone="red">Cancelado</Chip>}
+                  {p.status === "confirmed_test" ? <Chip tone="green">{t("payments.confirmedTest")}</Chip> : p.status === "en_verificacion" ? <Chip tone="amber">{t("payments.inReview")}</Chip> : p.status === "expired" ? <Chip tone="red">{t("payments.slipExpired")}</Chip> : <Chip tone="red">{t("payments.cancelled")}</Chip>}
                 </span>
               </li>
             ))}
@@ -4872,7 +4885,7 @@ export function MyPayments({ shell }: { shell: Shell }) {
         </section>
       )}
       {payments.data && rows.length === 0 && (
-        <div className="mt-6"><EmptyState title="Sin pagos registrados" body="Cuando pagues una contratación o actives una membresía, su comprobante aparecerá aquí." /></div>
+        <div className="mt-6"><EmptyState title={t("payments.emptyTitle")} body={t("payments.emptyBody")} /></div>
       )}
       <ul className="mt-6 space-y-3">
         {rows.map((p) => (
@@ -4881,15 +4894,15 @@ export function MyPayments({ shell }: { shell: Shell }) {
               {p.kind === "service" ? <Briefcase size={20} aria-hidden="true" /> : <BadgeCheck size={20} aria-hidden="true" />}
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block truncate font-extrabold text-[var(--text)]">
-                {p.kind === "service" ? p.contractTitle || "Pago de servicio" : p.plan === "client" ? "Membresía KYVA CLIENT" : "Membresía KYVA PROFESSIONAL"}
+              <span className="block font-extrabold text-[var(--text)]">
+                {p.kind === "service" ? p.contractTitle || t("payments.servicePayment") : p.plan === "client" ? "Membresía KYVA CLIENT" : "Membresía KYVA PROFESSIONAL"}
               </span>
               <span className="block text-xs text-[var(--faint)]">
-                {p.counterpartyName && `Para ${p.counterpartyName} · `}{fmtDateTime(p.createdAt)} · {payMethodLabel(p.method)} · Ref. {p.reference}
+                {p.counterpartyName && `${t("payments.for")} ${p.counterpartyName} · `}{fmtDateTime(p.createdAt)} · {payMethodLabel(p.method)} · Ref. {p.reference}
               </span>
               {p.kind === "service" && (
                 <span className="block text-xs text-[var(--faint)]">
-                  Base {money2(p.baseMxn > 0 ? p.baseMxn : p.amount)} + {t("iva.iva")} {money2(p.ivaMxn ?? 0)} = total {money2(p.amount)} · Reparto sobre la base: el profesional recibe {money(p.proNetMxn > 0 ? p.proNetMxn : (p.baseMxn > 0 ? p.baseMxn : p.amount) - Math.round((p.baseMxn > 0 ? p.baseMxn : p.amount) * 0.05))} (95%) · Comisión KYVA {money(p.commissionMxn > 0 ? p.commissionMxn : Math.round((p.baseMxn > 0 ? p.baseMxn : p.amount) * 0.05))} (5%)
+                  Base {money2(p.baseMxn > 0 ? p.baseMxn : p.amount)} + {t("iva.iva")} {money2(p.ivaMxn ?? 0)} = total {money2(p.amount)} · {t("payments.splitPrefix")} {money(p.proNetMxn > 0 ? p.proNetMxn : (p.baseMxn > 0 ? p.baseMxn : p.amount) - Math.round((p.baseMxn > 0 ? p.baseMxn : p.amount) * 0.05))} (95%) · {t("iva.kyvaFee")} {money(p.commissionMxn > 0 ? p.commissionMxn : Math.round((p.baseMxn > 0 ? p.baseMxn : p.amount) * 0.05))}
                 </span>
               )}
               {p.kind === "subscription" && (p.ivaMxn ?? 0) > 0 && (
@@ -4900,7 +4913,7 @@ export function MyPayments({ shell }: { shell: Shell }) {
             </span>
             <span className="text-right">
               <span className="block font-extrabold text-[var(--text)]">{money2(p.amount)}</span>
-              <Chip tone="green">Confirmado (prueba)</Chip>
+              <Chip tone="green">{t("payments.confirmedTest")}</Chip>
             </span>
           </li>
         ))}
@@ -5066,10 +5079,10 @@ export function WalletView({ shell }: { shell: Shell }) {
           <div>
             <label htmlFor="dep-method" className={labelCls}>Método</label>
             <select id="dep-method" value={depMethod} onChange={(e) => setDepMethod(e.target.value as "card" | "spei" | "mercadopago" | "oxxo")} className={inputCls}>
-              <option value="card">Tarjeta</option>
-              <option value="spei">SPEI</option>
-              <option value="mercadopago">Mercado Pago</option>
-              <option value="oxxo">OXXO (efectivo)</option>
+              <option value="card">{t("pay.card")}</option>
+              <option value="spei">{t("pay.spei")}</option>
+              <option value="mercadopago">{t("pay.mercadopago")}</option>
+              <option value="oxxo">{t("pay.oxxoCash")}</option>
             </select>
             {depMethod === "oxxo" && <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Se genera una ficha OXXO: pagas en tienda, envías tu comprobante y el depósito se acredita cuando KYVA lo verifica, antes de su vencimiento (72 horas).</p>}
             {depMethod === "spei" && <p className="mt-1.5 text-xs leading-relaxed text-[var(--faint)]">Transfiere desde tu banco y sube el comprobante aquí abajo: el depósito se acredita cuando KYVA verifica que el dinero llegó.</p>}
@@ -5276,7 +5289,9 @@ export function Billing({ shell }: { shell: Shell }) {
       <PageTitle title="Facturación (CFDI)" sub="Tus datos fiscales, tus certificados y las facturas de tus contrataciones, con el desglose completo." />
       <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">
         <ShieldCheck size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
-        La facturación está en <strong>modo de pruebas</strong>: las facturas se solicitan, emiten y cancelan con folio KYVA de prueba. El timbrado real ante el SAT se activa solo cuando el propietario conecte un PAC (proveedor autorizado de certificación) en KYVA ADMIN y cada emisor tenga cargado su certificado CSD. KYVA nunca inventa datos fiscales: todo lo que ves aquí lo escribiste tú.
+        <span>
+          La facturación está en <strong>modo de pruebas</strong>: las facturas se solicitan, emiten y cancelan con folio KYVA de prueba. El timbrado real ante el SAT se activa solo cuando el propietario conecte un PAC (proveedor autorizado de certificación) en KYVA ADMIN y cada emisor tenga cargado su certificado CSD. KYVA nunca inventa datos fiscales: todo lo que ves aquí lo escribiste tú.
+        </span>
       </p>
       {fiscal.data && (
         <p className={`mt-3 rounded-xl px-4 py-3 text-xs font-semibold leading-relaxed ${fiscal.data.pacConfigured ? "bg-[var(--green-soft)] text-[#14704f]" : "bg-[var(--surface-2)] text-[var(--dim)]"}`} role="status">
@@ -5442,8 +5457,8 @@ export function Accounting({ shell }: { shell: Shell }) {
         <>
           <div className="mt-5 flex flex-wrap items-center gap-3">
             <div>
-              <label htmlFor="acc-month" className={labelCls}>Mes</label>
-              <select id="acc-month" value={selected.month} onChange={(e) => setMonth(e.target.value)} className="mt-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm font-bold text-[var(--text)]">
+              <label htmlFor="acc-month" className={`${labelCls} block`}>Mes</label>
+              <select id="acc-month" value={selected.month} onChange={(e) => setMonth(e.target.value)} className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm font-bold text-[var(--text)]">
                 {months.map((m) => <option key={m.month} value={m.month}>{monthLabel(m.month)}</option>)}
               </select>
             </div>
@@ -5758,8 +5773,8 @@ export function Membership({ shell }: { shell: Shell }) {
                 </>
               ) : (
                 <>
-                  <p className="mt-3 text-sm text-[var(--dim)]">Actívala por ${price} MXN al mes ({t("iva.finalPrice").toLowerCase()}: base {money2(Math.round((price / 1.16) * 100) / 100)} + IVA {money2(Math.round((price - price / 1.16) * 100) / 100)}) y desbloquea la mensajería privada y tus herramientas de gestión.</p>
-                  <button type="button" onClick={() => shell.go({ name: "checkout", kind: "plan", plan, title: name, amount: price })} className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">Activar {name}</button>
+                  <p className="mt-3 text-sm text-[var(--dim)]">Actívala por ${price} MXN al mes ({t("iva.finalPrice")}: base {money2(Math.round((price / 1.16) * 100) / 100)} + IVA {money2(Math.round((price - price / 1.16) * 100) / 100)}) y desbloquea la mensajería privada y tus herramientas de gestión.</p>
+                  <button type="button" onClick={() => shell.go({ name: "checkout", kind: "plan", plan, title: name, amount: price })} className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-white">{t("plans.activate")} {name}</button>
                 </>
               )}
             </div>
@@ -6003,10 +6018,10 @@ export function OxxoProofForm({ userId, shell, mpPaymentId, onSubmitted }: {
 
 export function payMethodLabel(method: string): string {
   switch (method) {
-    case "card": return "Tarjeta";
-    case "spei": return "SPEI";
-    case "mercadopago": return "Mercado Pago";
-    case "oxxo": return "OXXO · Mercado Pago";
+    case "card": return t("pay.card");
+    case "spei": return t("pay.spei");
+    case "mercadopago": return t("pay.mercadopago");
+    case "oxxo": return t("pay.oxxo");
     default: return method;
   }
 }
@@ -6896,7 +6911,7 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="min-w-0 flex-1">
                       <span className="block font-extrabold text-[var(--text)]">{s.title}</span>
-                      <span className="block text-sm text-[var(--dim)]">{s.billingType === "hourly" ? `${money(s.price)}/hora · Por hora (temporizador + registro semanal)` : `${money(s.price)} · ${s.deliveryTime || "Tiempo por definir"}`} · {s.active ? "Publicado" : "En pausa"}</span>
+                      <span className="block text-sm text-[var(--dim)]">{s.billingType === "hourly" ? `${money(s.price)}/h · ${t("publish.hourlyTag")}` : `${money(s.price)} · ${s.deliveryTime || "Tiempo por definir"}`} · {s.active ? "Publicado" : "En pausa"}</span>
                       {(s.tiers.length > 0 || s.extras.length > 0) && (
                         <span className="block text-xs font-semibold text-[var(--accent)]">
                           {s.tiers.map((tier) => `${tier.name} ${money(tier.price)}`).join(" · ")}{s.tiers.length > 0 && s.extras.length > 0 ? " · " : ""}{s.extras.map((e) => `${e.name} +${money(e.price)}`).join(" · ")}
@@ -6956,7 +6971,7 @@ export function ProfileEdit({ shell }: { shell: Shell }) {
                       <fieldset>
                         <legend className={labelCls}>{t("publishProject.billingLabel")}</legend>
                         <div className="mt-1.5 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Tipo de cobro del servicio">
-                          {([["fixed", "Precio fijo"], ["hourly", "Por hora"]] as const).map(([v, label]) => (
+                          {([["fixed", t("publish.fixed")], ["hourly", t("publish.hourly")]] as const).map(([v, label]) => (
                             <button key={v} type="button" role="radio" aria-checked={editSvc.billingType === v} onClick={() => setEditSvc({ ...editSvc, billingType: v })} className={`rounded-xl border px-3.5 py-2.5 text-left text-sm font-extrabold transition ${editSvc.billingType === v ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text)]" : "border-[var(--border)] text-[var(--text)]"}`}>
                               {label}
                             </button>
