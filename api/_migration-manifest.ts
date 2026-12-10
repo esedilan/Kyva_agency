@@ -218,7 +218,15 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0052_contest_settlements.sql",
     "sha256": "f7ff5324e4af419d21e3da1b16ccc487beba19ca231c4e2c0c62d608959f6f7d"
+  },
+  {
+    "name": "0053_api_keys.sql",
+    "sha256": "a5ec220528dfa92d96ea87fb56cec70b481a73502d89b8438e70ec9f2951b2ee"
+  },
+  {
+    "name": "0054_api_key_usage.sql",
+    "sha256": "cf05ee36262ccd6e69fff7734f12948630241733ceaf700239ca25bfe31ed7e3"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 52;
+export const EXPECTED_MIGRATION_COUNT: number = 54;

@@ -31,6 +31,7 @@ Verification, WalletView,
 import { AiMatch } from "./views-new";
 import { StoryDetail, SuccessStories } from "./views-stories";
 import { ContestDetail, ContestsBoard, PublishContest } from "./views-contests";
+import { ApiDocsPage, ApiKeysPanel } from "./views-api";
 import { GuidedTour } from "./tour";
 import { ensureChatKeys } from "./e2ee";
 import { ensurePushSubscription, routeForOpen } from "./pwa";
@@ -892,6 +893,8 @@ export function App() {
       accounting: t("menu.accounting"),
       billing: t("menu.billing"),
       guarantee: t("nav.guarantee"),
+      apiKeys: t("api.title"),
+      apiDocs: t("api.docsTitle"),
       terms: t("nav.terms"),
       favorites: t("menu.favorites"),
       payments: t("menu.payments"),
@@ -1272,6 +1275,8 @@ export function App() {
         {route.name === "profileEdit" && (user ? <ProfileEdit shell={shell} /> : <Login shell={shell} />)}
         {route.name === "verification" && (user ? <Verification shell={shell} /> : <Login shell={shell} />)}
         {route.name === "account" && (user ? <Account shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "apiKeys" && (user ? <ApiKeysPanel shell={shell} /> : <Login shell={shell} />)}
+        {route.name === "apiDocs" && <ApiDocsPage shell={shell} />}
         {route.name === "admin-login" && <AdminLogin shell={shell} />}
         {route.name === "admin" && (user ? <Admin shell={shell} /> : <AdminLogin shell={shell} />)}
         {route.name === "superadmin-login" && (user?.isSuperAdmin ? (
@@ -1319,6 +1324,7 @@ export function App() {
               <li><button type="button" onClick={() => go({ name: "help" })} className="py-1 text-white/80 hover:text-white">{t("footer.payHelp")}</button></li>
               <li><button type="button" onClick={() => go({ name: "help" })} className="py-1 text-white/80 hover:text-white">{t("footer.helpCenter")}</button></li>
               <li><button type="button" onClick={() => go({ name: "terms" })} className="py-1 text-white/80 hover:text-white">{t("nav.terms")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "apiDocs" })} className="py-1 text-white/80 hover:text-white">{t("footer.api")}</button></li>
             </ul>
           </nav>
           <div>

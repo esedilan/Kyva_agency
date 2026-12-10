@@ -7851,6 +7851,20 @@ export function Account({ shell }: { shell: Shell }) {
           </button>
         </form>
       </section>
+
+      <section aria-labelledby="api-keys-h" className="mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
+        <h2 id="api-keys-h" className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+          <KeyRound size={18} className="text-[var(--accent)]" aria-hidden="true" /> {t("api.title")}
+        </h2>
+        <p className="mt-1 text-sm text-[var(--dim)]">{t("api.sub")}</p>
+        <button
+          type="button"
+          onClick={() => shell.go({ name: "apiKeys" })}
+          className="mt-4 inline-flex items-center gap-2 rounded-xl bg-[var(--navy)] px-5 py-3 text-sm font-extrabold text-white transition hover:opacity-90 active:scale-[0.98]"
+        >
+          <KeyRound size={16} aria-hidden="true" /> {t("api.goKeys")}
+        </button>
+      </section>
     </div>
   );
 }

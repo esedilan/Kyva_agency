@@ -19831,4 +19831,215 @@ export const Actions = {
       return { conferences: out };
     },
   }),
+
+  // ---------- KYVA API PÚBLICA (fase 5) — claves de API ----------
+  // Una clave es una credencial de solo lectura para consultar el
+  // catálogo público desde un programa propio. El valor completo
+  // (`kyva_live_…`) se muestra UNA sola vez, en la respuesta de
+  // createApiKey / regenerateApiKey, y NUNCA se guarda en claro:
+  // en la BD solo viven el prefijo (para encontrar la fila), los
+  // últimos 4 caracteres (para reconocerla) y el SHA-256 de
+  // `sal:clave` (migración 0053, mismo patrón que sessions).
+  // Máximo 5 claves activas por cuenta. Revocar es inmediato y no
+  // borra la fila (queda como registro). Solo "read" en esta fase.
+
+  listApiKeys: defineAction({
+    description: "Lists the user's API keys (never the full key value): name, prefix, last 4 characters, scope, status and today's request count.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      keys: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          keyPrefix: z.string(),
+          keyLast4: z.string(),
+          scope: z.string(),
+          status: z.string(),
+          lastUsedAt: z.string(),
+          createdAt: z.string(),
+          revokedAt: z.string(),
+          requestsToday: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.apiKeys)
+        .where(eq(schema.apiKeys.userId, args.userId))
+        .orderBy(desc(schema.apiKeys.id));
+      const today = new Date().toISOString().slice(0, 10);
+      const out = [];
+      for (const k of rows) {
+        const dayRows = await db
+          .select()
+          .from(schema.apiKeyDailyUsage)
+          .where(and(eq(schema.apiKeyDailyUsage.apiKeyId, k.id), eq(schema.apiKeyDailyUsage.day, today)))
+          .limit(1);
+        out.push({
+          id: k.id,
+          name: k.name,
+          keyPrefix: k.keyPrefix,
+          keyLast4: k.keyLast4,
+          scope: k.scope,
+          status: k.status,
+          lastUsedAt: k.lastUsedAt ? k.lastUsedAt.toISOString() : "",
+          createdAt: k.createdAt.toISOString(),
+          revokedAt: k.revokedAt ? k.revokedAt.toISOString() : "",
+          requestsToday: dayRows[0]?.requestCount ?? 0,
+        });
+      }
+      return { keys: out };
+    },
+  }),
+
+  createApiKey: defineAction({
+    description: "Creates a new read-only API key. The full key value is returned ONLY in this response — copy it now, it can never be shown again.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      name: z.string().trim().min(2).max(60),
+    }),
+    response: z.object({
+      apiKey: z.string(),
+      key: z.object({
+        id: z.number(),
+        name: z.string(),
+        keyPrefix: z.string(),
+        keyLast4: z.string(),
+        scope: z.string(),
+        status: z.string(),
+        createdAt: z.string(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      const active = await db
+        .select({ id: schema.apiKeys.id })
+        .from(schema.apiKeys)
+        .where(and(eq(schema.apiKeys.userId, args.userId), eq(schema.apiKeys.status, "active")));
+      if (active.length >= 5) {
+        throw new Error("Ya tienes 5 claves activas, el máximo permitido. Revoca una que no uses para crear otra.");
+      }
+      const fullKey = `kyva_live_${randomToken(16)}`;
+      const salt = randomSalt();
+      const inserted = await db
+        .insert(schema.apiKeys)
+        .values({
+          userId: args.userId,
+          name: args.name.trim(),
+          keyPrefix: fullKey.slice(0, 18),
+          keyLast4: fullKey.slice(-4),
+          keySalt: salt,
+          keyHash: await sha256Hex(`${salt}:${fullKey}`),
+          scope: "read",
+          status: "active",
+        })
+        .returning({ id: schema.apiKeys.id });
+      const id = inserted[0]?.id;
+      if (!id) throw new Error("No se pudo crear la clave. Inténtalo de nuevo.");
+      const row = (await db.select().from(schema.apiKeys).where(eq(schema.apiKeys.id, id)).limit(1))[0]!;
+      ctx.invalidateQueries();
+      return {
+        apiKey: fullKey,
+        key: {
+          id: row.id,
+          name: row.name,
+          keyPrefix: row.keyPrefix,
+          keyLast4: row.keyLast4,
+          scope: row.scope,
+          status: row.status,
+          createdAt: row.createdAt.toISOString(),
+        },
+      };
+    },
+  }),
+
+  revokeApiKey: defineAction({
+    description: "Revokes one of the user's API keys immediately: it stops working at once and stays listed as revoked.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      keyId: z.number().int().positive(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.apiKeys).where(eq(schema.apiKeys.id, args.keyId)).limit(1);
+      const row = rows[0];
+      if (!row || row.userId !== args.userId) throw new Error("Clave no encontrada.");
+      if (row.status === "revoked") return { ok: true as const };
+      await assertAccountActive(db, args.userId);
+      await db
+        .update(schema.apiKeys)
+        .set({ status: "revoked", revokedAt: new Date() })
+        .where(eq(schema.apiKeys.id, args.keyId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  regenerateApiKey: defineAction({
+    description: "Replaces one of the user's API keys with a fresh value: the old key stops working immediately and the new full value is returned only in this response.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      keyId: z.number().int().positive(),
+    }),
+    response: z.object({
+      apiKey: z.string(),
+      key: z.object({
+        id: z.number(),
+        name: z.string(),
+        keyPrefix: z.string(),
+        keyLast4: z.string(),
+        scope: z.string(),
+        status: z.string(),
+        createdAt: z.string(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.apiKeys).where(eq(schema.apiKeys.id, args.keyId)).limit(1);
+      const row = rows[0];
+      if (!row || row.userId !== args.userId) throw new Error("Clave no encontrada.");
+      if (row.status !== "active") throw new Error("Esta clave ya está revocada: crea una clave nueva en su lugar.");
+      await assertAccountActive(db, args.userId);
+      const fullKey = `kyva_live_${randomToken(16)}`;
+      const salt = randomSalt();
+      await db
+        .update(schema.apiKeys)
+        .set({ status: "revoked", revokedAt: new Date() })
+        .where(eq(schema.apiKeys.id, args.keyId));
+      const inserted = await db
+        .insert(schema.apiKeys)
+        .values({
+          userId: args.userId,
+          name: row.name,
+          keyPrefix: fullKey.slice(0, 18),
+          keyLast4: fullKey.slice(-4),
+          keySalt: salt,
+          keyHash: await sha256Hex(`${salt}:${fullKey}`),
+          scope: "read",
+          status: "active",
+        })
+        .returning({ id: schema.apiKeys.id });
+      const id = inserted[0]?.id;
+      if (!id) throw new Error("No se pudo regenerar la clave. Inténtalo de nuevo.");
+      const created = (await db.select().from(schema.apiKeys).where(eq(schema.apiKeys.id, id)).limit(1))[0]!;
+      ctx.invalidateQueries();
+      return {
+        apiKey: fullKey,
+        key: {
+          id: created.id,
+          name: created.name,
+          keyPrefix: created.keyPrefix,
+          keyLast4: created.keyLast4,
+          scope: created.scope,
+          status: created.status,
+          createdAt: created.createdAt.toISOString(),
+        },
+      };
+    },
+  }),
+
 } satisfies ActionsModule;

@@ -51,6 +51,8 @@ export type Route =
     }
   | { name: "profileEdit" }
   | { name: "verification" }
+  | { name: "apiKeys" }
+  | { name: "apiDocs" }
   | { name: "bookings" }
   | { name: "admin" }
   | { name: "account" };

@@ -2134,3 +2134,50 @@ export const contestSettlements = sqliteTable("contest_settlements", {
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });
+
+// ---------- KYVA API PÚBLICA (fase 5, migraciones 0053–0054) ----------
+// Claves de API de solo lectura para que un proveedor o una empresa
+// consulte el catálogo público desde su propio programa. El valor
+// completo (`kyva_live_…`) se muestra UNA sola vez al crearla y
+// NUNCA se guarda en claro: solo `key_prefix` (para encontrar la
+// fila), `key_last4` (para reconocerla) y `key_hash` (SHA-256 de
+// `salt:clave`, sal aleatoria por clave). Revocar no borra la fila:
+// queda como registro y la clave deja de funcionar de inmediato.
+// Los contadores de uso (0054) sostienen el límite por clave:
+// 100 peticiones por minuto y 10,000 por día.
+export const apiKeys = sqliteTable("api_keys", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  name: text("name").notNull(),
+  keyPrefix: text("key_prefix").notNull(),
+  keyLast4: text("key_last4").notNull(),
+  keySalt: text("key_salt").notNull(),
+  keyHash: text("key_hash").notNull(),
+  scope: text("scope", { enum: ["read"] }).notNull().default("read"),
+  status: text("status", { enum: ["active", "revoked"] })
+    .notNull()
+    .default("active"),
+  lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+  revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
+});
+
+export const apiKeyMinuteUsage = sqliteTable("api_key_minute_usage", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  apiKeyId: integer("api_key_id")
+    .notNull()
+    .references(() => apiKeys.id),
+  windowStart: integer("window_start").notNull(), // inicio del minuto, ms
+  requestCount: integer("request_count").notNull().default(0),
+});
+
+export const apiKeyDailyUsage = sqliteTable("api_key_daily_usage", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  apiKeyId: integer("api_key_id")
+    .notNull()
+    .references(() => apiKeys.id),
+  day: text("day").notNull(), // fecha UTC YYYY-MM-DD
+  requestCount: integer("request_count").notNull().default(0),
+});
