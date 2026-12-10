@@ -726,6 +726,7 @@ const PUBLIC_ACTIONS = new Set([
   "googleAuthCallback",
   "searchProfessionals",
   "listRequests",
+  "listContests",
   "getSiteContent",
   "getSkillTest",
   "recordStoryView",
@@ -747,6 +748,11 @@ const OPTIONAL_CALLER_ACTIONS: Record<string, string> = {
   briefAssist: "userId",
   getProfessional: "viewerId",
   getRequest: "viewerId",
+  // A contest detail is public like a request — but a caller id,
+  // when given, must still match the session. Without this entry
+  // the generic caller check 401s every call, because this action's
+  // args carry no caller id at all.
+  getContest: "viewerId",
   // The request's context files are part of the request view itself
   // (the public gallery in RequestDetail reads them through
   // getRequest), so listing them is anonymous-readable like the
@@ -761,6 +767,15 @@ const OPTIONAL_CALLER_ACTIONS: Record<string, string> = {
 // Actions whose caller field is not the default `userId`.
 const CALLER_FIELD: Record<string, string> = {
   createRequest: "clientId",
+  createContest: "clientId",
+  payContestPrize: "userId",
+  submitContestEntry: "professionalId",
+  addContestComment: "userId",
+  closeContestEntries: "userId",
+  pickContestWinner: "userId",
+  cancelContest: "userId",
+  claimContestSettlementToWallet: "userId",
+  myContests: "userId",
   hireService: "clientId",
   createBooking: "clientId",
   createRecurringPlan: "clientId",

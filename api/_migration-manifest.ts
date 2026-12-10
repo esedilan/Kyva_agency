@@ -210,7 +210,15 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0050_payout_claim_to_wallet.sql",
     "sha256": "5a8209fa9af76e964743daa0f4f47b1e2c60a3437a3d4fb8fb2340ece70053e1"
+  },
+  {
+    "name": "0051_contests.sql",
+    "sha256": "9d2865704b21820abe1468c1760a1646f4e2d4ecd0717c1f55afde95c0df5e08"
+  },
+  {
+    "name": "0052_contest_settlements.sql",
+    "sha256": "f7ff5324e4af419d21e3da1b16ccc487beba19ca231c4e2c0c62d608959f6f7d"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 50;
+export const EXPECTED_MIGRATION_COUNT: number = 52;

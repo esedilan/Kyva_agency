@@ -525,8 +525,13 @@ export const payments = sqliteTable("payments", {
     .notNull()
     .references(() => users.id),
   counterpartyId: integer("counterparty_id").references(() => users.id),
-  kind: text("kind", { enum: ["service", "subscription"] }).notNull(),
+  kind: text("kind", { enum: ["service", "subscription", "contest"] }).notNull(),
   contractId: integer("contract_id").references(() => contracts.id),
+  // Concurso premiado por este pago (kind "contest"); NULL en el resto.
+  // Entero simple, sin referencia FK: contests.payment_id ya apunta a
+  // payments y la referencia inversa crearía una circularidad que
+  // Drizzle no puede inferir (mismo patrón que payouts.withdrawal_id).
+  contestId: integer("contest_id"),
   plan: text("plan").notNull().default(""),
   amount: integer("amount").notNull(), // MXN
   // Payment channel: KYVA PAY card/SPEI (Stripe Connect rail) or the
@@ -1960,6 +1965,172 @@ export const webhookEvents = sqliteTable("webhook_events", {
   eventType: text("event_type").notNull().default(""),
   processed: integer("processed", { mode: "boolean" }).notNull().default(false),
   error: text("error").notNull().default(""),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- KYVA CONCURSOS (fase 4, migraciones 0051–0052) ----------
+// Un concurso es un proyecto con premio: el cliente publica qué
+// necesita (ej. diseñar un logo), con premio en dinero, categoría,
+// fecha límite y reglas claras. Los profesionales participan con
+// entradas; el cliente elige una ganadora. El premio se cobra al
+// publicar y queda retenido en KYVA ESCROW hasta que hay ganador o
+// se cierra el concurso sin ganador (entonces se reembolsa al
+// cliente, 100%). El reparto es el de siempre, 95/5 sobre la BASE:
+// el premio es la base y el IVA (16%) se cobra encima, como en los
+// contratos (migración 0046); el ganador recibe el 95% del premio
+// y KYVA el 5%. La liquidación vive en contest_settlements — una
+// tabla espejo de payouts — porque payouts exige contract_id y un
+// concurso no es un contrato: nunca se inventa un contrato para
+// liquidar un premio.
+// Estados del concurso: draft (creado, premio aún sin pagar) ->
+// open (premio en escrow, entradas abiertas) -> judging (fecha
+// límite cumplida o cierre anticipado, ya no entran más entradas)
+// -> awarded (ganador elegido, escrow liberado) | cancelled /
+// closed_no_winner (sin ganador, escrow reembolsado). in_review es
+// el estado de moderación: la moderación automática marcó el
+// concurso y KYVA ADMIN aún no decide; no aparece en el tablero
+// público hasta aprobarse.
+
+export const contests = sqliteTable("contests", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  clientId: integer("client_id")
+    .notNull()
+    .references(() => users.id),
+  title: text("title").notNull(),
+  category: text("category").notNull(),
+  specialty: text("specialty").notNull().default(""),
+  description: text("description").notNull().default(""),
+  // Reglas claras que el cliente escribe (qué se entrega, formatos,
+  // derechos, cuántas revisiones): visibles para todo participante.
+  rules: text("rules").notNull().default(""),
+  // Premio en MXN: es la BASE (el IVA del 16% se cobra encima al
+  // pagar, como en los contratos). Mínimo $500.
+  prizeMxn: integer("prize_mxn").notNull(),
+  // Fecha límite de entradas (ISO). Pasada la fecha el concurso
+  // pasa a `judging` (cierre perezoso en las lecturas).
+  deadlineAt: integer("deadline_at", { mode: "timestamp_ms" }).notNull(),
+  status: text("status", {
+    enum: ["draft", "in_review", "open", "judging", "awarded", "cancelled", "closed_no_winner"],
+  })
+    .notNull()
+    .default("draft"),
+  // Moderación (mismo patrón que KYVA STORIES): la lista de
+  // bloqueo + IA clasifican título/descripción/reglas. blocked no
+  // se publica nunca; flagged queda en `in_review` hasta que
+  // KYVA ADMIN decide; passed publica.
+  moderationStatus: text("moderation_status", {
+    enum: ["passed", "flagged", "blocked"],
+  })
+    .notNull()
+    .default("passed"),
+  moderationReason: text("moderation_reason").notNull().default(""),
+  // KYVA ESCROW del premio: none (sin pagar) -> held (retenido
+  // desde el pago) -> released (ganador elegido) | refunded
+  // (cancelado o cerrado sin ganador).
+  escrowStatus: text("escrow_status", {
+    enum: ["none", "held", "released", "refunded"],
+  })
+    .notNull()
+    .default("none"),
+  // Pago del premio (payments, kind "contest") y liquidación
+  // (contest_settlements). 0 / NULL mientras no se paga.
+  paymentId: integer("payment_id").references(() => payments.id),
+  winnerEntryId: integer("winner_entry_id"),
+  winnerId: integer("winner_id").references(() => users.id),
+  // Motivo de cancelación / cierre sin ganador, visible para los
+  // participantes y KYVA ADMIN.
+  closeReason: text("close_reason").notNull().default(""),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// Una entrada (participación) de un profesional en un concurso:
+// texto + imagen opcional del trabajo. Máximo 3 entradas por
+// profesional y concurso (límite del servidor, no solo de la UI).
+// Las entradas pasan por la misma moderación que el concurso:
+// flagged quedan ocultas para el cliente hasta que KYVA ADMIN las
+// aprueba; blocked/rejected nunca se muestran.
+export const contestEntries = sqliteTable("contest_entries", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  contestId: integer("contest_id")
+    .notNull()
+    .references(() => contests.id),
+  professionalId: integer("professional_id")
+    .notNull()
+    .references(() => users.id),
+  title: text("title").notNull(),
+  description: text("description").notNull().default(""),
+  // Imagen del trabajo (blob con clave imposible de adivinar;
+  // vacía cuando la entrada es solo texto).
+  imageBlobKey: text("image_blob_key").notNull().default(""),
+  imageMime: text("image_mime").notNull().default(""),
+  status: text("status", {
+    enum: ["submitted", "flagged", "rejected", "removed", "winner", "not_selected"],
+  })
+    .notNull()
+    .default("submitted"),
+  moderationStatus: text("moderation_status", {
+    enum: ["passed", "flagged", "blocked"],
+  })
+    .notNull()
+    .default("passed"),
+  moderationReason: text("moderation_reason").notNull().default(""),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// Comentarios y pedidos de revisión sobre una entrada: el cliente
+// pide cambios o comenta, y el profesional responde. kind =
+// "comment" (comentario) | "revision_request" (pide una revisión).
+export const contestComments = sqliteTable("contest_comments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  contestId: integer("contest_id")
+    .notNull()
+    .references(() => contests.id),
+  entryId: integer("entry_id")
+    .notNull()
+    .references(() => contestEntries.id),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  kind: text("kind", { enum: ["comment", "revision_request"] })
+    .notNull()
+    .default("comment"),
+  body: text("body").notNull(),
+  createdAt: ts("created_at"),
+});
+
+// Liquidación del premio (espejo de payouts, ver contests): una
+// fila por concurso premiado, a nombre del ganador, por el 95%
+// neto del premio (base). Nace `held` con el pago del premio y
+// pasa a `guaranteed` al elegir ganador; `reversed` solo cuando el
+// premio se reembolsa al cliente. El ganador la RECLAMA a su
+// KYVA WALLET (claimed_at) y desde ahí la retira a su banco, igual
+// que las liquidaciones de contratos (migración 0050).
+export const contestSettlements = sqliteTable("contest_settlements", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  paymentId: integer("payment_id")
+    .notNull()
+    .references(() => payments.id),
+  contestId: integer("contest_id")
+    .notNull()
+    .references(() => contests.id),
+  professionalId: integer("professional_id")
+    .notNull()
+    .references(() => users.id),
+  grossMxn: integer("gross_mxn").notNull(), // premio completo (base)
+  commissionMxn: integer("commission_mxn").notNull().default(0), // KYVA 5%
+  netMxn: integer("net_mxn").notNull().default(0), // ganador 95%
+  baseMxn: real("base_mxn").notNull().default(0),
+  ivaMxn: real("iva_mxn").notNull().default(0),
+  status: text("status", { enum: ["held", "guaranteed", "reversed"] })
+    .notNull()
+    .default("held"),
+  reference: text("reference").notNull(), // folio KYVA-LIQ-…
+  stripeTransferId: text("stripe_transfer_id").notNull().default(""),
+  claimedAt: integer("claimed_at", { mode: "timestamp_ms" }),
+  withdrawalId: integer("withdrawal_id"),
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });

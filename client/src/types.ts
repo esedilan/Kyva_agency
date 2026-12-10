@@ -12,6 +12,9 @@ export type Route =
   | { name: "professional"; profileId: number }
   | { name: "requests"; category?: string }
   | { name: "request"; requestId: number }
+  | { name: "contests" }
+  | { name: "contest"; contestId: number }
+  | { name: "publishContest" }
   | { name: "publish" }
   | { name: "publishProject" }
   | { name: "plans" }

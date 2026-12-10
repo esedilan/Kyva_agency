@@ -25,6 +25,7 @@ import { LanguageToggle, ThemeToggle } from "./appearance";
 import { AppInstallCard } from "./pwa-card";
 import { CardLogos, MercadoPagoLogo, OxxoLogo, SpeiLogo } from "./brand-logos";
 import { BLOCK_SLOTS, IMAGE_SLOTS, TEXT_SLOTS, type ImageSlot, type TextSlot } from "./cms";
+import { AdminContests } from "./views-contests";
 
 const inputCls = "mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-sm text-[var(--text)]";
 const labelCls = "text-sm font-bold text-[var(--text)]";
@@ -5650,6 +5651,7 @@ function goNotificationLink(shell: Shell, link: string) {
   else if (kind === "professional" && num > 0) shell.go({ name: "professional", profileId: num });
   else if (kind === "chat" && num > 0) shell.go({ name: "chat", conversationId: num });
   else if (kind === "request" && num > 0) shell.go({ name: "request", requestId: num });
+  else if (kind === "contest" && num > 0) shell.go({ name: "contest", contestId: num });
   else if (kind === "contract" && num > 0) shell.go({ name: "contracts", contractId: num });
   else if (kind === "explore") shell.go({ name: "explore", category: id ? id : undefined });
   else if (kind === "payments") shell.go({ name: "payments" });
@@ -9314,6 +9316,8 @@ export function Admin({ shell }: { shell: Shell }) {
       <AdminMpPacPanel adminId={adminId} />
 
       <AdminBillingPanel adminId={adminId} />
+
+      <AdminContests adminId={adminId} />
 
       {/* KYVA SUPPORT — sponsorships, collaborations and donations
           supervision: only entries the admin activates appear on the

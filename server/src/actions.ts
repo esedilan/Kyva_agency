@@ -2194,6 +2194,7 @@ const USER_EMAIL_SUBJECTS: Record<string, string> = {
   moderation: "Tu caso de éxito en KYVA",
   request: "Tu solicitud en KYVA",
   request_match: "Nueva solicitud en KYVA",
+  contest: "Tu concurso en KYVA",
   recommendation: "Te puede interesar en KYVA",
   story_tag: "Te etiquetaron en un caso de éxito en KYVA",
   conference: "Resumen de tu llamada en KYVA CONNECT",
@@ -3403,6 +3404,7 @@ const PUSH_TITLES: Record<string, string> = {
   dispute: "KYVA RESOLVE",
   workspace: "KYVA WORKSPACE",
   request_match: "Nueva solicitud en KYVA",
+  contest: "KYVA CONCURSOS",
   search_alert: "Alerta de búsqueda KYVA",
   referral: "KYVA WALLET",
   test: "KYVA AGENCY",
@@ -5950,6 +5952,334 @@ function buildNdaDocumentHtml(args: {
   ].join("\n");
 }
 
+// ---------- KYVA CONCURSOS (fase 4) — shapes y helpers ----------
+// Premio mínimo y máximo (MXN, base sin IVA), entradas por
+// profesional y concurso, y plazo máximo de un concurso.
+const CONTEST_PRIZE_MIN_MXN = 500;
+const CONTEST_PRIZE_MAX_MXN = 1_000_000;
+const CONTEST_MAX_ENTRIES_PER_PRO = 3;
+const CONTEST_MAX_DEADLINE_DAYS = 90;
+
+type ContestRow = typeof schema.contests.$inferSelect;
+type ContestEntryRow = typeof schema.contestEntries.$inferSelect;
+
+const contestShape = z.object({
+  id: z.number(),
+  clientId: z.number(),
+  clientName: z.string(),
+  title: z.string(),
+  category: z.string(),
+  specialty: z.string(),
+  description: z.string(),
+  rules: z.string(),
+  prizeMxn: z.number(),
+  // Total que pagó el cliente (premio + IVA 16%) y su desglose.
+  totalMxn: z.number(),
+  ivaMxn: z.number(),
+  // Lo que recibirá el ganador (95% del premio) y la comisión KYVA (5%).
+  winnerNetMxn: z.number(),
+  commissionMxn: z.number(),
+  deadlineAt: z.string(),
+  status: z.string(),
+  moderationStatus: z.string(),
+  moderationReason: z.string(),
+  escrowStatus: z.string(),
+  paymentReference: z.string(),
+  winnerEntryId: z.number(),
+  winnerId: z.number(),
+  winnerName: z.string(),
+  closeReason: z.string(),
+  entryCount: z.number(),
+  clientSuspended: z.boolean(),
+  createdAt: z.string(),
+});
+
+const contestEntryShape = z.object({
+  id: z.number(),
+  contestId: z.number(),
+  professionalId: z.number(),
+  professionalName: z.string(),
+  profileId: z.number(),
+  title: z.string(),
+  description: z.string(),
+  imageUrl: z.string(),
+  status: z.string(),
+  moderationStatus: z.string(),
+  moderationReason: z.string(),
+  professionalSuspended: z.boolean(),
+  createdAt: z.string(),
+});
+
+const contestCommentShape = z.object({
+  id: z.number(),
+  contestId: z.number(),
+  entryId: z.number(),
+  userId: z.number(),
+  userName: z.string(),
+  kind: z.string(),
+  body: z.string(),
+  createdAt: z.string(),
+});
+
+async function toContest(db: Db, c: ContestRow): Promise<z.infer<typeof contestShape>> {
+  const client = await db.select().from(schema.users).where(eq(schema.users.id, c.clientId)).limit(1);
+  const entries = await db.select({ id: schema.contestEntries.id }).from(schema.contestEntries).where(eq(schema.contestEntries.contestId, c.id));
+  const winner = c.winnerId ? (await db.select().from(schema.users).where(eq(schema.users.id, c.winnerId)).limit(1))[0] : undefined;
+  const pay = c.paymentId ? (await db.select().from(schema.payments).where(eq(schema.payments.id, c.paymentId)).limit(1))[0] : undefined;
+  const { commission, proNet } = splitServicePayment(c.prizeMxn);
+  const iva = addIva(c.prizeMxn);
+  return {
+    id: c.id,
+    clientId: c.clientId,
+    clientName: client[0]?.name ?? "",
+    title: c.title,
+    category: c.category,
+    specialty: c.specialty,
+    description: c.description,
+    rules: c.rules,
+    prizeMxn: c.prizeMxn,
+    totalMxn: pay ? pay.amount : iva.total,
+    ivaMxn: pay ? paymentIva(pay) : iva.iva,
+    winnerNetMxn: proNet,
+    commissionMxn: commission,
+    deadlineAt: c.deadlineAt.toISOString(),
+    status: c.status,
+    moderationStatus: c.moderationStatus,
+    moderationReason: c.moderationReason,
+    escrowStatus: c.escrowStatus,
+    paymentReference: pay?.reference ?? "",
+    winnerEntryId: c.winnerEntryId ?? 0,
+    winnerId: c.winnerId ?? 0,
+    winnerName: winner?.name ?? "",
+    closeReason: c.closeReason,
+    entryCount: entries.length,
+    clientSuspended: client[0]?.status === "suspended",
+    createdAt: c.createdAt.toISOString(),
+  };
+}
+
+async function toContestEntry(db: Db, e: ContestEntryRow, ctx?: Ctx): Promise<z.infer<typeof contestEntryShape>> {
+  const pro = await db.select().from(schema.users).where(eq(schema.users.id, e.professionalId)).limit(1);
+  const profRows = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, e.professionalId)).limit(1);
+  return {
+    id: e.id,
+    contestId: e.contestId,
+    professionalId: e.professionalId,
+    professionalName: pro[0]?.name ?? "",
+    profileId: profRows[0]?.id ?? 0,
+    title: e.title,
+    description: e.description,
+    imageUrl: e.imageBlobKey && ctx ? await blobUrl(ctx, e.imageBlobKey) : "",
+    status: e.status,
+    moderationStatus: e.moderationStatus,
+    moderationReason: e.moderationReason,
+    professionalSuspended: pro[0]?.status === "suspended",
+    createdAt: e.createdAt.toISOString(),
+  };
+}
+
+async function toContestComment(db: Db, row: typeof schema.contestComments.$inferSelect): Promise<z.infer<typeof contestCommentShape>> {
+  const u = await db.select().from(schema.users).where(eq(schema.users.id, row.userId)).limit(1);
+  return {
+    id: row.id,
+    contestId: row.contestId,
+    entryId: row.entryId,
+    userId: row.userId,
+    userName: u[0]?.name ?? "",
+    kind: row.kind,
+    body: row.body,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/**
+ * Moderación de concursos y entradas: misma puerta que KYVA STORIES
+ * (lista de bloqueo determinista primero, luego clasificación por IA
+ * y fail-closed: si la IA no está disponible el contenido queda en
+ * revisión humana en vez de publicarse sin verificar). Solo cambia el
+ * texto del clasificador: aquí se moderan concursos de trabajo, no
+ * casos de éxito.
+ */
+async function moderateContestText(
+  ctx: Ctx,
+  fields: { title: string; description: string; rules: string },
+): Promise<StoryModVerdict> {
+  const joined = `${fields.title}\n${fields.description}\n${fields.rules}`;
+  const hit = blocklistScan(joined);
+  if (hit) {
+    return { status: "blocked", reason: `Contenido bloqueado automáticamente: posible ${hit}. Los concursos de KYVA son solo para servicios profesionales legales.` };
+  }
+  try {
+    const out = await ctx.inference.complete(
+      `Eres el moderador automático de KYVA CONCURSOS, concursos con premio en dinero de una plataforma mexicana de servicios profesionales legales. ` +
+        `Clasifica este concurso. Responde "blocked" SOLO si ofrece, promueve o documenta algo ilegal: venta de drogas o armas, documentos falsos, clonación de tarjetas u otro fraude, servicios sexuales, mercancía robada, contenido sexual con menores, o instrucciones para cometer delitos. ` +
+        `Responde "flagged" si es dudoso o riesgoso sin ser claramente ilegal: violencia gráfica, datos personales sensibles de terceros (números de documentos, cuentas bancarias completas), promesas médicas o financieras milagrosas e imposibles de comprobar, o contenido que parece spam. ` +
+        `Responde "allowed" para cualquier concurso profesional normal (diseño de logo, redacción, desarrollo, consultoría y demás servicios legales). ` +
+        `reason: una frase breve en español explicando la decisión. ` +
+        `Título: "${fields.title}". Descripción: "${fields.description}". Reglas: "${fields.rules || "(sin reglas)"}".`,
+      { schema: storyModSchema },
+    );
+    if (out.verdict === "blocked") return { status: "blocked", reason: `Moderación automática: ${out.reason}` };
+    if (out.verdict === "flagged") return { status: "flagged", reason: `En revisión por KYVA ADMIN: ${out.reason}` };
+    return { status: "passed", reason: "" };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error("[moderation] contest text inference failed; contest flagged for manual review:", msg);
+    const notConfigured = msg.includes("not configured");
+    return {
+      status: "flagged",
+      reason: notConfigured
+        ? "En revisión por KYVA ADMIN: la moderación automática no está configurada en este despliegue."
+        : "En revisión por KYVA ADMIN: la moderación automática no pudo verificar este concurso.",
+    };
+  }
+}
+
+/**
+ * Cierre perezoso de concursos: los abiertos cuya fecha límite ya
+ * pasó entran en `judging` (ya no aceptan entradas) y se avisa al
+ * cliente para que elija ganador. Corre al inicio de las lecturas
+ * que muestran el estado del concurso, como el auto-release de
+ * escrow: sin demonio en segundo plano.
+ */
+async function processContestDeadlines(db: Db, ctx?: Ctx | null): Promise<void> {
+  const now = Date.now();
+  const open = await db.select().from(schema.contests).where(eq(schema.contests.status, "open"));
+  for (const c of open) {
+    if (c.deadlineAt.getTime() > now) continue;
+    await db.update(schema.contests).set({ status: "judging", updatedAt: new Date() }).where(eq(schema.contests.id, c.id));
+    await bestEffort("contest deadline notice", () =>
+      notifyUser(ctx, db, c.clientId, "contest", `Se cerró el plazo de entradas de tu concurso “${c.title}”: ya puedes revisar las participaciones y elegir la ganadora.`, `contest:${c.id}`, {
+        kind: "contest",
+        subject: "Tu concurso cerró entradas: elige la ganadora",
+        bodyText: `Se cerró el plazo de entradas de tu concurso “${c.title}”.\n\nYa puedes revisar las participaciones y elegir la ganadora. El premio (${moneyFmt(c.prizeMxn)}) sigue retenido en KYVA ESCROW y se libera en cuanto elijas: la ganadora recibe el 95% (${moneyFmt(splitServicePayment(c.prizeMxn).proNet)}) y KYVA el 5%.`,
+        subjectEn: "Your contest closed entries: pick the winner",
+        bodyTextEn: `Entries closed for your contest "${c.title}".\n\nYou can now review the entries and pick the winner. The prize (${moneyFmt(c.prizeMxn)}) stays held in KYVA ESCROW and is released when you choose: the winner gets 95% (${moneyFmt(splitServicePayment(c.prizeMxn).proNet)}) and KYVA gets 5%.`,
+        sourceId: c.id,
+      }));
+  }
+}
+
+/**
+ * Reembolsa el premio retenido en escrow de UN concurso (100% de lo
+ * que pagó el cliente, comisión y neto revertidos): el pago pasa a
+ * refunded_test, la liquidación del ganador — si ya existía — a
+ * reversed, y el concurso a cancelled / closed_no_winner con escrow
+ * refunded. Devuelve false cuando no hay un pago confirmado que
+ * reembolsar, para que el llamador se niegue en vez de borrar dinero
+ * que no puede devolver. Espejo de refundHeldEscrowContract.
+ */
+async function refundContestEscrow(
+  db: Db,
+  c: ContestRow,
+  terminalStatus: "cancelled" | "closed_no_winner",
+  reason: string,
+  ctx?: Ctx | null,
+): Promise<boolean> {
+  if (c.escrowStatus !== "held") return false;
+  const pay = c.paymentId
+    ? (await db.select().from(schema.payments).where(eq(schema.payments.id, c.paymentId)).limit(1))[0]
+    : undefined;
+  if (!pay || pay.status !== "confirmed_test") return false;
+  const refundable = refundableAmount(pay);
+  await db.batch([
+    db.update(schema.payments).set({ status: "refunded_test" }).where(eq(schema.payments.id, pay.id)),
+    db.update(schema.contests).set({ status: terminalStatus, escrowStatus: "refunded", closeReason: reason, updatedAt: new Date() }).where(eq(schema.contests.id, c.id)),
+    db.update(schema.contestSettlements).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.contestSettlements.contestId, c.id)),
+  ]);
+  await notifyUser(ctx, db, c.clientId, "payment", `Reembolso ejecutado (entorno de pruebas) en tu concurso “${c.title}”: se te devolvió el 100% de lo que pagaste por el premio, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. Motivo: ${reason}`, `contest:${c.id}`, {
+    kind: "payment",
+    subject: "KYVA PAY: reembolso del premio de tu concurso",
+    bodyText: `Reembolso ejecutado (entorno de pruebas) en tu concurso “${c.title}”: se te devolvió el 100% de lo que pagaste por el premio, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}.\n\nMotivo: ${reason}`,
+    subjectEn: "KYVA PAY: refund of your contest prize",
+    bodyTextEn: `Refund completed (test environment) for your contest "${c.title}": 100% of what you paid for the prize, ${moneyFmt(refundable)}, was returned to your original payment method. Receipt ${pay.reference}.\n\nReason: ${reason}`,
+    sourceId: c.id,
+  });
+  // Los participantes también lo saben: su entrada ya no compite.
+  const entrants = await db.select().from(schema.contestEntries).where(eq(schema.contestEntries.contestId, c.id));
+  const seen = new Set<number>();
+  for (const e of entrants) {
+    if (seen.has(e.professionalId)) continue;
+    seen.add(e.professionalId);
+    await bestEffort("contest refund entrant notice", () =>
+      notifyUser(ctx, db, e.professionalId, "contest", `El concurso “${c.title}” se cerró sin ganador y el premio se devolvió al cliente. Tu participación ya no está en competencia. Motivo: ${reason}`, `contest:${c.id}`, { kind: "contest", subject: "Tu concurso en KYVA se cerró sin ganador", bodyText: `El concurso “${c.title}” se cerró sin ganador y el premio se devolvió al cliente. Tu participación ya no está en competencia.\n\nMotivo: ${reason}`, sourceId: c.id }));
+  }
+  return true;
+}
+
+/**
+ * Elige (o re-elige, en disputa resuelta por KYVA ADMIN) la entrada
+ * ganadora de un concurso en `judging` o ya premiado: crea la
+ * liquidación del ganador (95% neto, folio KYVA-LIQ, estado
+ * guaranteed) a partir del pago del premio, marca las demás entradas
+ * como no seleccionadas y libera el escrow. La liquidación anterior,
+ * si la había, se revierte antes de crear la nueva: un concurso
+ * nunca paga el premio dos veces.
+ */
+async function awardContestWinner(
+  db: Db,
+  c: ContestRow,
+  entry: ContestEntryRow,
+  ctx?: Ctx | null,
+): Promise<{ settlementId: number; reference: string; netMxn: number; commissionMxn: number }> {
+  const pay = c.paymentId
+    ? (await db.select().from(schema.payments).where(eq(schema.payments.id, c.paymentId)).limit(1))[0]
+    : undefined;
+  if (!pay || pay.status !== "confirmed_test") {
+    throw new Error("Este concurso no tiene un premio pagado y confirmado que liquidar.");
+  }
+  const { commission, proNet } = splitServicePayment(c.prizeMxn);
+  const iva = addIva(c.prizeMxn);
+  const old = await db.select().from(schema.contestSettlements).where(eq(schema.contestSettlements.contestId, c.id));
+  for (const s of old) {
+    if (s.status !== "reversed") {
+      await db.update(schema.contestSettlements).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.contestSettlements.id, s.id));
+    }
+  }
+  const settlementReference = ref("KYVA-LIQ");
+  const [settlement] = await db
+    .insert(schema.contestSettlements)
+    .values({
+      paymentId: pay.id,
+      contestId: c.id,
+      professionalId: entry.professionalId,
+      grossMxn: c.prizeMxn,
+      commissionMxn: commission,
+      netMxn: proNet,
+      baseMxn: c.prizeMxn,
+      ivaMxn: iva.iva,
+      status: "guaranteed",
+      reference: settlementReference,
+    })
+    .returning({ id: schema.contestSettlements.id });
+  await db
+    .update(schema.contests)
+    .set({ status: "awarded", escrowStatus: "released", winnerEntryId: entry.id, winnerId: entry.professionalId, updatedAt: new Date() })
+    .where(eq(schema.contests.id, c.id));
+  await db.update(schema.contestEntries).set({ status: "winner", updatedAt: new Date() }).where(eq(schema.contestEntries.id, entry.id));
+  await db
+    .update(schema.contestEntries)
+    .set({ status: "not_selected", updatedAt: new Date() })
+    .where(and(eq(schema.contestEntries.contestId, c.id), ne(schema.contestEntries.id, entry.id), inArray(schema.contestEntries.status, ["submitted", "flagged"])));
+  await notifyUser(ctx, db, entry.professionalId, "payment", `¡Ganaste el concurso “${c.title}”! Tu premio neto de ${moneyFmt(proNet)} (95% del premio de ${moneyFmt(c.prizeMxn)}) quedó GARANTIZADO a tu nombre con el folio ${settlementReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Reclámalo a tu KYVA WALLET para retirarlo a tu banco.`, `contest:${c.id}`, {
+    kind: "payment",
+    subject: "¡Ganaste un concurso en KYVA!",
+    bodyText: `¡Ganaste el concurso “${c.title}”!\n\nTu premio neto de ${moneyFmt(proNet)} (95% del premio de ${moneyFmt(c.prizeMxn)}) quedó GARANTIZADO a tu nombre con el folio ${settlementReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.\n\nReclámalo a tu KYVA WALLET desde KYVA → Mis concursos, y desde ahí retíralo a tu banco.`,
+    subjectEn: "You won a contest on KYVA!",
+    bodyTextEn: `You won the contest "${c.title}"!\n\nYour net prize of ${moneyFmt(proNet)} (95% of the ${moneyFmt(c.prizeMxn)} prize) is GUARANTEED in your name under folio ${settlementReference}; KYVA's 5% commission is ${moneyFmt(commission)}.\n\nClaim it to your KYVA WALLET from KYVA → My contests, then withdraw it to your bank.`,
+    sourceId: c.id,
+  });
+  await notifyUser(ctx, db, c.clientId, "contest", `Elegiste la entrada ganadora de tu concurso “${c.title}”: el premio se liberó del escrow y la ganadora recibió su 95% (${moneyFmt(proNet)}) con el folio ${settlementReference}.`, `contest:${c.id}`, {
+    kind: "contest",
+    subject: "Elegiste la ganadora de tu concurso",
+    bodyText: `Elegiste la entrada ganadora de tu concurso “${c.title}”.\n\nEl premio se liberó del escrow: la ganadora recibió su 95% (${moneyFmt(proNet)}) con el folio ${settlementReference} y KYVA retuvo su comisión del 5% (${moneyFmt(commission)}).`,
+    subjectEn: "You picked your contest winner",
+    bodyTextEn: `You picked the winning entry for your contest "${c.title}".\n\nThe prize was released from escrow: the winner received their 95% (${moneyFmt(proNet)}) under folio ${settlementReference} and KYVA kept its 5% commission (${moneyFmt(commission)}).`,
+    sourceId: c.id,
+  });
+  return { settlementId: settlement!.id, reference: settlementReference, netMxn: proNet, commissionMxn: commission };
+}
+
 export const Actions = {
   bootstrap: defineAction({
     description: "Loads KYVA's home data: categories with counts, featured professionals, latest open requests and popular services.",
@@ -7996,6 +8326,678 @@ export const Actions = {
         myProposal: mine,
         attachments: await Promise.all(attRows.map((r) => toAttachment(ctx, r))),
       };
+    },
+  }),
+
+  // ---------- KYVA CONCURSOS (fase 4) ----------
+  // Un cliente publica un concurso con premio; el premio se cobra al
+  // publicar y queda retenido en KYVA ESCROW; los profesionales con
+  // membresía activa participan con entradas (máx. 3 por concurso);
+  // el cliente elige una ganadora y el 95% del premio se liquida a
+  // su nombre (5% KYVA); sin ganador, el premio se reembolsa al
+  // cliente al 100%. Todo en modo de pruebas, como KYVA PAY (fase 3):
+  // ningún dinero real se mueve; el pago con tarjeta se verifica en
+  // Stripe cuando hay llave configurada, igual que payContract.
+
+  createContest: defineAction({
+    description: "Publishes a prize contest (e.g. design a logo) with prize money, category, deadline and clear rules. The prize is charged separately (payContestPrize) and held in KYVA ESCROW. Blocked content is rejected; doubtful content goes to KYVA ADMIN review (in_review) instead of publishing.",
+    request: z.object({
+      clientId: z.number().int().positive(),
+      title: z.string().trim().min(10).max(160),
+      category: z.string().trim().min(2).max(60),
+      specialty: z.string().trim().max(80).default(""),
+      description: z.string().trim().min(20).max(2000),
+      rules: z.string().trim().min(20).max(2000),
+      prizeMxn: z.number().int().min(CONTEST_PRIZE_MIN_MXN).max(CONTEST_PRIZE_MAX_MXN),
+      deadlineAt: z.string().trim().min(10).max(40),
+    }),
+    response: z.object({ id: z.number(), status: z.string(), moderationStatus: z.string(), totalMxn: z.number(), ivaMxn: z.number() }),
+    privileged: [HostContracts.readResendEnv],
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.clientId);
+      await enforceRateLimit(db, `user:${args.clientId}`, "create_contest", 5, 60);
+      const deadline = new Date(args.deadlineAt);
+      if (Number.isNaN(deadline.getTime())) throw new Error("La fecha límite no es válida. Elige una fecha del calendario.");
+      const now = Date.now();
+      if (deadline.getTime() < now + 24 * 3600_000) throw new Error("La fecha límite debe ser al menos 24 horas en el futuro: los profesionales necesitan tiempo para participar.");
+      if (deadline.getTime() > now + CONTEST_MAX_DEADLINE_DAYS * 24 * 3600_000) throw new Error(`La fecha límite no puede ser más de ${CONTEST_MAX_DEADLINE_DAYS} días en el futuro.`);
+      const verdict = await moderateContestText(ctx, { title: args.title, description: args.description, rules: args.rules });
+      if (verdict.status === "blocked") throw new Error(verdict.reason);
+      const iva = addIva(args.prizeMxn);
+      const [c] = await db
+        .insert(schema.contests)
+        .values({
+          clientId: args.clientId,
+          title: args.title,
+          category: args.category,
+          specialty: args.specialty,
+          description: args.description,
+          rules: args.rules,
+          prizeMxn: args.prizeMxn,
+          deadlineAt: deadline,
+          status: verdict.status === "flagged" ? "in_review" : "draft",
+          moderationStatus: verdict.status,
+          moderationReason: verdict.reason,
+        })
+        .returning({ id: schema.contests.id });
+      const client = (await db.select().from(schema.users).where(eq(schema.users.id, args.clientId)).limit(1))[0];
+      await bestEffort("createContest form email", () =>
+        notifyKyvaForm(ctx, db, {
+          form: "contest",
+          sourceId: c!.id,
+          subject: `[KYVA] Nuevo concurso: ${args.title}`,
+          bodyText: [
+            "Se publicó un concurso nuevo en KYVA AGENCY (premio en escrow).",
+            "",
+            `Título: ${args.title}`,
+            `Categoría: ${args.category}${args.specialty ? ` · ${args.specialty}` : ""}`,
+            `Cliente: ${client?.name ?? ""} (${client?.email ?? ""})`,
+            `Premio (base): ${moneyFmt(args.prizeMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}`,
+            `Fecha límite: ${deadline.toLocaleDateString("es-MX")}`,
+            `Moderación: ${verdict.status === "flagged" ? "en revisión por KYVA ADMIN" : "aprobada"}`,
+            "",
+            "Reglas:",
+            args.rules,
+          ].join("\n"),
+          replyTo: client?.email,
+        }));
+      await bestEffort("createContest client confirmation", () =>
+        notifyUser(ctx, db, args.clientId, "contest", verdict.status === "flagged"
+          ? `Tu concurso “${args.title}” quedó en revisión por KYVA ADMIN: la moderación automática detectó algo que debe confirmarse. Te avisaremos en cuanto se apruebe; mientras tanto no se cobra el premio.`
+          : `Tu concurso “${args.title}” está creado. Siguiente paso: paga el premio de ${moneyFmt(args.prizeMxn)} (total con IVA ${moneyFmt(iva.total)}). El dinero queda retenido en KYVA ESCROW hasta que elijas ganadora o se cierre el concurso.`, `contest:${c!.id}`, {
+          kind: "contest",
+          subject: verdict.status === "flagged" ? "Tu concurso quedó en revisión en KYVA" : "Tu concurso está creado: paga el premio",
+          bodyText: verdict.status === "flagged"
+            ? `Tu concurso “${args.title}” quedó en revisión por KYVA ADMIN.\n\nMotivo: ${verdict.reason}\n\nTe avisaremos en cuanto se apruebe; mientras tanto no se cobra el premio.`
+            : `Tu concurso “${args.title}” está creado.\n\nSiguiente paso: paga el premio de ${moneyFmt(args.prizeMxn)} (total con IVA 16%: ${moneyFmt(iva.total)}). El dinero queda retenido en KYVA ESCROW hasta que elijas ganadora o se cierre el concurso sin ganadora (entonces se te devuelve el 100%).`,
+          subjectEn: verdict.status === "flagged" ? "Your contest is under review on KYVA" : "Your contest is created: pay the prize",
+          bodyTextEn: verdict.status === "flagged"
+            ? `Your contest "${args.title}" is under review by KYVA ADMIN.\n\nReason: ${verdict.reason}\n\nWe will let you know as soon as it is approved; no prize is charged meanwhile.`
+            : `Your contest "${args.title}" is created.\n\nNext step: pay the ${moneyFmt(args.prizeMxn)} prize (total with 16% VAT: ${moneyFmt(iva.total)}). The money stays held in KYVA ESCROW until you pick a winner or the contest closes without one (then you get 100% back).`,
+          sourceId: c!.id,
+        }));
+      ctx.invalidateQueries();
+      return { id: c!.id, status: verdict.status === "flagged" ? "in_review" : "draft", moderationStatus: verdict.status, totalMxn: iva.total, ivaMxn: iva.iva };
+    },
+  }),
+
+  payContestPrize: defineAction({
+    description: "KYVA PAY test-mode checkout for a contest prize: charges prize + 16% VAT, holds the full prize in KYVA ESCROW and opens the contest for entries. With a Stripe key configured the card PaymentIntent is verified first (succeeded, exact total, this contest), exactly like payContract; without one the simulated test charge is recorded. No real money moves in test mode.",
+    request: z.object({
+      contestId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+      paymentIntentId: z.string().trim().max(80).default(""),
+    }),
+    response: z.object({ paymentId: z.number(), reference: z.string(), totalMxn: z.number(), baseMxn: z.number(), ivaMxn: z.number(), winnerNetMxn: z.number(), commissionMxn: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "pay_contest_prize", 10, 60);
+      const rows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = rows[0];
+      if (!c || c.clientId !== args.userId) throw new Error("Concurso no encontrado.");
+      if (c.status !== "draft") throw new Error(c.status === "in_review" ? "Este concurso aún está en revisión por KYVA ADMIN: el premio se paga cuando se apruebe." : "Este concurso ya no está esperando el pago del premio.");
+      if (c.escrowStatus !== "none" || c.paymentId) throw new Error("El premio de este concurso ya fue pagado (protección contra pagos duplicados).");
+      const existing = await db.select({ id: schema.payments.id }).from(schema.payments).where(and(eq(schema.payments.contestId, c.id), eq(schema.payments.status, "confirmed_test"))).limit(1);
+      if (existing.length > 0) throw new Error("El premio de este concurso ya fue registrado (protección contra pagos duplicados).");
+      if (await isSuspended(db, args.userId)) throw new Error(SUSPENDED_MSG);
+      // Fase 3 / D2, mismo candado que payContract: con Stripe
+      // configurado el PaymentIntent debe existir, estar succeeded,
+      // cobrar el total exacto (premio + IVA) y pertenecer a este
+      // concurso. Sin PaymentIntent no se abre nada.
+      const iva = addIva(c.prizeMxn);
+      const { commission, proNet } = splitServicePayment(c.prizeMxn);
+      const cfg = paymentProviderConfig();
+      const stripe = await getStripeClient(cfg);
+      if (stripe) {
+        if (!args.paymentIntentId) throw new Error("Falta el cobro con tarjeta: completa el pago en Stripe y vuelve a intentarlo.");
+        if (args.paymentIntentId.startsWith("pi_test_")) throw new Error("El cobro con tarjeta no es un PaymentIntent real de Stripe: completa el pago y vuelve a intentarlo.");
+        const pi = await stripe.paymentIntents.retrieve(args.paymentIntentId);
+        if (pi.status !== "succeeded") throw new Error("El cobro con tarjeta aún no está confirmado en Stripe: completa el pago y vuelve a intentarlo.");
+        if (pi.amount !== Math.round(iva.total * 100)) throw new Error("El cobro de Stripe no coincide con el total del premio de este concurso.");
+        if (pi.metadata?.kyva_contest_id && pi.metadata.kyva_contest_id !== String(c.id)) throw new Error("El cobro de Stripe pertenece a otro concurso.");
+      }
+      const reference = ref("KYVA-PAY");
+      const [pay] = await db
+        .insert(schema.payments)
+        .values({
+          userId: args.userId,
+          counterpartyId: null,
+          kind: "contest",
+          contestId: c.id,
+          amount: iva.total,
+          method: "card",
+          status: "confirmed_test",
+          reference,
+          commissionMxn: commission,
+          proNetMxn: proNet,
+          baseMxn: c.prizeMxn,
+          ivaMxn: iva.iva,
+          stripePaymentIntentId: args.paymentIntentId,
+        })
+        .returning({ id: schema.payments.id });
+      await db
+        .update(schema.contests)
+        .set({ status: "open", escrowStatus: "held", paymentId: pay!.id, updatedAt: new Date() })
+        .where(eq(schema.contests.id, c.id));
+      await notifyUser(ctx, db, args.userId, "payment", `Premio pagado (entorno de pruebas): ${moneyFmt(iva.total)} por tu concurso “${c.title}” (premio base ${moneyFmt(c.prizeMxn)} + IVA 16% ${moneyFmt(iva.iva)}). Comprobante ${reference}. El premio queda RETENIDO en KYVA ESCROW: la ganadora recibirá su 95% (${moneyFmt(proNet)}) cuando la elijas; si no hay ganadora, se te devuelve el 100%. Tu concurso ya está abierto y recibe participaciones hasta el ${c.deadlineAt.toLocaleDateString("es-MX")}.`, `contest:${c.id}`, {
+        kind: "payment",
+        subject: "KYVA PAY: premio de tu concurso en escrow",
+        bodyText: `Premio pagado (entorno de pruebas): ${moneyFmt(iva.total)} por tu concurso “${c.title}” (premio base ${moneyFmt(c.prizeMxn)} + IVA 16% ${moneyFmt(iva.iva)}). Comprobante ${reference}.\n\nEl premio queda RETENIDO en KYVA ESCROW: la ganadora recibirá su 95% (${moneyFmt(proNet)}) cuando la elijas; si no hay ganadora, se te devuelve el 100%. Tu concurso ya está abierto y recibe participaciones hasta el ${c.deadlineAt.toLocaleDateString("es-MX")}.`,
+        subjectEn: "KYVA PAY: your contest prize is in escrow",
+        bodyTextEn: `Prize paid (test environment): ${moneyFmt(iva.total)} for your contest "${c.title}" (base prize ${moneyFmt(c.prizeMxn)} + 16% VAT ${moneyFmt(iva.iva)}). Receipt ${reference}.\n\nThe prize stays HELD in KYVA ESCROW: the winner gets their 95% (${moneyFmt(proNet)}) when you pick them; if there is no winner, you get 100% back. Your contest is now open for entries until ${c.deadlineAt.toLocaleDateString("es-MX")}.`,
+        sourceId: c.id,
+      });
+      ctx.invalidateQueries();
+      return { paymentId: pay!.id, reference, totalMxn: iva.total, baseMxn: c.prizeMxn, ivaMxn: iva.iva, winnerNetMxn: proNet, commissionMxn: commission };
+    },
+  }),
+
+  listContests: defineAction({
+    description: "Lists public prize contests (open, judging or awarded) with their prize and entry count, optionally filtered by category or text. Suspended clients' contests never appear.",
+    request: z.object({
+      category: z.string().trim().max(60).default(""),
+      query: z.string().trim().max(120).default(""),
+      status: z.enum(["", "open", "judging", "awarded"]).default(""),
+    }),
+    response: z.object({ contests: z.array(contestShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(db);
+      await processContestDeadlines(db, ctx);
+      const rows = await db.select().from(schema.contests).where(inArray(schema.contests.status, ["open", "judging", "awarded"])).orderBy(desc(schema.contests.id));
+      const userRows = await db.select().from(schema.users);
+      const suspendedIds = new Set(userRows.filter((u) => u.status === "suspended").map((u) => u.id));
+      const q = args.query.trim();
+      const filtered = rows.filter((r) => {
+        if (suspendedIds.has(r.clientId)) return false;
+        if (r.moderationStatus !== "passed") return false;
+        if (args.category && r.category !== args.category) return false;
+        if (args.status && r.status !== args.status) return false;
+        if (q && !textMatches(`${r.title} ${r.description} ${r.specialty} ${r.category}`, q)) return false;
+        return true;
+      });
+      return { contests: await Promise.all(filtered.map((r) => toContest(db, r))) };
+    },
+  }),
+
+  getContest: defineAction({
+    description: "Returns one contest with its entries and comments. The client sees the entries that passed moderation; each entrant sees their own entries even while in review; KYVA ADMIN sees everything.",
+    request: z.object({
+      contestId: z.number().int().positive(),
+      viewerId: z.number().int().min(0).default(0),
+    }),
+    response: z.object({
+      contest: contestShape,
+      entries: z.array(contestEntryShape),
+      myEntries: z.array(contestEntryShape),
+      comments: z.array(contestCommentShape),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await processContestDeadlines(db, ctx);
+      const rows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = rows[0];
+      if (!c) throw new Error("Este concurso ya no está disponible.");
+      const viewer = args.viewerId > 0
+        ? (await db.select().from(schema.users).where(eq(schema.users.id, args.viewerId)).limit(1))[0]
+        : undefined;
+      const isOwner = args.viewerId === c.clientId;
+      const isAdmin = viewer?.accountType === "admin";
+      const isPublic = ["open", "judging", "awarded"].includes(c.status) && c.moderationStatus === "passed";
+      if (!isPublic && !isOwner && !isAdmin) throw new Error("Este concurso ya no está disponible.");
+      const contest = await toContest(db, c);
+      if (contest.clientSuspended && !isOwner && !isAdmin) throw new Error("Este concurso ya no está disponible.");
+      const entryRows = await db.select().from(schema.contestEntries).where(eq(schema.contestEntries.contestId, c.id)).orderBy(desc(schema.contestEntries.id));
+      const all = await Promise.all(entryRows.map((e) => toContestEntry(db, e, ctx)));
+      const mine = all.filter((e) => e.professionalId === args.viewerId);
+      // Lo que ve cada quien: el cliente y el admin ven las entradas
+      // aprobadas (más las marcadas, para moderar); cada participante
+      // ve además las suyas en revisión; el público solo las
+      // aprobadas. Una entrada rechazada o retirada no se muestra a
+      // nadie salvo a su autor y al admin.
+      const visible = all.filter((e) => {
+        if (isAdmin) return true;
+        if (e.professionalId === args.viewerId) return e.status !== "removed";
+        if (e.status === "rejected" || e.status === "removed") return false;
+        if (e.moderationStatus !== "passed") return isOwner;
+        return true;
+      });
+      // Comentarios: el cliente, el autor de la entrada y el admin.
+      const commentRows = await db.select().from(schema.contestComments).where(eq(schema.contestComments.contestId, c.id)).orderBy(asc(schema.contestComments.id));
+      const comments = (await Promise.all(commentRows.map((r) => toContestComment(db, r)))).filter((cm) => {
+        if (isOwner || isAdmin) return true;
+        const entry = all.find((e) => e.id === cm.entryId);
+        return cm.userId === args.viewerId || entry?.professionalId === args.viewerId;
+      });
+      return { contest, entries: visible, myEntries: mine, comments };
+    },
+  }),
+
+  myContests: defineAction({
+    description: "Lists the contests the user published as client, plus the contests they entered as a professional, with their own entries.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      mine: z.array(contestShape),
+      entered: z.array(contestShape.extend({ myEntryIds: z.array(z.number()) })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await processContestDeadlines(db, ctx);
+      const mineRows = await db.select().from(schema.contests).where(eq(schema.contests.clientId, args.userId)).orderBy(desc(schema.contests.id));
+      const myEntries = await db.select().from(schema.contestEntries).where(eq(schema.contestEntries.professionalId, args.userId)).orderBy(desc(schema.contestEntries.id));
+      const enteredIds = [...new Set(myEntries.map((e) => e.contestId))];
+      const enteredRows = enteredIds.length > 0
+        ? await db.select().from(schema.contests).where(inArray(schema.contests.id, enteredIds)).orderBy(desc(schema.contests.id))
+        : [];
+      return {
+        mine: await Promise.all(mineRows.map((r) => toContest(db, r))),
+        entered: await Promise.all(enteredRows.map(async (r) => ({
+          ...(await toContest(db, r)),
+          myEntryIds: myEntries.filter((e) => e.contestId === r.id).map((e) => e.id),
+        }))),
+      };
+    },
+  }),
+
+  submitContestEntry: defineAction({
+    description: "Submits one entry (participation) to an open contest. Requires an active KYVA PROFESSIONAL (or BUSINESS) membership. Max 3 entries per professional per contest. Text and optional image go through the same moderation gate as contests: blocked is rejected, doubtful stays hidden for KYVA ADMIN review.",
+    request: z.object({
+      professionalId: z.number().int().positive(),
+      contestId: z.number().int().positive(),
+      title: z.string().trim().min(3).max(140),
+      description: z.string().trim().min(10).max(2000),
+      image: z.object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) }).optional(),
+    }),
+    response: z.object({ id: z.number(), moderationStatus: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.professionalId);
+      await enforceRateLimit(db, `user:${args.professionalId}`, "submit_contest_entry", 20, 60);
+      if (!(await hasSidePlan(db, args.professionalId, "professional"))) {
+        throw new Error("Necesitas KYVA PROFESSIONAL activo para participar en concursos.");
+      }
+      await processContestDeadlines(db, ctx);
+      const rows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = rows[0];
+      if (!c || c.status !== "open") throw new Error("Este concurso ya no acepta participaciones.");
+      if (await isSuspended(db, c.clientId)) throw new Error("El cliente de este concurso está suspendido: no se pueden enviar participaciones mientras su cuenta siga suspendida.");
+      if (c.clientId === args.professionalId) throw new Error("No puedes participar en tu propio concurso.");
+      const mine = await db.select().from(schema.contestEntries).where(and(eq(schema.contestEntries.contestId, c.id), eq(schema.contestEntries.professionalId, args.professionalId), ne(schema.contestEntries.status, "removed")));
+      if (mine.length >= CONTEST_MAX_ENTRIES_PER_PRO) throw new Error(`Ya enviaste el máximo de ${CONTEST_MAX_ENTRIES_PER_PRO} participaciones a este concurso.`);
+      let verdict = await moderateContestText(ctx, { title: args.title, description: args.description, rules: "" });
+      let imageBlobKey = "";
+      let imageMime = "";
+      if (args.image) {
+        const bytes = decodeImageUpload(args.image.dataBase64, args.image.mimeType);
+        const imgVerdict = await moderateStoryImage(ctx, args.image, args.title);
+        verdict = stricterVerdict(verdict, imgVerdict);
+        imageBlobKey = unguessableBlobKey("contest-entries", args.professionalId, "image");
+        await ctx.blobs.put(imageBlobKey, bytes, { contentType: args.image.mimeType });
+        imageMime = args.image.mimeType;
+      }
+      if (verdict.status === "blocked") throw new Error(verdict.reason);
+      const [e] = await db
+        .insert(schema.contestEntries)
+        .values({
+          contestId: c.id,
+          professionalId: args.professionalId,
+          title: args.title,
+          description: args.description,
+          imageBlobKey,
+          imageMime,
+          status: verdict.status === "flagged" ? "flagged" : "submitted",
+          moderationStatus: verdict.status,
+          moderationReason: verdict.reason,
+        })
+        .returning({ id: schema.contestEntries.id });
+      await bestEffort("submitContestEntry notify client", () =>
+        notifyUser(ctx, db, c.clientId, "contest", verdict.status === "flagged"
+          ? `Llegó una participación a tu concurso “${c.title}”, pero quedó en revisión por KYVA ADMIN antes de mostrarse.`
+          : `Nueva participación en tu concurso “${c.title}”: “${args.title}”. Revísala y, si quieres, pide una revisión.`, `contest:${c.id}`, {
+          kind: "contest",
+          subject: "Nueva participación en tu concurso",
+          bodyText: verdict.status === "flagged"
+            ? `Llegó una participación a tu concurso “${c.title}”, pero quedó en revisión por KYVA ADMIN antes de mostrarse.\n\nMotivo: ${verdict.reason}`
+            : `Nueva participación en tu concurso “${c.title}”: “${args.title}”.\n\nRevísala desde KYVA → Mis concursos y, si quieres, pide una revisión al profesional.`,
+          subjectEn: "New entry in your contest",
+          bodyTextEn: verdict.status === "flagged"
+            ? `An entry arrived for your contest "${c.title}", but it is under review by KYVA ADMIN before it can be shown.\n\nReason: ${verdict.reason}`
+            : `New entry in your contest "${c.title}": "${args.title}".\n\nReview it from KYVA → My contests and, if you want, ask the professional for a revision.`,
+          sourceId: c.id,
+        }));
+      ctx.invalidateQueries();
+      return { id: e!.id, moderationStatus: verdict.status };
+    },
+  }),
+
+  addContestComment: defineAction({
+    description: "Comments on a contest entry or asks the professional for a revision. Only the contest client (revision requests and comments) and the entry's author (replies) may write.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      contestId: z.number().int().positive(),
+      entryId: z.number().int().positive(),
+      kind: z.enum(["comment", "revision_request"]),
+      body: z.string().trim().min(2).max(1000),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "contest_comment", 30, 60);
+      const cRows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = cRows[0];
+      if (!c) throw new Error("Concurso no encontrado.");
+      const eRows = await db.select().from(schema.contestEntries).where(eq(schema.contestEntries.id, args.entryId)).limit(1);
+      const e = eRows[0];
+      if (!e || e.contestId !== c.id) throw new Error("Participación no encontrada.");
+      const isClient = c.clientId === args.userId;
+      const isAuthor = e.professionalId === args.userId;
+      if (!isClient && !isAuthor) throw new Error("Solo el cliente del concurso y el autor de la participación pueden comentar aquí.");
+      if (args.kind === "revision_request" && !isClient) throw new Error("Solo el cliente puede pedir una revisión.");
+      if (e.status === "removed" || e.status === "rejected") throw new Error("Esta participación ya no acepta comentarios.");
+      const [row] = await db
+        .insert(schema.contestComments)
+        .values({ contestId: c.id, entryId: e.id, userId: args.userId, kind: args.kind, body: args.body })
+        .returning({ id: schema.contestComments.id });
+      const otherId = isClient ? e.professionalId : c.clientId;
+      await bestEffort("addContestComment notify", () =>
+        notifyUser(ctx, db, otherId, "contest", args.kind === "revision_request"
+          ? `El cliente pidió una revisión en tu participación “${e.title}” del concurso “${c.title}”.`
+          : `Nuevo comentario en la participación “${e.title}” del concurso “${c.title}”.`, `contest:${c.id}`, {
+          kind: "contest",
+          subject: args.kind === "revision_request" ? "Te pidieron una revisión en tu participación" : "Nuevo comentario en un concurso",
+          bodyText: args.kind === "revision_request"
+            ? `El cliente pidió una revisión en tu participación “${e.title}” del concurso “${c.title}”:\n\n“${args.body}”`
+            : `Nuevo comentario en la participación “${e.title}” del concurso “${c.title}”:\n\n“${args.body}”`,
+          sourceId: c.id,
+        }));
+      ctx.invalidateQueries();
+      return { id: row!.id };
+    },
+  }),
+
+  closeContestEntries: defineAction({
+    description: "The client closes entries early: the contest moves to judging so they can pick the winner before the deadline.",
+    request: z.object({ userId: z.number().int().positive(), contestId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = rows[0];
+      if (!c || c.clientId !== args.userId) throw new Error("Concurso no encontrado.");
+      await assertAccountActive(db, args.userId);
+      if (c.status !== "open") throw new Error("Solo puedes cerrar las entradas de un concurso abierto.");
+      await db.update(schema.contests).set({ status: "judging", updatedAt: new Date() }).where(eq(schema.contests.id, c.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  pickContestWinner: defineAction({
+    description: "The client picks the winning entry of a contest in judging: the escrowed prize is released, the winner's 95% net is guaranteed under its own folio, and the other entries are marked not selected.",
+    request: z.object({ userId: z.number().int().positive(), contestId: z.number().int().positive(), entryId: z.number().int().positive() }),
+    response: z.object({ settlementId: z.number(), reference: z.string(), netMxn: z.number(), commissionMxn: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "pick_contest_winner", 5, 60);
+      await processContestDeadlines(db, ctx);
+      const rows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = rows[0];
+      if (!c || c.clientId !== args.userId) throw new Error("Concurso no encontrado.");
+      if (c.status !== "judging") throw new Error(c.status === "open" ? "Primero cierra las entradas (o espera la fecha límite) para elegir ganadora." : "Este concurso ya tiene ganadora o se cerró sin ella.");
+      if (c.escrowStatus !== "held") throw new Error("Este concurso no tiene un premio retenido que liberar.");
+      const eRows = await db.select().from(schema.contestEntries).where(eq(schema.contestEntries.id, args.entryId)).limit(1);
+      const e = eRows[0];
+      if (!e || e.contestId !== c.id) throw new Error("Participación no encontrada.");
+      if (e.status !== "submitted") throw new Error("Solo puedes elegir una participación activa y aprobada.");
+      if (e.moderationStatus !== "passed") throw new Error("Esta participación aún está en revisión por KYVA ADMIN: espera su decisión para elegirla.");
+      if (await isSuspended(db, e.professionalId)) throw new Error("El profesional de esta participación está suspendido: no se le puede liquidar el premio mientras su cuenta siga suspendida. Elige otra participación o espera su reactivación.");
+      const out = await awardContestWinner(db, c, e, ctx);
+      ctx.invalidateQueries();
+      return out;
+    },
+  }),
+
+  cancelContest: defineAction({
+    description: "The client cancels their own contest before a winner is picked. A draft (unpaid) contest just closes; an open or judging contest refunds the escrowed prize to the client in full (100%) and notifies every entrant.",
+    request: z.object({ userId: z.number().int().positive(), contestId: z.number().int().positive(), reason: z.string().trim().min(5).max(500).default("Cancelado por el cliente.") }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = rows[0];
+      if (!c || c.clientId !== args.userId) throw new Error("Concurso no encontrado.");
+      await assertAccountActive(db, args.userId);
+      if (c.status === "awarded") throw new Error("Este concurso ya tiene ganadora y el premio ya se liquidó: no se puede cancelar. Si hay un problema, repórtalo y KYVA ADMIN lo revisará.");
+      if (c.status === "cancelled" || c.status === "closed_no_winner") throw new Error("Este concurso ya está cerrado.");
+      if (c.status === "in_review") throw new Error("Este concurso está en revisión por KYVA ADMIN: espera su decisión o pídele la cancelación desde Contáctanos.");
+      if (c.status === "draft") {
+        await db.update(schema.contests).set({ status: "cancelled", closeReason: args.reason, updatedAt: new Date() }).where(eq(schema.contests.id, c.id));
+        ctx.invalidateQueries();
+        return { ok: true as const };
+      }
+      const ok = await refundContestEscrow(db, c, "cancelled", args.reason, ctx);
+      if (!ok) throw new Error("No se pudo devolver el premio: no hay un pago confirmado que reembolsar. KYVA ADMIN debe resolverlo manualmente.");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  claimContestSettlementToWallet: defineAction({
+    description: "Moves the winner's GUARANTEED contest settlement (95% net of the prize) into their KYVA WALLET balance, so they can then withdraw it to their bank. Each settlement is claimed exactly once; held or reversed settlements never move.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({ claimedCount: z.number(), claimedMxn: z.number(), balance: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "claim_contest_settlement", 5, 60);
+      const claimable = await db
+        .select()
+        .from(schema.contestSettlements)
+        .where(and(eq(schema.contestSettlements.professionalId, args.userId), eq(schema.contestSettlements.status, "guaranteed"), isNull(schema.contestSettlements.claimedAt)));
+      if (claimable.length === 0) {
+        const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+        return { claimedCount: 0, claimedMxn: 0, balance: me?.walletBalanceMxn ?? 0 };
+      }
+      const total = claimable.reduce((a, p) => a + p.netMxn, 0);
+      const now = new Date();
+      for (const p of claimable) {
+        await db.update(schema.contestSettlements).set({ claimedAt: now, updatedAt: now }).where(eq(schema.contestSettlements.id, p.id));
+      }
+      const balance = await creditWallet(db, args.userId, total);
+      await notifyUser(ctx, db, args.userId, "payment", `Pasaste ${moneyFmt(total)} de premios de concursos ganados a tu KYVA WALLET (${claimable.length} ${claimable.length === 1 ? "premio" : "premios"}). Ya puedes retirarlos a tu banco desde Retirar dinero a mi banco.`, "wallet", { kind: "payment", subject: "KYVA PAY: premios de concursos en tu wallet", bodyText: `Pasaste ${moneyFmt(total)} de premios de concursos ganados a tu KYVA WALLET.` });
+      ctx.invalidateQueries();
+      return { claimedCount: claimable.length, claimedMxn: total, balance };
+    },
+  }),
+
+  // ---------- KYVA CONCURSOS — KYVA ADMIN ----------
+
+  adminContestOverview: defineAction({
+    description: "KYVA ADMIN contest panel: counts, escrow held/released/refunded totals, every contest with its client, entries and winner, the flagged-entry moderation queue and contest reports. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      metrics: z.object({
+        total: z.number(), open: z.number(), judging: z.number(), awarded: z.number(),
+        cancelled: z.number(), inReview: z.number(), flaggedEntries: z.number(),
+        escrowHeldMxn: z.number(), escrowHeldCount: z.number(),
+        paidOutMxn: z.number(), refundedMxn: z.number(),
+      }),
+      contests: z.array(contestShape.extend({ clientEmail: z.string() })),
+      flaggedEntries: z.array(contestEntryShape.extend({ contestTitle: z.string() })),
+      reports: z.array(z.object({ id: z.number(), reporterName: z.string(), targetType: z.string(), targetId: z.number(), reason: z.string(), status: z.string(), createdAt: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      await processContestDeadlines(db, ctx);
+      const all = await db.select().from(schema.contests).orderBy(desc(schema.contests.id));
+      const users = await db.select().from(schema.users);
+      const nameOf = (id: number) => users.find((u) => u.id === id)?.name ?? "";
+      const emailOf = (id: number) => users.find((u) => u.id === id)?.email ?? "";
+      const held = all.filter((c) => c.escrowStatus === "held");
+      const settlements = await db.select().from(schema.contestSettlements);
+      const paidOut = settlements.filter((s) => s.status === "guaranteed").reduce((a, s) => a + s.netMxn, 0);
+      const refunded = await db.select().from(schema.payments).where(and(eq(schema.payments.kind, "contest"), eq(schema.payments.status, "refunded_test")));
+      const flaggedRows = await db.select().from(schema.contestEntries).where(eq(schema.contestEntries.status, "flagged")).orderBy(desc(schema.contestEntries.id));
+      const contestById = new Map(all.map((c) => [c.id, c]));
+      const repRows = await db.select().from(schema.reports).where(inArray(schema.reports.targetType, ["contest", "contest_entry"])).orderBy(desc(schema.reports.id));
+      return {
+        metrics: {
+          total: all.length,
+          open: all.filter((c) => c.status === "open").length,
+          judging: all.filter((c) => c.status === "judging").length,
+          awarded: all.filter((c) => c.status === "awarded").length,
+          cancelled: all.filter((c) => c.status === "cancelled" || c.status === "closed_no_winner").length,
+          inReview: all.filter((c) => c.status === "in_review").length,
+          flaggedEntries: flaggedRows.length,
+          escrowHeldMxn: held.reduce((a, c) => a + c.prizeMxn, 0),
+          escrowHeldCount: held.length,
+          paidOutMxn: paidOut,
+          refundedMxn: refunded.reduce((a, p) => a + p.amount, 0),
+        },
+        contests: await Promise.all(all.map(async (c) => ({ ...(await toContest(db, c)), clientEmail: emailOf(c.clientId) }))),
+        flaggedEntries: await Promise.all(flaggedRows.map(async (e) => ({ ...(await toContestEntry(db, e, ctx)), contestTitle: contestById.get(e.contestId)?.title ?? "" }))),
+        reports: repRows.map((r) => ({ id: r.id, reporterName: nameOf(r.reporterId), targetType: r.targetType, targetId: r.targetId, reason: r.reason, status: r.status, createdAt: r.createdAt.toISOString() })),
+      };
+    },
+  }),
+
+  adminModerateContest: defineAction({
+    description: "KYVA ADMIN decides a contest in review: approve publishes it as a draft (the client then pays the prize), reject closes it permanently without charging anything. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive(), contestId: z.number().int().positive(), decision: z.enum(["approved", "rejected"]), note: z.string().trim().max(500).default("") }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = rows[0];
+      if (!c || c.status !== "in_review") throw new Error("Este concurso ya no está en revisión.");
+      if (c.paymentId) throw new Error("Este concurso ya tiene un pago registrado: no se puede moderar como pendiente.");
+      if (args.decision === "approved") {
+        await db.update(schema.contests).set({ status: "draft", moderationStatus: "passed", moderationReason: "", updatedAt: new Date() }).where(eq(schema.contests.id, c.id));
+        await notifyUser(ctx, db, c.clientId, "contest", `KYVA ADMIN aprobó tu concurso “${c.title}”: ya puedes pagar el premio para abrirlo a participaciones.`, `contest:${c.id}`, { kind: "contest", subject: "Tu concurso fue aprobado en KYVA", bodyText: `KYVA ADMIN aprobó tu concurso “${c.title}”.\n\nSiguiente paso: paga el premio para abrirlo a participaciones.`, sourceId: c.id });
+      } else {
+        await db.update(schema.contests).set({ status: "cancelled", moderationStatus: "blocked", moderationReason: args.note || "Rechazado por KYVA ADMIN en revisión manual.", closeReason: args.note || "Rechazado por KYVA ADMIN en revisión manual.", updatedAt: new Date() }).where(eq(schema.contests.id, c.id));
+        await notifyUser(ctx, db, c.clientId, "contest", `KYVA ADMIN no aprobó tu concurso “${c.title}”. Motivo: ${args.note || c.moderationReason || "contenido no apto"}. No se cobró ningún premio.`, `contest:${c.id}`, { kind: "contest", subject: "Tu concurso no fue aprobado en KYVA", bodyText: `KYVA ADMIN no aprobó tu concurso “${c.title}”.\n\nMotivo: ${args.note || c.moderationReason || "contenido no apto"}\n\nNo se cobró ningún premio. Puedes publicar otro concurso siguiendo las reglas de la plataforma.`, sourceId: c.id });
+      }
+      await logAdminAction(db, { actorId: admin[0].id, actorName: admin[0].name, actorRole: "admin", action: args.decision === "approved" ? "contest_approved" : "contest_rejected", targetType: "contest", targetId: c.id, targetName: c.title, detail: args.note || c.moderationReason });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  adminModerateContestEntry: defineAction({
+    description: "KYVA ADMIN decides a flagged contest entry: approve shows it to the client, reject hides it permanently, remove withdraws it. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive(), entryId: z.number().int().positive(), decision: z.enum(["approved", "rejected", "removed"]) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.contestEntries).where(eq(schema.contestEntries.id, args.entryId)).limit(1);
+      const e = rows[0];
+      if (!e || e.status !== "flagged") throw new Error("Esta participación ya no está en revisión.");
+      if (args.decision === "approved") {
+        await db.update(schema.contestEntries).set({ status: "submitted", moderationStatus: "passed", moderationReason: "", updatedAt: new Date() }).where(eq(schema.contestEntries.id, e.id));
+        await notifyUser(ctx, db, e.professionalId, "contest", `KYVA ADMIN aprobó tu participación “${e.title}”: ya la ve el cliente del concurso.`, `contest:${e.contestId}`, { kind: "contest", subject: "Tu participación fue aprobada en KYVA", bodyText: `KYVA ADMIN aprobó tu participación “${e.title}”: ya la ve el cliente del concurso.`, sourceId: e.contestId });
+      } else if (args.decision === "rejected") {
+        await db.update(schema.contestEntries).set({ status: "rejected", moderationStatus: "blocked", updatedAt: new Date() }).where(eq(schema.contestEntries.id, e.id));
+        await notifyUser(ctx, db, e.professionalId, "contest", `KYVA ADMIN no aprobó tu participación “${e.title}” en el concurso. Motivo de la moderación: ${e.moderationReason || "contenido no apto"}.`, `contest:${e.contestId}`, { kind: "contest", subject: "Tu participación no fue aprobada en KYVA", bodyText: `KYVA ADMIN no aprobó tu participación “${e.title}”.\n\nMotivo: ${e.moderationReason || "contenido no apto"}`, sourceId: e.contestId });
+      } else {
+        await db.update(schema.contestEntries).set({ status: "removed", updatedAt: new Date() }).where(eq(schema.contestEntries.id, e.id));
+        await notifyUser(ctx, db, e.professionalId, "contest", `KYVA ADMIN retiró tu participación “${e.title}” del concurso.`, `contest:${e.contestId}`, { kind: "contest", subject: "Tu participación fue retirada en KYVA", bodyText: `KYVA ADMIN retiró tu participación “${e.title}” del concurso.`, sourceId: e.contestId });
+      }
+      await logAdminAction(db, { actorId: admin[0].id, actorName: admin[0].name, actorRole: "admin", action: `contest_entry_${args.decision}`, targetType: "contest_entry", targetId: e.id, targetName: e.title, detail: e.moderationReason });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  adminCancelContest: defineAction({
+    description: "KYVA ADMIN cancels an open or judging contest: the escrowed prize is refunded to the client in full (100%) and every entrant is notified. Admin accounts only.",
+    request: z.object({ adminId: z.number().int().positive(), contestId: z.number().int().positive(), reason: z.string().trim().min(5).max(500) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = rows[0];
+      if (!c) throw new Error("Concurso no encontrado.");
+      if (c.status === "awarded") throw new Error("Este concurso ya tiene ganadora y el premio ya se liquidó: usa la resolución de disputa para revertirlo, no la cancelación.");
+      if (c.status === "cancelled" || c.status === "closed_no_winner") throw new Error("Este concurso ya está cerrado.");
+      if (c.status === "draft" || c.status === "in_review") {
+        await db.update(schema.contests).set({ status: "cancelled", closeReason: args.reason, updatedAt: new Date() }).where(eq(schema.contests.id, c.id));
+      } else {
+        const ok = await refundContestEscrow(db, c, "cancelled", args.reason, ctx);
+        if (!ok) throw new Error("No se pudo devolver el premio: no hay un pago confirmado que reembolsar.");
+      }
+      await logAdminAction(db, { actorId: admin[0].id, actorName: admin[0].name, actorRole: "admin", action: "contest_cancelled", targetType: "contest", targetId: c.id, targetName: c.title, detail: args.reason });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  adminResolveContestDispute: defineAction({
+    description: "KYVA ADMIN resolves a contest dispute with a written resolution: refund returns the prize to the client in full (reversing the winner's settlement when there is one), or award_entry picks a different entry as winner. A settlement already claimed to the winner's wallet can never be re-awarded or refunded here — that money already left the ledger. Admin accounts only.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      contestId: z.number().int().positive(),
+      resolution: z.string().trim().min(5).max(1200),
+      decision: z.enum(["refund", "award_entry"]),
+      entryId: z.number().int().positive().optional(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
+      if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.contests).where(eq(schema.contests.id, args.contestId)).limit(1);
+      const c = rows[0];
+      if (!c) throw new Error("Concurso no encontrado.");
+      if (c.status !== "open" && c.status !== "judging" && c.status !== "awarded") throw new Error("Este concurso ya está cerrado: no hay disputa que resolver.");
+      if (args.decision === "refund") {
+        if (c.escrowStatus === "released") {
+          // Premio ya liquidado: solo se revierte si el ganador aún
+          // no lo reclamó a su wallet. Reclamado = dinero ya fuera
+          // del ledger; revertirlo aquí pagaría dos veces.
+          const settlements = await db.select().from(schema.contestSettlements).where(eq(schema.contestSettlements.contestId, c.id));
+          const live = settlements.find((s) => s.status === "guaranteed");
+          if (live?.claimedAt) throw new Error("El ganador ya reclamó el premio a su KYVA WALLET: el dinero ya salió del ledger y no se puede reembolsar desde aquí. Resuélvelo con el ganador directamente.");
+          if (!live) throw new Error("No hay una liquidación vigente que revertir para este concurso.");
+          await db.update(schema.payments).set({ status: "refunded_test" }).where(eq(schema.payments.id, live.paymentId));
+          await db.update(schema.contestSettlements).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.contestSettlements.id, live.id));
+          await db.update(schema.contests).set({ status: "closed_no_winner", escrowStatus: "refunded", winnerEntryId: null, winnerId: null, closeReason: `Disputa resuelta por KYVA ADMIN: ${args.resolution}`, updatedAt: new Date() }).where(eq(schema.contests.id, c.id));
+          await db.update(schema.contestEntries).set({ status: "not_selected", updatedAt: new Date() }).where(and(eq(schema.contestEntries.contestId, c.id), eq(schema.contestEntries.status, "winner")));
+        } else {
+          const ok = await refundContestEscrow(db, c, "closed_no_winner", `Disputa resuelta por KYVA ADMIN: ${args.resolution}`, ctx);
+          if (!ok) throw new Error("No se pudo devolver el premio: no hay un pago confirmado que reembolsar.");
+        }
+        await notifyUser(ctx, db, c.clientId, "contest", `KYVA ADMIN resolvió la disputa de tu concurso “${c.title}” con reembolso: se te devolvió el 100% del premio. Resolución: ${args.resolution}`, `contest:${c.id}`, { kind: "contest", subject: "Disputa de tu concurso resuelta con reembolso", bodyText: `KYVA ADMIN resolvió la disputa de tu concurso “${c.title}” con reembolso: se te devolvió el 100% del premio.\n\nResolución: ${args.resolution}`, sourceId: c.id });
+      } else {
+        if (!args.entryId) throw new Error("Para cambiar la ganadora elige la participación que debe ganar.");
+        const eRows = await db.select().from(schema.contestEntries).where(eq(schema.contestEntries.id, args.entryId)).limit(1);
+        const e = eRows[0];
+        if (!e || e.contestId !== c.id) throw new Error("Participación no encontrada en este concurso.");
+        if (e.status === "winner") throw new Error("Esa participación ya es la ganadora.");
+        if (e.status !== "submitted" && e.status !== "not_selected") throw new Error("Solo una participación activa o no seleccionada puede ser la nueva ganadora.");
+        if (e.moderationStatus !== "passed") throw new Error("Esa participación aún está en revisión por KYVA ADMIN.");
+        const settlements = await db.select().from(schema.contestSettlements).where(eq(schema.contestSettlements.contestId, c.id));
+        const live = settlements.find((s) => s.status === "guaranteed");
+        if (live?.claimedAt) throw new Error("La ganadora actual ya reclamó el premio a su KYVA WALLET: el dinero ya salió del ledger y no se puede reasignar desde aquí.");
+        if (c.escrowStatus !== "held" && c.escrowStatus !== "released") throw new Error("Este concurso no tiene un premio que reasignar.");
+        await awardContestWinner(db, c, e, ctx);
+        await notifyUser(ctx, db, c.clientId, "contest", `KYVA ADMIN resolvió la disputa de tu concurso “${c.title}” cambiando la ganadora. Resolución: ${args.resolution}`, `contest:${c.id}`, { kind: "contest", subject: "Disputa de tu concurso resuelta: nueva ganadora", bodyText: `KYVA ADMIN resolvió la disputa de tu concurso “${c.title}” cambiando la ganadora.\n\nResolución: ${args.resolution}`, sourceId: c.id });
+      }
+      await logAdminAction(db, { actorId: admin[0].id, actorName: admin[0].name, actorRole: "admin", action: args.decision === "refund" ? "contest_dispute_refunded" : "contest_dispute_reawarded", targetType: "contest", targetId: c.id, targetName: c.title, detail: args.resolution });
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 
@@ -12851,10 +13853,10 @@ export const Actions = {
   }),
 
   reportTarget: defineAction({
-    description: "Reports a profile, request or review for KYVA moderation.",
+    description: "Reports a profile, request, review, contest or contest entry for KYVA moderation.",
     request: z.object({
       reporterId: z.number().int().positive(),
-      targetType: z.enum(["profile", "request", "review", "user"]),
+      targetType: z.enum(["profile", "request", "review", "user", "contest", "contest_entry"]),
       targetId: z.number().int().positive(),
       reason: z.string().trim().min(5).max(600),
     }),
@@ -12887,10 +13889,10 @@ export const Actions = {
       // The reporter gets their own confirmation — in-app + email
       // (best-effort): the report was received and KYVA will review it.
       await bestEffort("reportTarget reporter confirmation", () =>
-        notifyUser(ctx, db, args.reporterId, "report", `Recibimos tu reporte sobre ${args.targetType === "profile" ? "un perfil" : args.targetType === "request" ? "una solicitud" : args.targetType === "review" ? "una reseña" : "una cuenta"}. El equipo de KYVA lo revisará y te avisaremos con la decisión.`, "account", {
+        notifyUser(ctx, db, args.reporterId, "report", `Recibimos tu reporte sobre ${args.targetType === "profile" ? "un perfil" : args.targetType === "request" ? "una solicitud" : args.targetType === "review" ? "una reseña" : args.targetType === "contest" ? "un concurso" : args.targetType === "contest_entry" ? "una participación de un concurso" : "una cuenta"}. El equipo de KYVA lo revisará y te avisaremos con la decisión.`, "account", {
           kind: "report_received",
           subject: "Recibimos tu reporte en KYVA",
-          bodyText: `Recibimos tu reporte sobre ${args.targetType === "profile" ? "un perfil" : args.targetType === "request" ? "una solicitud" : args.targetType === "review" ? "una reseña" : "una cuenta"}.\n\nMotivo que escribiste: “${args.reason}”\n\nEl equipo de KYVA lo revisará y te avisaremos por aquí y por correo con la decisión. Gracias por ayudarnos a cuidar la plataforma.`,
+          bodyText: `Recibimos tu reporte sobre ${args.targetType === "profile" ? "un perfil" : args.targetType === "request" ? "una solicitud" : args.targetType === "review" ? "una reseña" : args.targetType === "contest" ? "un concurso" : args.targetType === "contest_entry" ? "una participación de un concurso" : "una cuenta"}.\n\nMotivo que escribiste: “${args.reason}”\n\nEl equipo de KYVA lo revisará y te avisaremos por aquí y por correo con la decisión. Gracias por ayudarnos a cuidar la plataforma.`,
           subjectEn: "We received your report on KYVA",
           bodyTextEn: `We received your report about a ${args.targetType}.\n\nReason you wrote: "${args.reason}"\n\nThe KYVA team will review it and let you know the decision here and by email. Thank you for helping us keep the platform safe.`,
           sourceId: r!.id,

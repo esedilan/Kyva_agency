@@ -10,7 +10,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 ArrowLeftRight, ArrowRight, Bell, Briefcase, CalendarClock, ChevronDown, CreditCard, Heart, HelpCircle, Home,
 LayoutDashboard, LogOut, MessageCircle, Play, PlusCircle, Receipt, Search, Settings,
-ShieldCheck, Sparkles, Trash2, TriangleAlert, User, Wallet, FileText, X,
+ShieldCheck, Sparkles, Trash2, TriangleAlert, Trophy, User, Wallet, FileText, X,
 } from "lucide-react";
 import { api, clearSessionToken, getSessionToken, storeSessionToken } from "./api";
 import { kubi } from "./catimg";
@@ -30,6 +30,7 @@ Verification, WalletView,
 } from "./views-app";
 import { AiMatch } from "./views-new";
 import { StoryDetail, SuccessStories } from "./views-stories";
+import { ContestDetail, ContestsBoard, PublishContest } from "./views-contests";
 import { GuidedTour } from "./tour";
 import { ensureChatKeys } from "./e2ee";
 import { ensurePushSubscription, routeForOpen } from "./pwa";
@@ -867,6 +868,7 @@ export function App() {
     const titles: Partial<Record<Route["name"], string>> = {
       explore: t("nav.explore"),
       requests: t("nav.requests"),
+      contests: t("nav.contests"),
       aimatch: t("nav.aimatch"),
       stories: t("nav.stories"),
       story: t("stories.title"),
@@ -1012,6 +1014,7 @@ export function App() {
             {navLink(t("nav.explore"), { name: "explore" }, route.name === "explore" && route.focus !== "professionals")}
             {navLink(t("nav.professionals"), { name: "explore", focus: "professionals" }, (route.name === "explore" && route.focus === "professionals") || route.name === "professional")}
             {navLink(t("nav.requests"), { name: "requests" }, route.name === "requests" || route.name === "request")}
+            {navLink(t("nav.contests"), { name: "contests" }, route.name === "contests" || route.name === "contest" || route.name === "publishContest")}
             {navLink(t("nav.stories"), { name: "stories" }, route.name === "stories")}
             {navLink(t("nav.plans"), { name: "plans" }, route.name === "plans")}
             {navLink(t("nav.help"), { name: "help" }, route.name === "help", "hidden xl:inline-flex")}
@@ -1154,6 +1157,7 @@ export function App() {
                               { label: t("menu.verified"), Icon: ShieldCheck, r: { name: "verification" } as Route },
                               { label: t("menu.account"), Icon: Settings, r: { name: "account" } as Route },
                               { label: t("nav.stories"), Icon: Play, r: { name: "stories" } as Route },
+                              { label: t("menu.contests"), Icon: Trophy, r: { name: "contests" } as Route },
                               ...(isAdmin ? [{ label: t("menu.admin"), Icon: ShieldCheck, r: { name: "admin" } as Route }] : []),
                               ...(user.isSuperAdmin ? [{ label: user.email === "ceo@kyva.agency" ? "CEO (/ddadmin)" : "Súper Admin (/ddadmin)", Icon: ShieldCheck, r: { name: "superadmin" } as Route }] : []),
                             ].map(({ label, Icon, r }) => (
@@ -1231,6 +1235,9 @@ export function App() {
         {route.name === "professional" && <ProfessionalPage shell={shell} profileId={route.profileId} />}
         {route.name === "requests" && <RequestsBoard shell={shell} initialCategory={route.category ?? ""} />}
         {route.name === "request" && <RequestDetail shell={shell} requestId={route.requestId} />}
+        {route.name === "contests" && <ContestsBoard shell={shell} />}
+        {route.name === "contest" && <ContestDetail shell={shell} contestId={route.contestId} />}
+        {route.name === "publishContest" && (user ? <PublishContest shell={shell} /> : <Login shell={shell} />)}
         {route.name === "plans" && <Plans shell={shell} />}
         {route.name === "support" && <SupportPage shell={shell} />}
         {route.name === "contact" && <ContactPage shell={shell} />}
@@ -1293,6 +1300,7 @@ export function App() {
             <ul className="mt-3 space-y-2 text-sm font-semibold">
               <li><button type="button" onClick={() => go({ name: "explore" })} className="py-1 text-white/80 hover:text-white">{t("footer.explore")}</button></li>
               <li><button type="button" onClick={() => go({ name: "requests" })} className="py-1 text-white/80 hover:text-white">{t("footer.requests")}</button></li>
+              <li><button type="button" onClick={() => go({ name: "contests" })} className="py-1 text-white/80 hover:text-white">{t("nav.contests")}</button></li>
               <li><button type="button" onClick={() => go({ name: "publish" })} className="py-1 text-white/80 hover:text-white">{t("footer.publish")}</button></li>
               {user?.accountType === "company" && (
                 <li><button type="button" onClick={() => go({ name: "publishProject" })} className="py-1 text-white/80 hover:text-white">{t("footer.publishProject")}</button></li>
