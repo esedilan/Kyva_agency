@@ -176,7 +176,7 @@ export function Landing({ shell }: { shell: Shell }) {
               {cmsText("home.hero.demand", t("hero.demandWord"))}<span className="text-[var(--accent)]">.</span>
             </span>
           </h1>
-          <p className="kyva-rise mx-auto mt-5 max-w-xl text-[15px] font-medium leading-relaxed text-[var(--dim)] sm:text-base" style={{ animationDelay: "120ms" }}>
+          <p className="hero-subtitle kyva-rise mx-auto mt-5 max-w-xl text-[15px] font-medium leading-relaxed text-[var(--dim)] sm:text-base" style={{ animationDelay: "120ms" }}>
             {cmsText("home.hero.subtitle", t("hero.subtitle"))}
           </p>
         </div>
@@ -1410,7 +1410,7 @@ export function Explore({ shell, initialQuery = "", initialCategory = "", initia
                 {t("explore.heroAccent")}
               </span>
             </h1>
-            <p className="kyva-rise mt-4 max-w-2xl text-[15px] font-medium leading-relaxed text-[var(--dim)]" style={{ animationDelay: "120ms" }}>
+            <p className="hero-subtitle kyva-rise mt-4 max-w-2xl text-[15px] font-medium leading-relaxed text-[var(--dim)]" style={{ animationDelay: "120ms" }}>
               {t("explore.intro")}
             </p>
             {boot.data && (

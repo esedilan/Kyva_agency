@@ -276,24 +276,49 @@ img, video, svg {
   letter-spacing: -0.01em;
   text-transform: none;
 }
-/* Mobile hero contrast (2026-12-09): on phones the two monumental
-   titles (home "LA OFERTA / DEMANDA" and Explore "TODO EL TALENTO
-   DE KYVA") read as barely-legible dark type over the dark orbit
-   glow — the glow and the iso grid sit directly behind the letters,
-   and the 0.55s rise-in leaves them half-faded in the first
+/* Mobile hero contrast (2026-12-09, ronda 2): on phones the two
+   monumental titles (home "LA OFERTA / DEMANDA" and Explore "TODO EL
+   TALENTO DE KYVA") read as barely-legible dark type over a darkened
+   background — the glow and the iso grid sit directly behind the
+   letters, and the 0.55s rise-in leaves them half-faded in the first
    moments. Desktop is untouched: below lg only, the titles fade in
    almost at once and each line carries a soft halo of the page
    background itself, so the letters lift off the glow in either
    theme (light halo on light mode, dark halo on dark mode) without
-   any backdrop panel or color change. */
+   any backdrop panel or color change.
+   The halo is plain rgba in the exact page-bg tones — NEVER
+   color-mix: on browsers without color-mix support the whole
+   text-shadow declaration was dropped, the halo vanished, and dark
+   letters sat directly on the dark background. A light halo also
+   survives a phone that force-darkens the page (dark letters keep
+   their light glow on the blackened background). */
 @media (max-width: 1023.5px) {
   .hero-title {
     animation-duration: 0.25s;
   }
   .hero-title > span {
     text-shadow:
-      0 1px 14px color-mix(in srgb, var(--bg) 72%, transparent),
-      0 0 3px color-mix(in srgb, var(--bg) 55%, transparent);
+      0 0 18px rgba(245, 246, 248, 0.95),
+      0 1px 6px rgba(245, 246, 248, 0.9),
+      0 0 3px rgba(245, 246, 248, 0.75);
+  }
+  :root[data-theme="dark"] .hero-title > span {
+    text-shadow:
+      0 0 18px rgba(9, 11, 15, 0.95),
+      0 1px 6px rgba(9, 11, 15, 0.9),
+      0 0 3px rgba(9, 11, 15, 0.75);
+  }
+  /* The hero subtitles sit over the same glow, so they carry the
+     same halo (same plain-rgba rule as the titles). */
+  .hero-subtitle {
+    text-shadow:
+      0 0 12px rgba(245, 246, 248, 0.95),
+      0 1px 4px rgba(245, 246, 248, 0.85);
+  }
+  :root[data-theme="dark"] .hero-subtitle {
+    text-shadow:
+      0 0 12px rgba(9, 11, 15, 0.95),
+      0 1px 4px rgba(9, 11, 15, 0.85);
   }
 }
 .hero-aurora {
@@ -739,9 +764,14 @@ body {
 
 /* ---- Site header ----
    The header's box never changes size (fixed h-14 row in the shell);
-   once the page scrolls only its skin deepens — stronger glass and a
-   deeper shadow. One spring curve, transform/opacity only, so the
-   content below can never be pushed around by the bar. */
+   once the page scrolls only its skin deepens — opaque surface and a
+   deeper shadow. Opaque (not stronger glass) on purpose: with a
+   translucent bar, content sliding underneath — the dark "Ver solo
+   perfiles" pill on Explorar — showed through the glass right over
+   the KYVA wordmark (2026-12-09, ronda 2). At the very top, before
+   anything can slide under it, the bar keeps its glass. One spring
+   curve, transform/opacity only, so the content below can never be
+   pushed around by the bar. */
 .site-header {
   transition: box-shadow 0.55s cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -904,9 +934,15 @@ body {
    that negative pull was the overlap in the owner's screenshot, and
    the clipped shadows were the rail's missing shadow room. */
 .explore-sticky {
-  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  /* Plain rgba, not color-mix: on browsers without color-mix the
+     whole background declaration was dropped and the sticky deck
+     went transparent. 86% of the page bg in each theme. */
+  background: rgba(245, 246, 248, 0.86);
   -webkit-backdrop-filter: blur(18px) saturate(1.6);
   backdrop-filter: blur(18px) saturate(1.6);
+}
+:root[data-theme="dark"] .explore-sticky {
+  background: rgba(9, 11, 15, 0.86);
 }
 .rail-chips {
   padding-top: 12px;
@@ -1202,7 +1238,7 @@ body {
    Quick access to KYVA AI MATCH without a menu slot: at lg widths it
    floats at the bottom right (24px corner, on the 8pt grid), always
    visible. Below lg the pill never renders — on phones the shortcut
-   is the medallion inside the header panel, always visible and
+   is KUBI's slot inside the mobile bottom nav, always visible and
    covering nothing. A soft blue pulse ring keeps the desktop pill
    discoverable without moving any layout. */
 .fab-match {
@@ -1217,41 +1253,6 @@ body {
 .fab-pulse {
   animation: kyva-fab-pulse 2.8s ease-out infinite;
 }
-/* ---- KUBI AI MATCH dock (phones) ----
-   KUBI perches above the mobile bottom nav: he bobs gently on the
-   perch, his portrait sways side to side like he is waving hello,
-   and every few seconds a speech bubble pops in over his shoulder —
-   "¿Te ayudo?" — holds for a beat, then tucks away again. The loop
-   is long and mostly quiet, so he reads as present and eager to
-   help without nagging or moving any layout. */
-@keyframes kyva-kubi-bob {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-4px); }
-}
-.kubi-bob {
-  animation: kyva-kubi-bob 3.4s ease-in-out infinite;
-  will-change: transform;
-}
-@keyframes kyva-kubi-sway {
-  0%, 100% { transform: rotate(-3deg) scale(1.12); }
-  50% { transform: rotate(3.5deg) scale(1.12); }
-}
-.kubi-sway {
-  transform-origin: 50% 88%;
-  animation: kyva-kubi-sway 3.4s ease-in-out infinite;
-  will-change: transform;
-}
-@keyframes kyva-kubi-bubble {
-  0%, 6% { opacity: 0; transform: translateY(5px) scale(0.7) rotate(-4deg); }
-  11%, 40% { opacity: 1; transform: translateY(0) scale(1) rotate(-2deg); }
-  46%, 100% { opacity: 0; transform: translateY(4px) scale(0.75) rotate(-4deg); }
-}
-.kubi-bubble {
-  transform-origin: bottom right;
-  animation: kyva-kubi-bubble 8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
-  will-change: transform, opacity;
-}
-
 /* Heart burst on a feed double-tap like */
 @keyframes kyva-heart-burst {
   0% { opacity: 0; transform: scale(0.3) rotate(-10deg); }
@@ -1267,7 +1268,6 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .kyva-rise, .kenburns, .kyva-float { animation: none; }
   .fab-pulse, .heart-burst { animation: none; }
-  .kubi-bob, .kubi-sway, .kubi-bubble { animation: none; }
   .orbit-glow, .orbit-ring, .ticker-in { animation: none; }
   .menu-in, .backdrop-in, .msg-in, .thread-in, .scan-ring, .scan-ring-2, .scan-ring-3, .scan-step, .scan-glow, .beam-pulse, .beam-pulse-v, .plans-sheen { animation: none; }
   .tour-card, .tour-step { animation: none; }

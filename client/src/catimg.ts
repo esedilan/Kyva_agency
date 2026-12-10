@@ -151,13 +151,35 @@ const NAME_TO_SLUG: Record<string, string> = {
 };
 
 export function categoryImage(category: string, slug?: string): string {
-  const s = slug || NAME_TO_SLUG[category] || "";
+  const cleanSlug = (slug ?? "").trim().toLowerCase();
+  const s = cleanSlug || NAME_TO_SLUG[category] || NAME_TO_SLUG[category.trim()] || "";
   if (s && categoryOverride) {
     const url = categoryOverride(s);
     if (url) return url;
   }
-  if (slug && BY_SLUG[slug]) return assetUrl(BY_SLUG[slug]!);
-  return assetUrl(BY_NAME[category] ?? heroPros);
+  if (cleanSlug && BY_SLUG[cleanSlug]) return assetUrl(BY_SLUG[cleanSlug]!);
+  // Category names arrive from the database exactly as stored, but a
+  // profile created before a taxonomy rename (or with a stray space /
+  // different case) must still resolve to its bright scene: match
+  // case-insensitively on the trimmed name before falling back.
+  const byName = BY_NAME[category] ?? byNameInsensitive(category);
+  // FALLBACK IS NEVER THE DARK HERO (2026-12-09, ronda 2): hero.webp
+  // is a near-black image (mean brightness ~60/255) that loads fine —
+  // so no onError ever fires and no monogram ever appears — and reads
+  // on a card as a solid black rectangle. Any name that matches
+  // nothing resolves to a bright generic workspace scene instead, so
+  // a card cover can never be black because of a lookup miss.
+  return assetUrl(byName ?? consultoria);
+}
+
+// Case-insensitive BY_NAME lookup on the trimmed name.
+function byNameInsensitive(category: string): string | undefined {
+  const needle = category.trim().toLowerCase();
+  if (!needle) return undefined;
+  for (const [name, url] of Object.entries(BY_NAME)) {
+    if (name.toLowerCase() === needle) return url;
+  }
+  return undefined;
 }
 
 // Bundled covers ship as document-relative URLs ("./assets/...").

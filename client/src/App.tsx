@@ -369,23 +369,21 @@ export function App() {
   // or oscillate around a single threshold while the user scrolls.
   const progressRef = useRef<HTMLDivElement | null>(null);
   const [scrolled, setScrolled] = useState(false);
-  // STORIES on phones: the floating AI MATCH button docks in only
-  // after the reader has scrolled 600px into the feed (and undocks
-  // above 520px, so it cannot flicker at the threshold). Desktop
-  // shows its pill always; every other phone route relies on the
-  // KUBI dock floating above the bottom nav instead (the bottom nav
-  // itself slides away on STORIES, taking the KUBI dock with it).
-  const [fabDocked, setFabDocked] = useState(false);
-  // KUBI's perch has the same dock-in discipline, for the opposite
-  // reason: at the very top of a page the band above the bottom nav
-  // is exactly where first-screen calls to action land (the home
-  // hero's "Offer my services" sat right under his medallion), and
-  // KUBI may cover NOTHING. So he stays tucked away until the reader
-  // has scrolled 160px — by then the hero's buttons have scrolled
-  // clear — and tucks back under 90px near the top (hysteresis, so
-  // he cannot flicker at the threshold). A page too short to scroll
-  // those 160px keeps him docked: there his band holds only the
-  // page's own tail, never a first-screen CTA.
+  // Mobile chrome dock-in: the floating bottom nav (with KUBI riding
+  // in it) stays tucked away at the very top of a page, for the same
+  // reason KUBI's old perch did — at scroll 0 the band above the
+  // bottom nav is exactly where first-screen calls to action land
+  // (the home hero's "Encontrar un profesional", the "13
+  // profesionales encontrados" line on Explorar, "Activar KYVA
+  // CLIENT" on Planes, the Google notice on sign-in), and a
+  // translucent pill floating over them hides them on first paint
+  // (2026-12-09, ronda 2). So the whole bar docks in only once the
+  // reader has scrolled 160px — by then the first-screen calls to
+  // action have scrolled clear — and tucks back under 90px near the
+  // top (hysteresis, so it cannot flicker at the threshold). A page
+  // too short to scroll those 160px keeps it docked: there its band
+  // holds only the page's own tail (and the 192px bottom padding
+  // keeps that tail above the bar), never a first-screen CTA.
   const [kubiDocked, setKubiDocked] = useState(false);
   useEffect(() => {
     let raf = 0;
@@ -427,13 +425,10 @@ export function App() {
         const innerTop = route.name === "stories" && target instanceof HTMLElement ? target.scrollTop : 0;
         const top = Math.max(rootTop, innerTop);
         setScrolled((prev) => (prev ? top > 12 : top > 56));
-        // Same combined offset drives the STORIES mobile AI MATCH
-        // dock: the feed's snap container scrolls without moving the
-        // root, so its offset is the one that crosses 600px there.
-        setFabDocked((prev) => (prev ? top > 520 : top >= 600));
-        // KUBI's dock-in (see kubiDocked above): pages that cannot
-        // scroll 160px keep him perched; taller pages dock him in
-        // once the first screen's calls to action have scrolled away.
+        // Mobile chrome dock-in (see kubiDocked above): pages that
+        // cannot scroll 160px keep the bar docked; taller pages dock
+        // it in once the first screen's calls to action have
+        // scrolled away.
         setKubiDocked((prev) => (max <= 160 ? true : prev ? top > 90 : top >= 160));
       });
     };
@@ -992,7 +987,7 @@ export function App() {
       )}
       <header
         ref={headerRef}
-        className={`site-header sticky top-0 z-40 overflow-x-clip border-b pt-safe backdrop-blur-[22px] backdrop-saturate-[1.7] ${scrolled ? "border-[var(--border)] bg-[var(--glass-bg-strong)] shadow-[0_16px_40px_rgba(16,24,32,0.17)]" : "border-[var(--glass-border)] bg-[var(--glass-bg)] shadow-[0_6px_24px_rgba(16,24,32,0.06)]"}`}
+        className={`site-header sticky top-0 z-40 overflow-x-clip border-b pt-safe backdrop-blur-[22px] backdrop-saturate-[1.7] ${scrolled ? "border-[var(--border)] bg-[var(--surface)] shadow-[0_16px_40px_rgba(16,24,32,0.17)]" : "border-[var(--glass-border)] bg-[var(--glass-bg)] shadow-[0_6px_24px_rgba(16,24,32,0.06)]"}`}
       >
         {/* One slim line at EVERY width: the one-line wordmark, a pill
             nav that never wraps, and the secondary controls (theme,
@@ -1005,7 +1000,9 @@ export function App() {
             the whole page up or down. A fixed box, min-w-0 children
             and an overflow clip make the header physically unable to
             move the content under it; the condense on scroll stays
-            purely visual (deeper glass, shadow, accent hairline). */}
+            purely visual (opaque surface, shadow, accent hairline —
+            opaque, not deeper glass: a translucent bar let content
+            sliding underneath show through over the wordmark). */}
         <div className="header-inner mx-auto flex h-14 min-w-0 max-w-7xl flex-nowrap items-center gap-1.5 px-3 sm:gap-2 sm:px-4">
           <button type="button" onClick={() => go({ name: "home" })} aria-label={t("nav.goHome")} className="logo-live shrink-0 rounded-lg px-1 py-1.5 transition duration-300 hover:bg-[var(--surface-2)] hover:scale-[1.02] active:scale-95 sm:px-1.5">
             <Logo horizontal />
@@ -1348,11 +1345,10 @@ export function App() {
           route that does not hide it (STORIES included), and clear of
           the routes whose own bottom action bar owns the edge (case
           and professional detail, chat composer, checkout). On phones
-          the pill itself never renders — the KUBI dock below (perched
-          above the mobile bottom nav) carries the shortcut instead —
-          EXCEPT on STORIES, where the bottom nav slides away and the
-          compact dock below joins once the reader is 600px into the
-          feed. */}
+          the pill itself never renders — KUBI carries the shortcut
+          as a slot inside the mobile bottom nav instead (2026-12-09,
+          ronda 2: the floating medallion above the bar covered card
+          prices and trust lines at every scroll position). */}
       {!menuOpen && !splash && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
         <button
           type="button"
@@ -1370,50 +1366,35 @@ export function App() {
         </button>
       )}
 
-      {/* KYVA AI MATCH dock (PHONES, STORIES only) — the floating
-          button also lives on the STORIES feed: a compact liquid-glass
-          medallion that docks in at the bottom right once the reader
-          has scrolled 600px into the feed, and slips away again near
-          the top (the KUBI dock above the bottom nav is slid away
-          with the bar itself on this route, so this medallion is the
-          feed's shortcut). Its 48px footprint fits inside the slide's
-          own right-hand reserve — the caption keeps pr-24 clear and
-          the like/views rail rides higher (bottom-32) — so it covers
-          nothing in the feed. The bottom menu stays visible on this
-          route too (owner's report), so the medallion docks ABOVE
-          the bar (mb-20) instead of on the screen's bottom edge. */}
-      {!menuOpen && !splash && route.name === "stories" && (
-        <button
-          type="button"
-          onClick={() => go({ name: "aimatch" })}
-          aria-label={t("fab.openAimatch")}
-          aria-hidden={!fabDocked}
-          tabIndex={fabDocked ? 0 : -1}
-          className={`fab-pulse glass-strong fixed bottom-safe-offset-4 right-4 z-40 mb-20 grid h-12 w-12 place-items-center rounded-full transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-90 lg:hidden ${fabDocked ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-6 opacity-0"}`}
-        >
-          <span className="grid h-9 w-9 place-items-center rounded-full bg-[linear-gradient(135deg,var(--accent),#7fb0ff)] text-white shadow-[0_8px_18px_rgba(36,107,253,0.45)]">
-            <Sparkles size={17} aria-hidden="true" />
-          </span>
-        </button>
-      )}
-
       {/* Mobile floating glass navigation — raised 16px above the safe
-          area (pb-safe-offset-4) and slides away on detail routes,
-          whose own action bar owns the bottom edge */}
+          area (pb-safe-offset-4), slides away on detail routes (whose
+          own action bar owns the bottom edge) AND at the very top of
+          a page (kubiDocked): until the reader has scrolled 160px
+          the pill would float over the first screen's calls to
+          action, so it stays tucked away (2026-12-09, ronda 2).
+          KUBI rides INSIDE the bar as its sixth slot — a floating
+          medallion above the bar covered card prices ("DESDE MX$350")
+          and the ends of trust lines at every scroll position, and
+          the only place that never holds page content is the bar
+          itself. He keeps his shortcut (AI MATCH) and his perch at
+          the right-hand seam (between Mensajes and Ayuda), now
+          fully inside the pill, so he can never cover a card or a
+          line of text again. */}
       <nav
-        className={`fixed inset-x-0 bottom-0 z-40 px-4 pb-safe-offset-4 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden ? "pointer-events-none translate-y-[135%] opacity-0" : ""}`}
+        className={`fixed inset-x-0 bottom-0 z-40 px-4 pb-safe-offset-4 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden || !kubiDocked ? "pointer-events-none translate-y-[135%] opacity-0" : ""}`}
         aria-label={t("nav.mobile")}
-        aria-hidden={navHidden}
-        inert={navHidden}
+        aria-hidden={navHidden || !kubiDocked}
+        inert={navHidden || !kubiDocked}
       >
-        <div className="glass-strong mx-auto grid h-14 max-w-[26rem] grid-cols-5 items-center rounded-full px-2 shadow-[0_18px_40px_rgba(16,24,32,0.22)]">
+        <div className="glass-strong mx-auto grid h-14 max-w-[26rem] grid-cols-6 items-center rounded-full px-2 shadow-[0_18px_40px_rgba(16,24,32,0.22)]">
           {[
             { label: t("navm.home"), Icon: Home, r: { name: "home" } as Route, active: route.name === "home" },
             { label: t("navm.explore"), Icon: Search, r: { name: "explore" } as Route, active: route.name === "explore" },
             { label: t("navm.stories"), Icon: Play, r: { name: "stories" } as Route, active: route.name === "stories" || route.name === "story" },
             { label: t("navm.messages"), Icon: MessageCircle, r: { name: "chat" } as Route, active: route.name === "chat", badge: unreadM },
+            { label: "AI MATCH", img: cmsImage("img.kubi", kubi), r: { name: "aimatch" } as Route, active: route.name === "aimatch" },
             { label: user ? t("navm.panel") : t("navm.help"), Icon: user ? LayoutDashboard : HelpCircle, r: (user ? { name: "dashboard" } : { name: "help" }) as Route, active: route.name === "dashboard" || (!user && route.name === "help") },
-          ].map(({ label, Icon, r, active, badge }) => (
+          ].map(({ label, Icon, img, r, active, badge }) => (
             <button
               key={label}
               type="button"
@@ -1422,77 +1403,17 @@ export function App() {
               aria-label={label}
               className={`relative flex h-11 flex-col items-center justify-center gap-[3px] rounded-full px-0.5 transition active:scale-95 ${active ? "bg-[var(--navy)] text-white shadow-[0_8px_18px_rgba(16,24,32,0.3)]" : "text-[var(--faint)]"}`}
             >
-              <Icon size={19} aria-hidden="true" />
+              {img ? (
+                <img src={img} alt="" aria-hidden="true" draggable={false} className="h-6 w-6 rounded-full object-cover object-[50%_12%] ring-1 ring-white/70" />
+              ) : Icon ? (
+                <Icon size={19} aria-hidden="true" />
+              ) : null}
               <span className="max-w-full truncate whitespace-nowrap text-[10px] font-bold leading-none">{label}</span>
               {badge ? <span className="absolute right-[18%] top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--accent)] px-1 text-[9px] font-extrabold text-white">{badge}</span> : null}
             </button>
           ))}
         </div>
       </nav>
-
-      {/* KUBI AI MATCH dock (PHONES) — KUBI himself is the mobile AI
-          MATCH shortcut now: he floats just above the bottom nav,
-          perched on the seam between Mensajes and Ayuda (the 80% mark
-          of the five-column bar), close enough to tap in one motion
-          yet covering nothing — the bar below him stays fully usable
-          and the page content scrolls under a 56px medallion at the
-          very edge. He bobs on his perch and sways like he is waving,
-          and every few seconds a little speech bubble pops in —
-          "¿Te ayudo?" — then tucks away again, so he reads as present
-          and eager to help rather than as another menu item. The
-          bubble sits beside him, over the nav pill — never above him,
-          where it used to hang over the cards and cover their text on
-          Explorar (2026-12-09). The wrapper mirrors the nav's exact
-          geometry (same inset, safe-area offset and max width) so the
-          perch tracks the bar at every width, and it slides away WITH
-          the bar on the routes where the bar steps aside (detail
-          routes, account hub). Hidden outright on the AI MATCH hidden
-          routes (chat, checkout, admin…); on STORIES the compact dock
-          above takes over. Desktop never renders it — the glass pill
-          stays. And he only climbs onto the perch once the reader has
-          scrolled 160px (kubiDocked): at the very top of a page his
-          band is where first-screen calls to action live — the home
-          hero's "Offer my services" landed exactly under him — and
-          covering one of those would break the one rule of his
-          perch. */}
-      {!splash && route.name !== "stories" && !AI_MATCH_HIDDEN_ROUTES.includes(route.name) && (
-        <div
-          className={`pointer-events-none fixed inset-x-0 bottom-0 z-40 px-4 pb-safe-offset-4 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] lg:hidden ${navHidden || !kubiDocked ? "translate-y-[240%] opacity-0" : ""}`}
-          aria-hidden={navHidden || !kubiDocked}
-        >
-          <div className="relative mx-auto h-14 max-w-[26rem]">
-            <button
-              type="button"
-              onClick={() => go({ name: "aimatch" })}
-              aria-label={t("fab.openAimatch")}
-              tabIndex={navHidden || !kubiDocked ? -1 : 0}
-              className={`absolute bottom-full left-[80%] mb-2 -translate-x-1/2 transition active:scale-90 ${navHidden || !kubiDocked ? "pointer-events-none" : "pointer-events-auto"}`}
-            >
-              <span className="kubi-bob relative block">
-                {/* The "¿Te ayudo?" bubble rides BESIDE the medallion,
-                    at its height, floating over the glass nav pill —
-                    never above it: up there it hung over the cards and
-                    covered their text for ~2s out of every 8s while the
-                    reader scrolled Explorar. Over the pill it is a
-                    tooltip on chrome (pointer-events-none, so the nav
-                    stays fully tappable), and no card text ever passes
-                    under it. top-[15px] centers it on the 56px
-                    medallion; the bubble animation's own transform
-                    still applies (no translate class to fight it). */}
-                <span className="kubi-bubble glass-strong pointer-events-none absolute right-full top-[15px] z-10 mr-2 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-extrabold text-[var(--text)] opacity-0 shadow-[0_8px_20px_rgba(16,24,32,0.18)]" aria-hidden="true">
-                  {t("fab.kubiHelp")}
-                </span>
-                <span className="fab-pulse relative block h-14 w-14 overflow-hidden rounded-full border-2 border-white/80 shadow-[0_14px_30px_rgba(16,24,32,0.28)]">
-                  <img src={cmsImage("img.kubi", kubi)} alt="" className="kubi-sway h-full w-full object-cover object-[50%_12%]" draggable={false} />
-                </span>
-                <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--accent)] px-2 py-0.5 text-[9px] font-extrabold tracking-[0.08em] text-white shadow-[0_6px_14px_rgba(36,107,253,0.45)]" aria-hidden="true">
-                  AI MATCH
-                </span>
-              </span>
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

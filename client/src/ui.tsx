@@ -1,6 +1,6 @@
 // KYVA shared UI kit: brand mark, monogram avatars, badges, formatting.
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
 BookOpen, Briefcase, Calculator, Camera, Compass, Flower2, Hammer, HeartPulse,
 Home, MapPin, Megaphone, PartyPopper, PenTool, Scale, Sparkles, Truck, Code2, Star,
@@ -1315,12 +1315,25 @@ export function ProCard({
 }) {
   const name = profile.businessName || profile.ownerName;
   const live = availabilityInfo(profile.availabilityStatus);
-  // Visible fallback for the card cover: when the banner/category
-  // image fails to load (broken blob key, offline, bad route), the
-  // card must never render as an empty black rectangle — the
-  // monogram stands in on the brand gradient, with the chips intact.
+  // Visible fallback for the card cover: the photo zone must NEVER
+  // render as an empty black rectangle — not while the (lazy) image
+  // is still pending, and not if it fails (broken blob key, offline,
+  // bad route). Until the image has actually decoded, the full-zone
+  // monogram stands in on the brand gradient, with the chips intact;
+  // the photo fades in over it once loaded. (2026-12-09, ronda 2: on
+  // phones the zone read as a solid black rectangle while the lazy
+  // image was pending — the navy gradient alone, no monogram — and a
+  // lookup miss could even load the near-black hero image itself.)
   const [imgFailed, setImgFailed] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  // Cached images can already be complete before React attaches
+  // onLoad: pick that up from the element itself (stable ref, so it
+  // does not detach/re-attach on every render).
+  const coverRef = useCallback((el: HTMLImageElement | null) => {
+    if (el && el.complete && el.naturalWidth > 0) setImgLoaded(true);
+  }, []);
   const imgSrc = profile.bannerUrl || categoryImage(profile.category);
+  const showCover = imgLoaded && !imgFailed;
   return (
     <Tilt className="h-full" innerClassName="h-full rounded-[26px]">
     <button
@@ -1330,22 +1343,24 @@ export function ProCard({
       aria-label={`${t("common.viewProfileOf")} ${name}`}
     >
       <span
-        className="relative block aspect-[16/10] shrink-0 overflow-hidden bg-[linear-gradient(135deg,var(--navy),#1d4e79_60%,var(--accent))]"
+        className="relative block aspect-[16/10] shrink-0 overflow-hidden bg-[linear-gradient(135deg,#163b5c,#246bfd_55%,#5ea0ff)]"
         style={{ viewTransitionName: `kyva-pro-${profile.id}` } as CSSProperties}
       >
-        {!imgFailed ? (
-          <img
-            src={imgSrc}
-            alt={`${t("common.workScene")} ${profile.category}`}
-            className="h-full w-full object-cover transition duration-700 ease-out group-hover:scale-[1.06]"
-            loading="lazy"
-            onError={() => setImgFailed(true)}
-          />
-        ) : (
-          <span className="absolute inset-0 grid place-items-center" aria-hidden="true">
-            <Avatar name={name} size={72} />
-          </span>
-        )}
+        {/* Full-zone monogram: always mounted underneath, so the zone
+            is a branded tile from first paint — never bare gradient —
+            until the photo has decoded and fades in over it. */}
+        <span className="absolute inset-0 grid place-items-center" aria-hidden="true">
+          <Avatar name={name} size={72} />
+        </span>
+        <img
+          src={imgSrc}
+          alt={`${t("common.workScene")} ${profile.category}`}
+          className={`absolute inset-0 h-full w-full object-cover transition duration-700 ease-out group-hover:scale-[1.06] ${showCover ? "opacity-100" : "opacity-0"}`}
+          loading="lazy"
+          onLoad={() => setImgLoaded(true)}
+          onError={() => setImgFailed(true)}
+          ref={coverRef}
+        />
         <span className="absolute inset-0 bg-gradient-to-t from-[#101820]/45 via-transparent to-transparent" aria-hidden="true" />
         <span className="glass-chip absolute left-3 top-3 inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-extrabold">
           {profile.category}
