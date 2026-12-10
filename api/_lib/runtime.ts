@@ -432,6 +432,11 @@ function getDatabase(): Promise<{ client: Client; db: Db }> {
   return readyPromise;
 }
 
+/** Webhook endpoints (api/stripe-webhook.ts, api/paypal-webhook.ts)
+ *  share the same boot (migrations + seed) as the actions endpoint:
+ *  they reconcile provider events against the same database. */
+export { getDatabase as getWebhookDatabase };
+
 // ---------- blob storage (rows in the same persistent database) ----------
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -727,6 +732,7 @@ const PUBLIC_ACTIONS = new Set([
   "seedShowcaseProfiles",
   "getPushConfig",
   "mpStatus",
+  "paymentProviderStatus",
   "supportInfo",
   "getContactChallenge",
   "submitContactMessage",

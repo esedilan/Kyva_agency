@@ -7,6 +7,20 @@
 import { defineAction, definePrivilegedContracts, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, asc, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import * as schema from "./schema.js";
+import {
+  buildDestinationCharge,
+  canTransitionWithdrawal,
+  createDestinationPaymentIntent,
+  createExpressAccount,
+  createOnboardingLink,
+  createPayPalPayout,
+  createStripeRefund,
+  createStripeTransfer,
+  getPaymentConfig,
+  getStripeClient,
+  validateWithdrawalAmount,
+  type PaymentConfig,
+} from "./payment-providers.js";
 
 // The one host contract KYVA declares (reading the deployment's
 // Resend environment) is defined HERE, from the SDK itself — never
@@ -747,21 +761,24 @@ async function processExpiredSuspensions(db: Db, ctx: Ctx): Promise<number> {
 }
 
 // ---------- KYVA PAY provider (Stripe Connect) ----------
-// Chosen provider: Stripe Connect. The owner's Stripe account is connected
-// and ready, but live charging stays OFF until the owner expressly
-// activates it: the adapter runs in a clearly labeled test mode, payments
-// are recorded with the production split model (contracts: 5% KYVA
-// commission / 95% professional net; subscriptions: 100% KYVA) and no real
-// money moves and no real charges are made. When the owner activates live
-// mode, the same split maps to Connect destination charges
-// (application_fee_amount = commission, transfer to the professional's
-// connected account = net) and subscriptions land whole in the platform
-// account. KYVA never stores card or bank-account numbers.
+// FASE 3: la configuración ya NO es una constante hardcodeada: se lee
+// del entorno en cada arranque (STRIPE_SECRET_KEY,
+// STRIPE_PUBLISHABLE_KEY, STRIPE_WEBHOOK_SECRET, KYVA_PAY_MODE) con
+// default `test` (ver server/src/payment-providers.ts). Sin llaves de
+// PRUEBA configuradas, los cobros siguen siendo simulados y el ledger
+// es la única verdad; con llaves sk_test_/pk_test_ los cobros son
+// destination charges reales contra la API de pruebas de Stripe
+// (application_fee_amount = 5% de la base, transferencia al proveedor
+// conectado). El cobro REAL (live) exige KYVA_PAY_MODE=live + llaves
+// live + activación expresa del dueño: nunca se activa solo.
+function paymentProviderConfig(): PaymentConfig {
+  return getPaymentConfig();
+}
 const PAYMENT_PROVIDER = {
   name: "Stripe Connect",
-  accountConnected: true,
-  liveCharges: false,
-  mode: "test" as "test" | "live",
+  accountConnected: paymentProviderConfig().stripeConfigured,
+  liveCharges: paymentProviderConfig().liveCharges,
+  mode: paymentProviderConfig().mode,
   commissionRate: 0.05,
 };
 
@@ -884,6 +901,7 @@ async function settleContractPayment(
   payerId: number,
   method: PayMethod,
   ctx?: Ctx | null,
+  opts?: { stripePaymentIntentId?: string; stripeTransferId?: string },
 ): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutId: number; payoutReference: string; mode: "immediate" | "escrow"; discountApplied: number; ivaMxn: number; totalMxn: number; baseMxn: number }> {
   // THE settlement funnel: every contract charge (KYVA PAY card,
   // Mercado Pago confirmation, SPEI/OXXO admin approval, recurring
@@ -950,6 +968,7 @@ async function settleContractPayment(
       baseMxn: contract.amount,
       ivaMxn: iva.iva,
       referralDiscountMxn: discountApplied,
+      stripePaymentIntentId: opts?.stripePaymentIntentId ?? "",
     })
     .returning({ id: schema.payments.id });
   if (referralRow) {
@@ -969,6 +988,7 @@ async function settleContractPayment(
       ivaMxn: iva.iva,
       status: mode === "immediate" ? "guaranteed" : "held",
       reference: payoutReference,
+      stripeTransferId: opts?.stripeTransferId ?? "",
     })
     .returning({ id: schema.payouts.id });
   await db
@@ -3241,7 +3261,10 @@ async function logSecurityEvent(db: Db, email: string, kind: "login_fail" | "log
 // Records one abuse event for (actor, kind) and throws when the actor
 // exceeds `max` writes inside the trailing `windowMinutes`. Blocked
 // attempts are stored flagged so KYVA ADMIN shows real bot pressure.
-async function enforceRateLimit(db: Db, actorKey: string, kind: string, max: number, windowMinutes: number) {
+// D3: con `countBlocked: false` el intento bloqueado NO se registra:
+// un bloqueo no alarga la ventana ni encadena bloqueos (lo usan los
+// retiros, donde un doble-tap no debe bloquear al usuario una hora).
+async function enforceRateLimit(db: Db, actorKey: string, kind: string, max: number, windowMinutes: number, opts: { countBlocked?: boolean } = {}) {
   const since = new Date(Date.now() - windowMinutes * 60_000);
   const rows = await db
     .select()
@@ -3249,7 +3272,9 @@ async function enforceRateLimit(db: Db, actorKey: string, kind: string, max: num
     .where(and(eq(schema.abuseEvents.actorKey, actorKey), eq(schema.abuseEvents.kind, kind)));
   const recent = rows.filter((r) => r.createdAt >= since).length;
   const blocked = recent >= max;
-  await db.insert(schema.abuseEvents).values({ actorKey, kind, blocked });
+  if (!blocked || opts.countBlocked !== false) {
+    await db.insert(schema.abuseEvents).values({ actorKey, kind, blocked });
+  }
   if (blocked) {
     throw new Error("Demasiada actividad en poco tiempo. Por seguridad, espera unos minutos e inténtalo de nuevo.");
   }
@@ -9543,6 +9568,12 @@ export const Actions = {
       // settles when KYVA confirms the money really arrived.
       payerName: z.string().trim().max(120).default(""),
       transferKey: z.string().trim().max(60).default(""),
+      // FASE 3: el PaymentIntent de Stripe ya confirmado en el
+      // navegador con el Payment Element (pi_...). Cuando hay llave
+      // de pruebas, el servidor lo verifica en Stripe (estado,
+      // monto y contratación) antes de liquidar; sin llave, un
+      // pi_test_... simulado se acepta y se registra como tal.
+      paymentIntentId: z.string().trim().max(80).default(""),
       proofImage: z
         .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
         .optional(),
@@ -9602,7 +9633,29 @@ export const Actions = {
         ctx.invalidateQueries();
         return { paymentId: 0, reference, commission: 0, proNet: 0, payoutId: 0, payoutReference: "", mode: "verification", discountApplied: 0, pendingVerification: true, verificationId: v!.id, totalMxn: iva.total, baseMxn: c.amount, ivaMxn: iva.iva };
       }
-      const settled = await settleContractPayment(db, c, args.userId, args.method, ctx);
+      // FASE 3 / D2: con tarjeta y Stripe configurado, el cobro es
+      // obligatorio y se verifica en Stripe ANTES de liquidar: el
+      // PaymentIntent debe existir, estar `succeeded`, cobrar el
+      // total exacto (base + IVA) y pertenecer a esta contratación.
+      // Sin PaymentIntent no se liquida nada: un pago sin verificar
+      // no puede crear la liquidación del 95%. Un id inventado, de
+      // otra contratación o simulado (pi_test_...) tampoco liquida.
+      // Sin Stripe configurado sigue vigente el camino simulado.
+      if (args.method === "card") {
+        const cfg = paymentProviderConfig();
+        const stripe = await getStripeClient(cfg);
+        if (stripe) {
+          if (!args.paymentIntentId) throw new Error("Falta el cobro con tarjeta: completa el pago en Stripe y vuelve a intentarlo.");
+          if (args.paymentIntentId.startsWith("pi_test_")) throw new Error("El cobro con tarjeta no es un PaymentIntent real de Stripe: completa el pago y vuelve a intentarlo.");
+          const pi = await stripe.paymentIntents.retrieve(args.paymentIntentId);
+          if (pi.status !== "succeeded") throw new Error("El cobro con tarjeta aún no está confirmado en Stripe: completa el pago y vuelve a intentarlo.");
+          if (pi.amount !== Math.round(iva.total * 100)) throw new Error("El cobro de Stripe no coincide con el total de esta contratación.");
+          if (pi.metadata?.kyva_contract_id && pi.metadata.kyva_contract_id !== String(c.id)) throw new Error("El cobro de Stripe pertenece a otra contratación.");
+        }
+      }
+      const settled = await settleContractPayment(db, c, args.userId, args.method, ctx, {
+        stripePaymentIntentId: args.paymentIntentId,
+      });
       ctx.invalidateQueries();
       return { ...settled, pendingVerification: false, verificationId: 0 };
     },
@@ -10463,6 +10516,7 @@ export const Actions = {
       totalReceived: z.number(),
       totalGuaranteed: z.number(),
       guaranteedCount: z.number(),
+      claimableGuaranteed: z.number(),
       totalHeld: z.number(),
       heldCount: z.number(),
       totalGross: z.number(),
@@ -10477,7 +10531,23 @@ export const Actions = {
         hasAccount: z.boolean(),
         payoutsEnabled: z.boolean(),
         requested: z.boolean(),
+        paypalEmail: z.string(),
+        stripeAccountId: z.string(),
+        stripeConfigured: z.boolean(),
+        paypalConfigured: z.boolean(),
       }),
+      withdrawals: z.array(
+        z.object({
+          id: z.number(),
+          amountMxn: z.number(),
+          method: z.string(),
+          destination: z.string(),
+          status: z.string(),
+          reference: z.string(),
+          externalReference: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
       balance: z.number(),
       depositFeeRate: z.number(),
       deposits: z.array(
@@ -10566,6 +10636,7 @@ export const Actions = {
         totalReceived: totalNet,
         totalGuaranteed,
         guaranteedCount,
+        claimableGuaranteed: payoutRows.filter((po) => po.status === "guaranteed" && !po.claimedAt).reduce((a, po) => a + po.netMxn, 0),
         totalHeld,
         heldCount,
         totalGross,
@@ -10580,7 +10651,18 @@ export const Actions = {
           hasAccount: (prof?.stripeAccountId ?? "") !== "",
           payoutsEnabled: prof?.payoutsEnabled ?? false,
           requested: prof?.payoutRequestedAt != null,
+          paypalEmail: prof?.paypalEmail ?? "",
+          stripeAccountId: prof?.stripeAccountId ?? "",
+          stripeConfigured: paymentProviderConfig().stripeConfigured,
+          paypalConfigured: paymentProviderConfig().paypalConfigured,
         },
+        withdrawals: (
+          await db.select().from(schema.withdrawals).where(eq(schema.withdrawals.userId, args.userId)).orderBy(desc(schema.withdrawals.id))
+        ).map((w) => ({
+          id: w.id, amountMxn: w.amountMxn, method: w.method, destination: w.destination,
+          status: w.status, reference: w.reference, externalReference: w.externalReference,
+          createdAt: w.createdAt.toISOString(),
+        })),
         balance: me[0]?.walletBalanceMxn ?? 0,
         depositFeeRate: WALLET_DEPOSIT_FEE_RATE,
         deposits: depRows.map((d) => ({
@@ -10722,6 +10804,377 @@ export const Actions = {
       await notifyUser(ctx, db, args.userId, "payment", "Recibimos tu solicitud para conectar tus cobros con Stripe Connect. La cuenta de la plataforma ya está conectada; cuando se active el cobro real completarás tu registro seguro directamente en Stripe (KYVA nunca te pedirá tu tarjeta o cuenta bancaria por chat). Por ahora KYVA PAY sigue en modo de pruebas y no se mueve dinero real.", "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: "Recibimos tu solicitud para conectar tus cobros con Stripe Connect. La cuenta de la plataforma ya está conectada; cuando se active el cobro real completarás tu registro seguro directamente en Stripe (KYVA nunca te pedirá tu tarjeta o cuenta bancaria por chat). Por ahora KYVA PAY sigue en modo de pruebas y no se mueve dinero real." });
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // ---------- FASE 3: Stripe Connect real (test) + PayPal Sandbox + retiros ----------
+
+  paymentProviderStatus: defineAction({
+    description: "Public KYVA PAY provider status: test/live mode, whether Stripe test keys and PayPal sandbox credentials are configured, and the publishable key the browser needs for the Payment Element (publishable keys are safe to expose; secret keys never leave the server).",
+    request: z.object({}),
+    response: z.object({
+      mode: z.string(),
+      liveCharges: z.boolean(),
+      stripeConfigured: z.boolean(),
+      stripePublishableKey: z.string(),
+      paypalConfigured: z.boolean(),
+      paypalMode: z.string(),
+    }),
+    async handler() {
+      const cfg = paymentProviderConfig();
+      return {
+        mode: cfg.mode,
+        liveCharges: cfg.liveCharges,
+        stripeConfigured: cfg.stripeConfigured,
+        stripePublishableKey: cfg.stripeConfigured ? cfg.stripePublishableKey : "",
+        paypalConfigured: cfg.paypalConfigured,
+        paypalMode: cfg.paypalMode,
+      };
+    },
+  }),
+
+  createContractPaymentIntent: defineAction({
+    description: "Creates the Stripe destination-charge PaymentIntent for a contract checkout (total = base + 16% IVA; application_fee_amount = 5% of the base; transfer to the professional's connected Stripe account when they have one). Returns the clientSecret for the Payment Element — the card number is typed only in Stripe's element, never in KYVA's own inputs. Without Stripe test keys it returns a simulated intent (pi_test_...) and the checkout falls back to the recorded test payment.",
+    request: z.object({
+      contractId: z.number().int().positive(),
+      userId: z.number().int().positive(),
+    }),
+    response: z.object({
+      paymentIntentId: z.string(),
+      clientSecret: z.string(),
+      publishableKey: z.string(),
+      simulated: z.boolean(),
+      totalMxn: z.number(),
+      baseMxn: z.number(),
+      ivaMxn: z.number(),
+      commissionMxn: z.number(),
+      proNetMxn: z.number(),
+      destinationAccount: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "stripe_intent", 10, 60);
+      const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, args.contractId)).limit(1))[0];
+      if (!c || c.clientId !== args.userId) throw new Error("Contratación no encontrada.");
+      if (c.billingType === "hourly") throw new Error("Este contrato es POR HORA: se paga semana a semana, solo por el registro semanal que apruebes.");
+      if (c.status !== "pending_payment") throw new Error("Esta contratación ya no está pendiente de pago.");
+      const existing = await db.select().from(schema.payments).where(and(eq(schema.payments.contractId, c.id), eq(schema.payments.status, "confirmed_test"))).limit(1);
+      if (existing.length > 0) throw new Error("Este pago ya fue registrado (protección contra pagos duplicados).");
+      const iva = addIva(c.amount);
+      const { commission, proNet } = splitServicePayment(c.amount);
+      const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, c.professionalId)).limit(1))[0];
+      const cfg = paymentProviderConfig();
+      const stripe = await getStripeClient(cfg);
+      const charge = buildDestinationCharge({
+        totalMxn: iva.total,
+        baseMxn: c.amount,
+        stripeAccountId: prof?.stripeAccountId || undefined,
+        contractId: c.id,
+        clientId: args.userId,
+        professionalId: c.professionalId,
+        reference: ref("KYVA-PAY"),
+      });
+      const pi = await createDestinationPaymentIntent(stripe, charge);
+      ctx.invalidateQueries();
+      return {
+        paymentIntentId: pi.paymentIntentId,
+        clientSecret: pi.clientSecret ?? "",
+        publishableKey: cfg.stripeConfigured ? cfg.stripePublishableKey : "",
+        simulated: pi.simulated,
+        totalMxn: iva.total,
+        baseMxn: c.amount,
+        ivaMxn: iva.iva,
+        commissionMxn: commission,
+        proNetMxn: proNet,
+        destinationAccount: prof?.stripeAccountId ?? "",
+      };
+    },
+  }),
+
+  createStripeOnboardingLink: defineAction({
+    description: "Starts real Stripe Express onboarding for a professional: creates their Express account (or reuses the stored one) and returns the Stripe-hosted onboarding URL, where they enter their bank details. KYVA never sees those details. Without Stripe test keys it records the request only (same as requestStripeOnboarding) and returns no URL.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      refreshUrl: z.string().trim().max(500).default(""),
+      returnUrl: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ url: z.string(), accountId: z.string(), simulated: z.boolean(), requested: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      const profRows = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1);
+      const prof = profRows[0];
+      if (!prof) throw new Error("Primero crea tu perfil profesional.");
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      const cfg = paymentProviderConfig();
+      const stripe = await getStripeClient(cfg);
+      if (!stripe) {
+        if (!prof.payoutRequestedAt) {
+          await db.update(schema.profiles).set({ payoutRequestedAt: new Date() }).where(eq(schema.profiles.id, prof.id));
+        }
+        ctx.invalidateQueries();
+        return { url: "", accountId: prof.stripeAccountId ?? "", simulated: true, requested: true };
+      }
+      let accountId = prof.stripeAccountId ?? "";
+      if (!accountId) {
+        const acct = await createExpressAccount(stripe, { email: me?.email ?? "" });
+        accountId = acct.accountId;
+        await db.update(schema.profiles).set({ stripeAccountId: accountId, payoutRequestedAt: new Date() }).where(eq(schema.profiles.id, prof.id));
+      }
+      const origin = "https://kyvaagency-eight.vercel.app";
+      const link = await createOnboardingLink(stripe, {
+        accountId,
+        refreshUrl: args.refreshUrl || `${origin}/wallet`,
+        returnUrl: args.returnUrl || `${origin}/wallet`,
+      });
+      ctx.invalidateQueries();
+      return { url: link.url, accountId, simulated: link.simulated, requested: true };
+    },
+  }),
+
+  savePaypalEmail: defineAction({
+    description: "Saves the professional's PayPal email for Payouts withdrawals (sandbox). Only the email is stored — never PayPal credentials. The email must belong to a PayPal account that can receive MXN payouts.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      paypalEmail: z.string().trim().max(160).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "Escribe un correo electrónico válido."),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      const profRows = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1);
+      if (!profRows[0]) throw new Error("Primero crea tu perfil profesional.");
+      await db.update(schema.profiles).set({ paypalEmail: args.paypalEmail.toLowerCase() }).where(eq(schema.profiles.id, profRows[0].id));
+      await notifyUser(ctx, db, args.userId, "payment", `Guardamos tu correo de PayPal (${args.paypalEmail}) para tus retiros por PayPal (sandbox). KYVA nunca te pedirá tu contraseña de PayPal: los retiros llegan a ese correo y los confirmas en tu cuenta de PayPal.`, "wallet", { kind: "payment", subject: "KYVA PAY: tu correo de PayPal", bodyText: `Guardamos tu correo de PayPal (${args.paypalEmail}) para tus retiros por PayPal (sandbox).` });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  requestWithdrawal: defineAction({
+    description: "Requests a wallet-to-bank withdrawal (base amount, no IVA on the withdrawal itself): Stripe Connect transfer to the professional's connected account, or a PayPal Payout to their saved PayPal email. Requires verified legal identity. The money stays in the wallet while the request is pending; Admin debits it only on approval, and re-credits it in full if the external transfer fails. Idempotent by idempotencyKey: a retry returns the original request.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      amountMxn: z.number().int(),
+      method: z.enum(["stripe", "paypal"]),
+      idempotencyKey: z.string().trim().min(8).max(120),
+    }),
+    response: z.object({ withdrawalId: z.number(), reference: z.string(), status: z.string(), amountMxn: z.number(), method: z.string(), destination: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await requireVerifiedIdentity(db, args.userId);
+      const dup = (await db.select().from(schema.withdrawals).where(eq(schema.withdrawals.idempotencyKey, args.idempotencyKey)).limit(1))[0];
+      if (dup) {
+        if (dup.userId !== args.userId) throw new Error("Esa solicitud ya existe para otra cuenta.");
+        return { withdrawalId: dup.id, reference: dup.reference, status: dup.status, amountMxn: dup.amountMxn, method: dup.method, destination: dup.destination };
+      }
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      const balance = me?.walletBalanceMxn ?? 0;
+      const problem = validateWithdrawalAmount(args.amountMxn, balance);
+      if (problem) throw new Error(problem);
+      const prof = (await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1))[0];
+      let destination = "";
+      if (args.method === "stripe") {
+        destination = prof?.stripeAccountId ?? "";
+        if (!destination) throw new Error("Primero vincula tu cuenta de Stripe Connect desde KYVA WALLET: sin cuenta conectada no hay a dónde enviar el retiro.");
+        if (!prof?.payoutsEnabled) throw new Error("Tu cuenta de Stripe Connect aún no tiene los cobros activados: completa el registro en Stripe y espera la confirmación antes de pedir el retiro.");
+      } else {
+        destination = prof?.paypalEmail ?? "";
+        if (!destination) throw new Error("Primero guarda tu correo de PayPal en KYVA WALLET: sin correo no hay a dónde enviar el retiro.");
+      }
+      // D3: el rate-limit solo cuenta intentos VÁLIDOS que llegan a
+      // crear la solicitud. Los reintentos idempotentes (devueltos
+      // arriba), los rechazos por validación o por destino y los
+      // intentos bloqueados no cuentan ni alargan la ventana: un
+      // doble-tap o un dato mal escrito no bloquea al usuario una hora.
+      await enforceRateLimit(db, `user:${args.userId}`, "withdrawal_request", 5, 60, { countBlocked: false });
+      const reference = ref("KYVA-RET");
+      const [w] = await db
+        .insert(schema.withdrawals)
+        .values({ userId: args.userId, amountMxn: args.amountMxn, method: args.method, destination, status: "requested", reference, idempotencyKey: args.idempotencyKey })
+        .returning({ id: schema.withdrawals.id });
+      await notifyUser(ctx, db, args.userId, "payment", `Recibimos tu solicitud de retiro de ${moneyFmt(args.amountMxn)} por ${args.method === "stripe" ? "Stripe Connect (a tu cuenta bancaria vinculada)" : `PayPal (a ${destination})`}. Folio ${reference}. Tu dinero sigue en tu wallet mientras KYVA ADMIN lo revisa; te avisaremos cuando se apruebe y se envíe.`, "wallet", { kind: "payment", subject: "KYVA PAY: solicitud de retiro", bodyText: `Recibimos tu solicitud de retiro de ${moneyFmt(args.amountMxn)}. Folio ${reference}.` });
+      const admins = await db.select().from(schema.users).where(eq(schema.users.accountType, "admin"));
+      for (const a of admins) {
+        await notify(db, a.id, "payment", `Retiro por revisar: ${moneyFmt(args.amountMxn)} por ${args.method} (folio ${reference}). Revísalo en KYVA ADMIN → Retiros.`, "admin");
+      }
+      ctx.invalidateQueries();
+      return { withdrawalId: w!.id, reference, status: "requested", amountMxn: args.amountMxn, method: args.method, destination };
+    },
+  }),
+
+  listMyWithdrawals: defineAction({
+    description: "Lists the user's own wallet withdrawals with folio, method, destination, status and external reference, newest first.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({
+      withdrawals: z.array(z.object({
+        id: z.number(), amountMxn: z.number(), method: z.string(), destination: z.string(),
+        status: z.string(), reference: z.string(), externalReference: z.string(),
+        failureReason: z.string(), reviewNote: z.string(), createdAt: z.string(), paidAt: z.string(),
+      })),
+      balance: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.withdrawals).where(eq(schema.withdrawals.userId, args.userId)).orderBy(desc(schema.withdrawals.id));
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+      return {
+        withdrawals: rows.map((w) => ({
+          id: w.id, amountMxn: w.amountMxn, method: w.method, destination: w.destination,
+          status: w.status, reference: w.reference, externalReference: w.externalReference,
+          failureReason: w.failureReason, reviewNote: w.reviewNote,
+          createdAt: w.createdAt.toISOString(), paidAt: w.paidAt ? w.paidAt.toISOString() : "",
+        })),
+        balance: me?.walletBalanceMxn ?? 0,
+      };
+    },
+  }),
+
+  claimPayoutsToWallet: defineAction({
+    description: "Moves the professional's GUARANTEED, unclaimed settlements (95% net, base without VAT) into their KYVA WALLET balance, so they can then withdraw them to their bank. Each settlement is claimed exactly once (claimed_at is set); held escrow settlements cannot be claimed until released, and reversed ones never.",
+    request: z.object({ userId: z.number().int().positive() }),
+    response: z.object({ claimedCount: z.number(), claimedMxn: z.number(), balance: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "claim_payouts", 5, 60);
+      const claimable = await db
+        .select()
+        .from(schema.payouts)
+        .where(and(eq(schema.payouts.professionalId, args.userId), eq(schema.payouts.status, "guaranteed"), isNull(schema.payouts.claimedAt)));
+      if (claimable.length === 0) {
+        const me = (await db.select().from(schema.users).where(eq(schema.users.id, args.userId)).limit(1))[0];
+        return { claimedCount: 0, claimedMxn: 0, balance: me?.walletBalanceMxn ?? 0 };
+      }
+      const total = claimable.reduce((a, p) => a + p.netMxn, 0);
+      const now = new Date();
+      for (const p of claimable) {
+        await db.update(schema.payouts).set({ claimedAt: now, updatedAt: now }).where(eq(schema.payouts.id, p.id));
+      }
+      const balance = await creditWallet(db, args.userId, total);
+      await notifyUser(ctx, db, args.userId, "payment", `Pasaste ${moneyFmt(total)} de liquidaciones garantizadas a tu KYVA WALLET (${claimable.length} ${claimable.length === 1 ? "liquidación" : "liquidaciones"}). Ya puedes retirarlas a tu banco desde Retirar dinero a mi banco.`, "wallet", { kind: "payment", subject: "KYVA PAY: liquidaciones en tu wallet", bodyText: `Pasaste ${moneyFmt(total)} de liquidaciones garantizadas a tu KYVA WALLET.` });
+      ctx.invalidateQueries();
+      return { claimedCount: claimable.length, claimedMxn: total, balance };
+    },
+  }),
+
+  adminListWithdrawals: defineAction({
+    description: "KYVA ADMIN queue of wallet withdrawals (all users, newest first) with the requester's name and balance, for approval or rejection.",
+    request: z.object({ adminId: z.number().int().positive() }),
+    response: z.object({
+      withdrawals: z.array(z.object({
+        id: z.number(), userId: z.number(), userName: z.string(), amountMxn: z.number(),
+        method: z.string(), destination: z.string(), status: z.string(), reference: z.string(),
+        externalReference: z.string(), failureReason: z.string(), reviewNote: z.string(),
+        createdAt: z.string(), paidAt: z.string(), balance: z.number(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = (await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1))[0];
+      if (!admin || admin.accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const rows = await db.select().from(schema.withdrawals).orderBy(desc(schema.withdrawals.id));
+      const users = await db.select().from(schema.users);
+      return {
+        withdrawals: rows.map((w) => {
+          const u = users.find((x) => x.id === w.userId);
+          return {
+            id: w.id, userId: w.userId, userName: u?.name ?? "", amountMxn: w.amountMxn,
+            method: w.method, destination: w.destination, status: w.status, reference: w.reference,
+            externalReference: w.externalReference, failureReason: w.failureReason, reviewNote: w.reviewNote,
+            createdAt: w.createdAt.toISOString(), paidAt: w.paidAt ? w.paidAt.toISOString() : "",
+            balance: u?.walletBalanceMxn ?? 0,
+          };
+        }),
+      };
+    },
+  }),
+
+  adminReviewWithdrawal: defineAction({
+    description: "KYVA ADMIN approves or rejects a wallet withdrawal. Approval debits the wallet (base amount, no IVA) and executes the external transfer — Stripe Connect transfer to the connected account, or PayPal Payout to the saved email. If the external transfer fails, the wallet is re-credited in full and the withdrawal is marked failed with the reason. Rejection leaves the money in the wallet. Every decision is written to the audit log.",
+    request: z.object({
+      adminId: z.number().int().positive(),
+      withdrawalId: z.number().int().positive(),
+      decision: z.enum(["approved", "rejected"]),
+      note: z.string().trim().max(600).default(""),
+    }),
+    response: z.object({ withdrawalId: z.number(), status: z.string(), externalReference: z.string(), balance: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = (await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1))[0];
+      if (!admin || admin.accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
+      const w = (await db.select().from(schema.withdrawals).where(eq(schema.withdrawals.id, args.withdrawalId)).limit(1))[0];
+      if (!w) throw new Error("Retiro no encontrado.");
+      if (args.decision === "rejected") {
+        if (!canTransitionWithdrawal(w.status as "requested", "rejected")) throw new Error(`Este retiro ya está en estado ${w.status}: no se puede rechazar.`);
+        await db.update(schema.withdrawals).set({ status: "rejected", reviewNote: args.note, reviewedBy: admin.id, reviewedAt: new Date(), updatedAt: new Date() }).where(eq(schema.withdrawals.id, w.id));
+        await notifyUser(ctx, db, w.userId, "payment", `KYVA revisó tu solicitud de retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) y no procedió${args.note ? `: ${args.note}` : ""}. Tu dinero sigue en tu KYVA WALLET y puedes pedir el retiro de nuevo.`, "wallet", { kind: "payment", subject: "KYVA PAY: tu retiro", bodyText: `Tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) no procedió.` });
+        await logAdminAction(db, { actorId: admin.id, actorName: admin.name, actorRole: "admin", action: "withdrawal_rejected", targetType: "withdrawal", targetId: w.id, targetName: w.reference, detail: args.note });
+        const me = (await db.select().from(schema.users).where(eq(schema.users.id, w.userId)).limit(1))[0];
+        ctx.invalidateQueries();
+        return { withdrawalId: w.id, status: "rejected", externalReference: "", balance: me?.walletBalanceMxn ?? 0 };
+      }
+      // Approval: only a `requested` withdrawal can move. The wallet
+      // is debited FIRST (so the money cannot be withdrawn twice),
+      // then the external transfer runs; on failure the debit is
+      // reversed in full — a failed withdrawal never loses money.
+      if (!canTransitionWithdrawal(w.status as "requested", "approved")) throw new Error(`Este retiro ya está en estado ${w.status}: no se puede aprobar.`);
+      const me = (await db.select().from(schema.users).where(eq(schema.users.id, w.userId)).limit(1))[0];
+      const balance = me?.walletBalanceMxn ?? 0;
+      if (w.amountMxn > balance) throw new Error(`Saldo insuficiente para aprobar este retiro: la wallet tiene ${moneyFmt(balance)} y el retiro pide ${moneyFmt(w.amountMxn)}.`);
+      await db.update(schema.withdrawals).set({ status: "approved", reviewNote: args.note, reviewedBy: admin.id, reviewedAt: new Date(), updatedAt: new Date() }).where(eq(schema.withdrawals.id, w.id));
+      const newBalance = await creditWallet(db, w.userId, -w.amountMxn);
+      const cfg = paymentProviderConfig();
+      try {
+        let externalReference = "";
+        if (w.method === "stripe") {
+          const stripe = await getStripeClient(cfg);
+          const tr = await createStripeTransfer(stripe, {
+            amountMxn: w.amountMxn,
+            destination: w.destination,
+            description: `KYVA retiro ${w.reference}`,
+            reference: w.reference,
+          });
+          externalReference = tr.transferId;
+        } else {
+          const payout = await createPayPalPayout(fetch, cfg, {
+            recipientEmail: w.destination,
+            amountMxn: w.amountMxn,
+            batchId: w.reference,
+            note: `KYVA retiro ${w.reference}`,
+          });
+          externalReference = payout.paypalBatchId;
+        }
+        await db.update(schema.withdrawals).set({ status: "processing", externalReference, updatedAt: new Date() }).where(eq(schema.withdrawals.id, w.id));
+        // Auditoría: marca las liquidaciones ya reclamadas a la wallet
+        // que cubren este retiro (FIFO), para trazar qué liquidación
+        // terminó en qué transferencia externa.
+        const claimed = await db
+          .select()
+          .from(schema.payouts)
+          .where(and(eq(schema.payouts.professionalId, w.userId), eq(schema.payouts.status, "guaranteed"), isNull(schema.payouts.withdrawalId)))
+          .orderBy(asc(schema.payouts.id));
+        let covered = 0;
+        for (const p of claimed) {
+          if (covered >= w.amountMxn) break;
+          covered += p.netMxn;
+          await db.update(schema.payouts).set({ withdrawalId: w.id, updatedAt: new Date() }).where(eq(schema.payouts.id, p.id));
+        }
+        await notifyUser(ctx, db, w.userId, "payment", `KYVA aprobó tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) y ya se envió por ${w.method === "stripe" ? "Stripe Connect a tu cuenta bancaria" : `PayPal a ${w.destination}`}. Referencia externa ${externalReference}. En modo de pruebas el envío es de prueba: el dinero real llega solo con el cobro en vivo.`, "wallet", { kind: "payment", subject: "KYVA PAY: tu retiro fue aprobado", bodyText: `Tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) fue aprobado y enviado. Referencia externa ${externalReference}.` });
+        await logAdminAction(db, { actorId: admin.id, actorName: admin.name, actorRole: "admin", action: "withdrawal_approved", targetType: "withdrawal", targetId: w.id, targetName: w.reference, detail: `Retiro de ${moneyFmt(w.amountMxn)} por ${w.method} enviado. Referencia externa ${externalReference}.` });
+        ctx.invalidateQueries();
+        return { withdrawalId: w.id, status: "processing", externalReference, balance: newBalance };
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        await creditWallet(db, w.userId, w.amountMxn);
+        await db.update(schema.withdrawals).set({ status: "failed", failureReason: reason.slice(0, 500), updatedAt: new Date() }).where(eq(schema.withdrawals.id, w.id));
+        await notifyUser(ctx, db, w.userId, "payment", `Tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) no pudo enviarse: ${reason} Tu dinero quedó de nuevo en tu KYVA WALLET, completo. Puedes pedir el retiro de nuevo.`, "wallet", { kind: "payment", subject: "KYVA PAY: tu retiro no pudo enviarse", bodyText: `Tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) falló y tu dinero fue re-acreditado completo.` });
+        await logAdminAction(db, { actorId: admin.id, actorName: admin.name, actorRole: "admin", action: "withdrawal_failed", targetType: "withdrawal", targetId: w.id, targetName: w.reference, detail: `La transferencia externa falló (${reason}); el monto fue re-acreditado a la wallet.` });
+        ctx.invalidateQueries();
+        throw new Error(`La transferencia externa falló y el dinero fue re-acreditado a la wallet: ${reason}`);
+      }
     },
   }),
 
@@ -14821,6 +15274,26 @@ export const Actions = {
       // it on a refund.
       const refundable = refundableAmount(pay);
       const discount = pay.referralDiscountMxn ?? 0;
+      // FASE 3: si el pago se cobró con un PaymentIntent real de
+      // Stripe, el reembolso se ejecuta PRIMERO en Stripe (el dinero
+      // vuelve a la tarjeta del cliente) y solo si Stripe lo acepta
+      // se revierte el ledger. Si Stripe lo rechaza, el reembolso
+      // entero se aborta y el súper admin puede reintentarlo. Los
+      // pagos simulados (pi_test_... o sin PaymentIntent) no tienen
+      // nada que devolver en Stripe: se revierte solo el ledger.
+      let stripeRefundId = "";
+      if (pay.stripePaymentIntentId && !pay.stripePaymentIntentId.startsWith("pi_test_")) {
+        const cfg = paymentProviderConfig();
+        const stripe = await getStripeClient(cfg);
+        if (stripe) {
+          try {
+            const r = await createStripeRefund(stripe, { paymentIntentId: pay.stripePaymentIntentId, amountMxn: refundable });
+            stripeRefundId = r.refundId;
+          } catch (err) {
+            throw new Error(`Stripe rechazó el reembolso y el ledger no se tocó: ${err instanceof Error ? err.message : String(err)} Revisa el cobro en el Dashboard de Stripe e inténtalo de nuevo.`);
+          }
+        }
+      }
       // One atomic write: the payment flips to refunded and the contract
       // to refunded. Every reader (admin revenue, wallets, histories)
       // totals only confirmed payments, so the reversal is reflected
@@ -14858,7 +15331,7 @@ export const Actions = {
         targetType: "contract",
         targetId: c.id,
         targetName: c.title,
-        detail: `Reembolso de ${money(refundable)} ejecutado (cargo ${money(pay.amount)}${discount > 0 ? `, descuento de referido ${money(discount)}` : ""}): comisión ${money(eff.commission)} y neto ${money(eff.proNet)} revertidos. Motivo: ${args.note}`,
+        detail: `Reembolso de ${money(refundable)} ejecutado (cargo ${money(pay.amount)}${discount > 0 ? `, descuento de referido ${money(discount)}` : ""}): comisión ${money(eff.commission)} y neto ${money(eff.proNet)} revertidos.${stripeRefundId ? ` Reembolso de Stripe ${stripeRefundId}.` : ""} Motivo: ${args.note}`,
       });
       ctx.invalidateQueries();
       return { ok: true as const, decision: "approved" as const, refundedAmount: refundable, commissionReversed: eff.commission, proNetReversed: eff.proNet };

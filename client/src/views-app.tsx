@@ -10,6 +10,7 @@ GraduationCap, HandHeart, Heart, ImagePlus, KeyRound, Landmark, Lock, Mail, MapP
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
+import type { Stripe, StripeElements, StripePaymentElement as StripeElement } from "@stripe/stripe-js";
 import type { Shell } from "./types";
 import {
 Avatar, AttachmentPicker, Chip, EmptyState, FIELDS, LevelBadge, PasswordChecklist, PasswordField, PlanFlowStepper, CopyButton, RatingSummary, ShareButtons, Stars, VerifiedBadges,
@@ -4928,9 +4929,47 @@ export function WalletView({ shell }: { shell: Shell }) {
   const wallet = useQuery({ queryKey: ["wallet", userId], queryFn: () => api.wallet({ userId }) });
   const [notice, setNotice] = useState("");
   const requestPayout = useMutation({
-    mutationFn: async () => await api.requestStripeOnboarding({ userId }),
-    onSuccess: () => { setNotice("Solicitud registrada. Te avisaremos cuando puedas completar tu registro seguro en Stripe."); qc.invalidateQueries({ queryKey: ["wallet", userId] }); },
+    mutationFn: async () => await api.createStripeOnboardingLink({ userId }),
+    onSuccess: (r) => {
+      if (r.url) {
+        setNotice(t("payouts.onboardingTestNote"));
+        window.open(r.url, "_blank", "noopener,noreferrer");
+      } else {
+        setNotice(t("payouts.stripeNotConfigured"));
+      }
+      qc.invalidateQueries({ queryKey: ["wallet", userId] });
+    },
     onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo registrar la solicitud."),
+  });
+  // FASE 3: retiros wallet -> banco + correo de PayPal.
+  const [wdAmount, setWdAmount] = useState("");
+  const [wdMethod, setWdMethod] = useState<"stripe" | "paypal">("stripe");
+  const [wdNotice, setWdNotice] = useState("");
+  const [wdKey, setWdKey] = useState(() => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `kyva-ret-${Date.now()}`));
+  const [paypalEmail, setPaypalEmail] = useState("");
+  const [paypalNotice, setPaypalNotice] = useState("");
+  const requestWithdrawal = useMutation({
+    mutationFn: async () => await api.requestWithdrawal({ userId, amountMxn: Number(wdAmount || 0), method: wdMethod, idempotencyKey: wdKey }),
+    onSuccess: (r) => {
+      setWdNotice(`Solicitud de retiro registrada: ${money(r.amountMxn)} por ${r.method === "stripe" ? "Stripe Connect" : "PayPal"}. Folio ${r.reference}. Tu dinero sigue en tu wallet mientras KYVA ADMIN lo revisa.`);
+      setWdAmount("");
+      setWdKey(typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `kyva-ret-${Date.now()}`);
+      qc.invalidateQueries({ queryKey: ["wallet", userId] });
+    },
+    onError: (e) => setWdNotice(e instanceof Error ? e.message : "No se pudo pedir el retiro."),
+  });
+  const claimPayouts = useMutation({
+    mutationFn: async () => await api.claimPayoutsToWallet({ userId }),
+    onSuccess: (r) => {
+      setWdNotice(r.claimedCount > 0 ? `Pasaste ${money(r.claimedMxn)} de liquidaciones garantizadas a tu wallet. Ya puedes retirarlas a tu banco.` : "No tienes liquidaciones garantizadas por reclamar.");
+      qc.invalidateQueries({ queryKey: ["wallet", userId] });
+    },
+    onError: (e) => setWdNotice(e instanceof Error ? e.message : "No se pudieron pasar las liquidaciones a tu wallet."),
+  });
+  const savePaypal = useMutation({
+    mutationFn: async () => await api.savePaypalEmail({ userId, paypalEmail: paypalEmail.trim() }),
+    onSuccess: () => { setPaypalNotice("Correo de PayPal guardado: tus retiros por PayPal llegarán a ese correo."); qc.invalidateQueries({ queryKey: ["wallet", userId] }); },
+    onError: (e) => setPaypalNotice(e instanceof Error ? e.message : "No se pudo guardar el correo."),
   });
   const [depAmount, setDepAmount] = useState("");
   const [depMethod, setDepMethod] = useState<"card" | "spei" | "mercadopago" | "oxxo">("card");
@@ -5035,12 +5074,77 @@ export function WalletView({ shell }: { shell: Shell }) {
         <p className="mt-3 text-xs leading-relaxed text-[var(--faint)]">
           Tu dinero se liquida a tu propia cuenta mediante Stripe Connect. El registro y tus datos bancarios se capturan siempre en páginas seguras de Stripe: KYVA nunca te pedirá tu tarjeta o tu cuenta bancaria por chat o correo.
         </p>
-        {!payout?.payoutsEnabled && !payout?.requested && (
+        {!payout?.payoutsEnabled && (
           <button type="button" disabled={requestPayout.isPending} onClick={() => requestPayout.mutate()} className="mt-3 rounded-xl bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
-            Solicitar conexión de cobros
+            {payout?.requested ? t("payouts.onboardingOpen") : "Solicitar conexión de cobros"}
           </button>
         )}
         {notice && <p className="mt-3 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      </section>
+
+      <section aria-labelledby="wallet-withdraw-h" className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h2 id="wallet-withdraw-h" className="text-base font-extrabold text-[var(--text)]">{t("withdrawals.title")}</h2>
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">{t("withdrawals.body")}</p>
+        {(wallet.data?.claimableGuaranteed ?? 0) > 0 && (
+          <p className="mt-3 flex flex-wrap items-center gap-3 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[#14704f]">
+            <span>{t("withdrawals.claimBannerPrefix")} {money(wallet.data?.claimableGuaranteed ?? 0)} {t("withdrawals.claimBannerSuffix")}</span>
+            <button type="button" disabled={claimPayouts.isPending} onClick={() => claimPayouts.mutate()} className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-xs font-extrabold text-white disabled:opacity-50">
+              {claimPayouts.isPending ? t("withdrawals.claiming") : t("withdrawals.claim")}
+            </button>
+          </p>
+        )}
+        <div className="mt-4 grid gap-3 sm:grid-cols-[1fr_auto]">
+          <div>
+            <label htmlFor="paypal-email" className={labelCls}>{t("withdrawals.paypalEmail")}</label>
+            <input id="paypal-email" type="email" value={paypalEmail} onChange={(e) => setPaypalEmail(e.target.value)} placeholder={payout?.paypalEmail || "tu-correo@paypal.com"} className={inputCls} autoComplete="email" />
+            <p className="mt-1 text-xs leading-relaxed text-[var(--faint)]">{t("withdrawals.paypalEmailHelp")}{payout?.paypalEmail ? ` ${t("withdrawals.saved")} ${payout.paypalEmail}.` : ""}</p>
+          </div>
+          <div className="flex items-end">
+            <button type="button" disabled={savePaypal.isPending || paypalEmail.trim().length < 5} onClick={() => savePaypal.mutate()} className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-2.5 text-sm font-bold text-[var(--text)] disabled:opacity-50">{t("withdrawals.paypalSave")}</button>
+          </div>
+        </div>
+        {paypalNotice && <p className="mt-2 text-sm font-semibold text-[var(--accent-strong)]" role="status">{paypalNotice}</p>}
+        <form
+          className="mt-4 grid gap-3 sm:grid-cols-[1fr_190px_auto]"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setWdNotice("");
+            const amount = Number(wdAmount || 0);
+            if (amount < 100) { setWdNotice(t("withdrawals.minAmount")); return; }
+            if (amount > (wallet.data?.balance ?? 0)) { setWdNotice(`${t("withdrawals.insufficientPrefix")} ${money(wallet.data?.balance ?? 0)}.`); return; }
+            if (wdMethod === "stripe" && !payout?.hasAccount) { setWdNotice(t("withdrawals.stripeNeeded")); return; }
+            if (wdMethod === "paypal" && !payout?.paypalEmail && paypalEmail.trim().length < 5) { setWdNotice(t("withdrawals.paypalNeeded")); return; }
+            requestWithdrawal.mutate();
+          }}
+        >
+          <div>
+            <label htmlFor="wd-amount" className={labelCls}>{t("withdrawals.amount")}</label>
+            <input id="wd-amount" type="number" inputMode="numeric" min={100} value={wdAmount} onChange={(e) => setWdAmount(e.target.value)} placeholder="Ej. 1000" className={inputCls} />
+          </div>
+          <div>
+            <label htmlFor="wd-method" className={labelCls}>{t("withdrawals.method")}</label>
+            <select id="wd-method" value={wdMethod} onChange={(e) => setWdMethod(e.target.value as "stripe" | "paypal")} className={inputCls}>
+              <option value="stripe">{t("withdrawals.stripe")}</option>
+              <option value="paypal">{t("withdrawals.paypal")}</option>
+            </select>
+          </div>
+          <div className="flex items-end">
+            <button type="submit" disabled={requestWithdrawal.isPending || Number(wdAmount || 0) < 100} className="rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-bold text-white disabled:opacity-40">{requestWithdrawal.isPending ? "Enviando…" : t("withdrawals.request")}</button>
+          </div>
+        </form>
+        {wdNotice && <p className="mt-2 text-sm font-semibold text-[var(--accent-strong)]" role="status">{wdNotice}</p>}
+        <h3 className="mt-5 text-sm font-extrabold text-[var(--text)]">{t("withdrawals.historyTitle")}</h3>
+        {(wallet.data?.withdrawals ?? []).length === 0 && <p className="mt-1 text-sm text-[var(--dim)]">{t("withdrawals.empty")}</p>}
+        <ul className="mt-2 space-y-2">
+          {(wallet.data?.withdrawals ?? []).map((w) => (
+            <li key={w.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 text-sm">
+              <span className="text-[var(--dim)]"><span className="font-bold text-[var(--text)]">{money(w.amountMxn)}</span> · {w.method === "stripe" ? "Stripe Connect" : "PayPal"} · Folio {w.reference}{w.externalReference ? ` · Ref. externa ${w.externalReference}` : ""}</span>
+              <Chip tone={w.status === "paid" ? "green" : w.status === "failed" || w.status === "rejected" ? "red" : "amber"}>
+                {w.status === "requested" ? t("withdrawals.statusRequested") : w.status === "approved" ? t("withdrawals.statusApproved") : w.status === "processing" ? t("withdrawals.statusProcessing") : w.status === "paid" ? t("withdrawals.statusPaid") : w.status === "failed" ? t("withdrawals.statusFailed") : w.status === "rejected" ? t("withdrawals.statusRejected") : t("withdrawals.statusCancelled")}
+              </Chip>
+            </li>
+          ))}
+        </ul>
       </section>
 
       <section aria-labelledby="wallet-balance-h" className="mt-6 overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
@@ -6080,6 +6184,77 @@ export function OxxoSlip({ ticket, amount, expiresAt, reference, concept }: {
   );
 }
 
+// ---------------- Stripe Payment Element (fase 3) ----------------
+// La tarjeta se escribe SOLO en el elemento de Stripe: KYVA nunca ve
+// ni guarda el número. Sin llaves de prueba en el servidor este
+// componente no se monta y el checkout usa el camino simulado de
+// siempre (sin pedir el número de tarjeta).
+function StripePaymentElement({ clientSecret, publishableKey, amountLabel, disabled, onConfirmed, onError }: {
+  clientSecret: string;
+  publishableKey: string;
+  amountLabel: string;
+  disabled: boolean;
+  onConfirmed: (paymentIntentId: string) => void;
+  onError: (message: string) => void;
+}) {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const stripeRef = useRef<Stripe | null>(null);
+  const elementsRef = useRef<StripeElements | null>(null);
+  const elementRef = useRef<StripeElement | null>(null);
+  const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const { loadStripe } = await import("@stripe/stripe-js");
+      const s = await loadStripe(publishableKey);
+      if (cancelled || !s || !mountRef.current) return;
+      stripeRef.current = s;
+      const elements = s.elements({ clientSecret });
+      elementsRef.current = elements;
+      const el = elements.create("payment");
+      elementRef.current = el;
+      el.mount(mountRef.current);
+      el.on("ready", () => { if (!cancelled) setReady(true); });
+    })();
+    return () => {
+      cancelled = true;
+      try { elementRef.current?.unmount(); } catch { /* already gone */ }
+      elementRef.current = null;
+      elementsRef.current = null;
+      stripeRef.current = null;
+    };
+  }, [clientSecret, publishableKey]);
+  return (
+    <div>
+      <p className="flex items-start gap-2 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
+        <ShieldCheck size={16} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+        <span>{t("stripe.secureBody")}</span>
+      </p>
+      <div ref={mountRef} className="mt-3 min-h-[180px] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3" aria-label={t("stripe.secureTitle")} />
+      {!ready && <p className="mt-2 text-xs font-semibold text-[var(--faint)]">Cargando el formulario seguro de Stripe…</p>}
+      <button
+        type="button"
+        disabled={disabled || busy || !ready}
+        onClick={async () => {
+          const stripe = stripeRef.current;
+          const elements = elementsRef.current;
+          if (!stripe || !elements) return;
+          setBusy(true);
+          const { error, paymentIntent } = await stripe.confirmPayment({ elements, confirmParams: { return_url: window.location.href }, redirect: "if_required" });
+          setBusy(false);
+          if (error) { onError(error.message ?? "El pago no pudo confirmarse en Stripe."); return; }
+          if (paymentIntent?.status === "succeeded") onConfirmed(paymentIntent.id);
+          else onError("El pago no quedó confirmado en Stripe: no se hizo ningún cargo en KYVA.");
+        }}
+        className="mt-3 w-full rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50"
+      >
+        {busy ? "Confirmando pago seguro…" : `${t("stripe.payNow")} ${amountLabel}`}
+      </button>
+    </div>
+  );
+}
+
 export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   shell: Shell;
   kind: "contract" | "plan";
@@ -6127,14 +6302,40 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   const idGate = identity.data ? identity.data.identity?.status !== "verificada" : false;
   useTopOnSwap(shell.top, [done, pendingVerif, mpTicket]);
 
+  // FASE 3: Stripe en modo de pruebas. Con llaves de prueba en el
+  // servidor, la tarjeta se cobra con el Payment Element y el
+  // PaymentIntent confirmado se liquida con payContract (el servidor
+  // verifica el cobro en Stripe antes de liquidar). Sin llaves, el
+  // checkout usa el camino simulado de siempre.
+  const providerStatus = useQuery({ queryKey: ["paymentProviderStatus"], queryFn: () => api.paymentProviderStatus({}) });
+  const [stripeIntent, setStripeIntent] = useState<{ paymentIntentId: string; clientSecret: string; publishableKey: string } | null>(null);
+  const [stripeIntentError, setStripeIntentError] = useState("");
+  const stripeIntentTried = useRef(false);
+  const createIntent = useMutation({
+    mutationFn: async () => await api.createContractPaymentIntent({ contractId: contractId!, userId }),
+    onSuccess: (r) => {
+      if (r.simulated) { setStripeIntentError(t("stripe.notConfigured")); return; }
+      setStripeIntent({ paymentIntentId: r.paymentIntentId, clientSecret: r.clientSecret, publishableKey: r.publishableKey });
+    },
+    onError: (e) => setStripeIntentError(e instanceof Error ? e.message : "No se pudo preparar el pago seguro."),
+  });
+  useEffect(() => {
+    if (kind !== "contract" || method !== "card" || !contract || !providerStatus.data?.stripeConfigured) return;
+    if (stripeIntent || stripeIntentTried.current || createIntent.isPending) return;
+    stripeIntentTried.current = true;
+    createIntent.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kind, method, contract?.id, providerStatus.data?.stripeConfigured]);
+
   const payContract = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (paymentIntentId?: string) =>
       await api.payContract({
         contractId: contractId!,
         userId,
         method,
         payerName,
         transferKey,
+        paymentIntentId: paymentIntentId ?? "",
         proofImage: proof ? { dataBase64: proof.dataBase64, mimeType: proof.mimeType } : undefined,
       }),
     onSuccess: (r) => {
@@ -6398,11 +6599,27 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
               if (payerName.trim().length < 5) { setError("Escribe el nombre completo de quien transfirió, como aparece en su cuenta bancaria."); return; }
               if (!proof) { setError("Sube el comprobante de tu transferencia SPEI: sin comprobante el pago no puede verificarse."); return; }
             }
-            if (kind === "contract") payContract.mutate(); else subscribe.mutate();
+            if (kind === "contract") payContract.mutate(undefined); else subscribe.mutate();
           }}
         >
           {method === "card" ? (
+            kind === "contract" && stripeIntent ? (
+              <StripePaymentElement
+                clientSecret={stripeIntent.clientSecret}
+                publishableKey={stripeIntent.publishableKey}
+                amountLabel={money(totalPay)}
+                disabled={busy || !contract}
+                onConfirmed={(piId) => { setError(""); payContract.mutate(piId); }}
+                onError={(msg) => setError(msg)}
+              />
+            ) : (
             <>
+              {kind === "contract" && providerStatus.data?.stripeConfigured && createIntent.isPending && (
+                <p className="rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm font-semibold text-[var(--dim)]">Preparando tu pago seguro con Stripe…</p>
+              )}
+              {kind === "contract" && stripeIntentError && (
+                <p className="rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">{stripeIntentError}</p>
+              )}
               <div>
                 <label htmlFor="cc-number" className={labelCls}>Número de tarjeta</label>
                 <input id="cc-number" value={card.number} onChange={(e) => setCard({ ...card, number: e.target.value })} maxLength={23} inputMode="numeric" className={inputCls} autoComplete="cc-number" placeholder="1234 5678 9012 3456" />
@@ -6422,6 +6639,7 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
                 </div>
               </div>
             </>
+            )
           ) : (
             <>
               <p className="flex items-start gap-2 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
@@ -6433,9 +6651,11 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
             </>
           )}
           {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
+          {!(kind === "contract" && stripeIntent) && (
           <button type="submit" disabled={busy || (kind === "contract" && !contract) || (method === "spei" && idGate)} className="mt-1 rounded-xl bg-[var(--green)] py-3.5 text-sm font-extrabold text-white transition hover:opacity-90 disabled:opacity-50">
             {busy ? "Procesando…" : method === "spei" ? `Enviar comprobante SPEI de ${money(total)}` : `Pagar ${money(total)}`}
           </button>
+          )}
           {method === "spei" && idGate && <p className="text-center text-xs font-semibold text-[var(--amber)]" role="status">{t("planflow.idNeeded")}</p>}
           {method === "card" && <p className="text-center text-xs font-semibold text-[var(--dim)]">{t("planflow.cardNoId")}</p>}
           <p className="text-center text-xs text-[var(--faint)]">Identificador único por operación y validación en servidor contra pagos duplicados.</p>
@@ -8906,6 +9126,53 @@ export function AdminAppeals({ adminId }: { adminId: number }) {
   );
 }
 
+function AdminWithdrawalsPanel({ adminId }: { adminId: number }) {
+  const qc = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const [note, setNote] = useState<Record<number, string>>({});
+  const list = useQuery({ queryKey: ["adminWithdrawals", adminId], queryFn: () => api.adminListWithdrawals({ adminId }) });
+  const review = useMutation({
+    mutationFn: async (args: { withdrawalId: number; decision: "approved" | "rejected"; note: string }) =>
+      await api.adminReviewWithdrawal({ adminId, withdrawalId: args.withdrawalId, decision: args.decision, note: args.note }),
+    onSuccess: (r) => {
+      setNotice(r.status === "processing" ? `Retiro aprobado y enviado. Referencia externa ${r.externalReference}.` : "Retiro rechazado: el dinero sigue en la wallet del usuario.");
+      qc.invalidateQueries({ queryKey: ["adminWithdrawals", adminId] });
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "No se pudo revisar el retiro."),
+  });
+  const rows = list.data?.withdrawals ?? [];
+  return (
+    <section aria-labelledby="adm-withdrawals-h" className="mt-9">
+      <h2 id="adm-withdrawals-h" className="text-xl font-extrabold text-[var(--text)]">{t("admin.withdrawalsTitle")}</h2>
+      <p className="mt-1.5 text-xs font-medium leading-relaxed text-[var(--dim)]">{t("admin.withdrawalsBody")}</p>
+      {notice && <p className="mt-2 text-sm font-semibold text-[var(--accent-strong)]" role="status">{notice}</p>}
+      {list.isPending && <p className="mt-2 text-sm text-[var(--dim)]">Cargando retiros…</p>}
+      {rows.length === 0 && !list.isPending && <p className="mt-2 text-sm text-[var(--dim)]">{t("admin.withdrawalsEmpty")}</p>}
+      <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+        {rows.map((w) => (
+          <li key={w.id} className="px-4 py-3 text-sm">
+            <span className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[var(--dim)]"><span className="font-bold text-[var(--text)]">{w.userName}</span> · {money(w.amountMxn)} por {w.method === "stripe" ? "Stripe Connect" : "PayPal"} → {w.destination} · Folio {w.reference} · saldo en wallet {money(w.balance)} · {fmtDate(w.createdAt)}</span>
+              <Chip tone={w.status === "paid" ? "green" : w.status === "failed" || w.status === "rejected" ? "red" : w.status === "requested" ? "amber" : "blue"}>
+                {w.status === "requested" ? t("withdrawals.statusRequested") : w.status === "approved" ? t("withdrawals.statusApproved") : w.status === "processing" ? t("withdrawals.statusProcessing") : w.status === "paid" ? t("withdrawals.statusPaid") : w.status === "failed" ? t("withdrawals.statusFailed") : w.status === "rejected" ? t("withdrawals.statusRejected") : t("withdrawals.statusCancelled")}
+              </Chip>
+            </span>
+            {w.externalReference && <span className="mt-1 block text-xs text-[var(--faint)]">Ref. externa: {w.externalReference}{w.failureReason ? ` · ${w.failureReason}` : ""}{w.reviewNote ? ` · Nota: ${w.reviewNote}` : ""}</span>}
+            {w.status === "requested" && (
+              <span className="mt-2 flex flex-wrap items-center gap-2">
+                <label htmlFor={`adm-wd-${w.id}`} className="sr-only">Nota de la revisión del retiro</label>
+                <input id={`adm-wd-${w.id}`} value={note[w.id] ?? ""} onChange={(e) => setNote({ ...note, [w.id]: e.target.value })} placeholder="Nota (opcional, se envía al usuario)" className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]" />
+                <button type="button" disabled={review.isPending} onClick={() => review.mutate({ withdrawalId: w.id, decision: "approved", note: note[w.id] ?? "" })} className="rounded-lg bg-[var(--green)] px-3.5 py-2 text-sm font-bold text-white disabled:opacity-60">{t("admin.withdrawalApprove")}</button>
+                <button type="button" disabled={review.isPending} onClick={() => review.mutate({ withdrawalId: w.id, decision: "rejected", note: note[w.id] ?? "" })} className="rounded-lg bg-[var(--red-soft)] px-3.5 py-2 text-sm font-bold text-[var(--red)] disabled:opacity-60">{t("admin.withdrawalReject")}</button>
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export function Admin({ shell }: { shell: Shell }) {
   const adminId = shell.user!.id;
   const qc = useQueryClient();
@@ -9478,12 +9745,14 @@ export function Admin({ shell }: { shell: Shell }) {
               <span className="text-[var(--dim)]"><span className="font-bold text-[var(--text)]">{po.professionalName}</span> · {po.contractTitle || "Servicio"} · Folio {po.reference} · {fmtDate(po.createdAt)}</span>
               <span className="text-right">
                 <span className="block font-extrabold text-[var(--text)]">+{money(po.netMxn)} <span className="font-semibold text-[var(--faint)]">(95% de {money(po.grossMxn)} · KYVA {money(po.commissionMxn)})</span></span>
-                <span className="block text-xs font-bold text-[var(--faint)]">{po.status === "guaranteed" ? "GARANTIZADA · registrada a nombre del proveedor" : "REVERTIDA · reembolso aprobado"}</span>
+                <span className="block text-xs font-bold text-[var(--faint)]">{po.status === "guaranteed" ? "GARANTIZADA · registrada a nombre del proveedor" : po.status === "held" ? "RETENIDA · en garantía, pendiente de liberación" : "REVERTIDA · reembolso aprobado"}</span>
               </span>
             </li>
           ))}
         </ul>
       </section>
+
+      <AdminWithdrawalsPanel adminId={adminId} />
 
       <section aria-labelledby="adm-pay-h" className="mt-9">
         <h2 id="adm-pay-h" className="text-xl font-extrabold text-[var(--text)]">Pagos recientes</h2>

@@ -168,6 +168,12 @@ export const profiles = sqliteTable("profiles", {
     .notNull()
     .default(false),
   payoutRequestedAt: integer("payout_requested_at", { mode: "timestamp_ms" }),
+  // PayPal Payouts (fase 3, sandbox): email de PayPal del proveedor
+  // para retiros por Payouts API. Solo el email, nunca credenciales.
+  paypalEmail: text("paypal_email").notNull().default(""),
+  // Onboarding Express completado según el webhook account.updated
+  // de Stripe (payouts_enabled en la cuenta conectada).
+  stripeOnboardingCompletedAt: integer("stripe_onboarding_completed_at", { mode: "timestamp_ms" }),
   // Typical response time, free text set by the professional (e.g. "1 h").
   // Only shown when the professional actually provided it.
   responseTime: text("response_time").notNull().default(""),
@@ -558,6 +564,9 @@ export const payments = sqliteTable("payments", {
   // and readers fall back to `amount` as the base.
   baseMxn: real("base_mxn").notNull().default(0),
   ivaMxn: real("iva_mxn").notNull().default(0),
+  // Stripe (fase 3): el PaymentIntent (pi_...) que cobró este pago.
+  // Vacío en SPEI/OXXO/MP y en pagos simulados sin llave.
+  stripePaymentIntentId: text("stripe_payment_intent_id").notNull().default(""),
   createdAt: ts("created_at"),
 });
 
@@ -604,6 +613,16 @@ export const payouts = sqliteTable("payouts", {
     .notNull()
     .default("guaranteed"),
   reference: text("reference").notNull(), // settlement folio (KYVA-LIQ-…)
+  // Stripe (fase 3): la transferencia de Stripe Connect (tr_...) que
+  // liquidó esta liquidación. La rellena el webhook payout.paid o la
+  // aprobación del retiro; vacía mientras sea solo obligación ledger.
+  stripeTransferId: text("stripe_transfer_id").notNull().default(""),
+  // Reclamo a la wallet (fase 3, migración 0050): cuándo esta
+  // liquidación garantizada pasó al saldo de la wallet del proveedor
+  // (NULL = aún en el ledger). Solo se reclama una vez.
+  claimedAt: integer("claimed_at", { mode: "timestamp_ms" }),
+  // Retiro que terminó sacando este dinero de la wallet (auditoría).
+  withdrawalId: integer("withdrawal_id"),
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });
@@ -1896,4 +1915,51 @@ export const adminAuditLog = sqliteTable("admin_audit_log", {
   targetName: text("target_name").notNull().default(""),
   detail: text("detail").notNull().default(""),
   createdAt: ts("created_at"),
+});
+
+// ---------- Retiros wallet -> banco (fase 3, pagos en pruebas) ----------
+// Un retiro mueve dinero YA acreditado en la wallet hacia el banco del
+// usuario: Stripe Connect (transferencia a su cuenta conectada) o
+// PayPal Payouts (a su email de PayPal, sandbox). El monto es BASE
+// (sin IVA). El saldo se debita al APROBAR, no al solicitar; si la
+// transferencia externa falla se re-acredita el monto completo.
+// idempotency_key es único: un reintento devuelve la fila original.
+export const withdrawals = sqliteTable("withdrawals", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id),
+  amountMxn: integer("amount_mxn").notNull(),
+  method: text("method", { enum: ["stripe", "paypal"] }).notNull(),
+  destination: text("destination").notNull().default(""), // cuenta Connect o email PayPal (snapshot)
+  status: text("status", {
+    enum: ["requested", "approved", "processing", "paid", "failed", "rejected", "cancelled"],
+  })
+    .notNull()
+    .default("requested"),
+  reference: text("reference").notNull(), // folio KYVA-RET-...
+  idempotencyKey: text("idempotency_key").notNull().unique(),
+  externalReference: text("external_reference").notNull().default(""), // tr_... o batch id de PayPal
+  failureReason: text("failure_reason").notNull().default(""),
+  reviewNote: text("review_note").notNull().default(""),
+  reviewedBy: integer("reviewed_by"),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
+  paidAt: integer("paid_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// ---------- Eventos de webhook (fase 3, pagos en pruebas) ----------
+// Registro de cada evento de Stripe/PayPal recibido, con su id
+// externo como clave única: un reintento del proveedor nunca aplica
+// el mismo efecto dos veces.
+export const webhookEvents = sqliteTable("webhook_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  provider: text("provider", { enum: ["stripe", "paypal"] }).notNull(),
+  eventId: text("event_id").notNull(),
+  eventType: text("event_type").notNull().default(""),
+  processed: integer("processed", { mode: "boolean" }).notNull().default(false),
+  error: text("error").notNull().default(""),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
 });

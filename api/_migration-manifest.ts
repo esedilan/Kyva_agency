@@ -194,7 +194,23 @@ export const EXPECTED_MIGRATIONS: Array<{ name: string; sha256: string }> = [
   {
     "name": "0046_iva_amounts.sql",
     "sha256": "fbbd4771aa067e95e0eea2d1b80e8f9e36e5344de913f84638eaab49fe2f6580"
+  },
+  {
+    "name": "0047_stripe_paypal_refs.sql",
+    "sha256": "94e873ce34f71b388fd291bd43cde6427bb5bde4a6958d22933601bffa12b19c"
+  },
+  {
+    "name": "0048_withdrawals.sql",
+    "sha256": "f91ee4b277fa2fd311dfdcdd6a1dc09d263994f16bd384e511544b2722fa11de"
+  },
+  {
+    "name": "0049_webhook_events.sql",
+    "sha256": "d729675eefeff3a87369ea14879cbe9a705eb16acd538d66f9fa9be198fc80fc"
+  },
+  {
+    "name": "0050_payout_claim_to_wallet.sql",
+    "sha256": "5a8209fa9af76e964743daa0f4f47b1e2c60a3437a3d4fb8fb2340ece70053e1"
   }
 ];
 
-export const EXPECTED_MIGRATION_COUNT: number = 46;
+export const EXPECTED_MIGRATION_COUNT: number = 50;
