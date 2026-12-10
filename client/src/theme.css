@@ -276,6 +276,49 @@ img, video, svg {
   letter-spacing: -0.01em;
   text-transform: none;
 }
+
+/* ---- Velour hero 2026-12-10: giant split-line headline ----
+   One word per line, each line rising in one by one (blur → sharp,
+   staggered via inline animation-delay); the photo pill on its own
+   centre row pops in with a little overshoot, then bobs gently forever
+   while the photo inside slowly zooms. Three separate elements so
+   no two animations ever fight over the same transform: the pill
+   floats, the inner wrapper pops, the img zooms. The zoom never
+   drops below scale(1.12) so the drifting photo can never expose
+   the pill's edges. */
+@keyframes kyva-hero-line {
+  from { opacity: 0; transform: translateY(0.55em); filter: blur(6px); }
+  to { opacity: 1; transform: translateY(0); filter: blur(0); }
+}
+.hero-line {
+  animation: kyva-hero-line 0.8s cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity, filter;
+}
+@keyframes kyva-hero-photo-in {
+  0% { opacity: 0; transform: scale(0.55) rotate(-5deg); }
+  60% { opacity: 1; transform: scale(1.08) rotate(1.5deg); }
+  100% { opacity: 1; transform: scale(1) rotate(0deg); }
+}
+.hero-photo-in {
+  animation: kyva-hero-photo-in 0.9s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: 260ms;
+}
+@keyframes kyva-hero-photo-float {
+  0%, 100% { transform: translateY(0) rotate(-1.2deg); }
+  50% { transform: translateY(-4px) rotate(1.2deg); }
+}
+.hero-photo-float {
+  animation: kyva-hero-photo-float 5.5s ease-in-out 1.2s infinite;
+  will-change: transform;
+}
+@keyframes kyva-hero-photo-zoom {
+  from { transform: scale(1.12); }
+  to { transform: scale(1.26); }
+}
+.hero-photo-img {
+  animation: kyva-hero-photo-zoom 9s ease-in-out 1.2s infinite alternate;
+  will-change: transform;
+}
 /* Mobile hero contrast (2026-12-09, ronda 2): on phones the two
    monumental titles (home "LA OFERTA / DEMANDA" and Explore "TODO EL
    TALENTO DE KYVA") read as barely-legible dark type over a darkened
@@ -1284,6 +1327,7 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .kyva-rise, .kenburns, .kyva-float { animation: none; }
+  .hero-line, .hero-photo-in, .hero-photo-float, .hero-photo-img { animation: none; }
   .fab-pulse, .heart-burst { animation: none; }
   .orbit-glow, .orbit-ring, .ticker-in { animation: none; }
   .menu-in, .backdrop-in, .msg-in, .thread-in, .scan-ring, .scan-ring-2, .scan-ring-3, .scan-step, .scan-glow, .beam-pulse, .beam-pulse-v, .plans-sheen { animation: none; }

@@ -102,10 +102,10 @@ export interface BlockSlot {
 }
 
 export const TEXT_SLOTS: TextSlot[] = [
-  { key: "home.hero.supply", label: "Titular del inicio · palabra 1", where: "Inicio · titular gigante", defEs: "LA OFERTA", defEn: "SUPPLY" },
-  { key: "home.hero.meets", label: "Titular del inicio · línea central", where: "Inicio · titular gigante", defEs: "encuentra su", defEn: "meets its" },
-  { key: "home.hero.demand", label: "Titular del inicio · palabra 2", where: "Inicio · titular gigante", defEs: "DEMANDA", defEn: "DEMAND" },
-  { key: "home.hero.subtitle", label: "Subtítulo del inicio", where: "Inicio · bajo el titular", defEs: "Conecta con profesionales, encuentra servicios y haz realidad tus proyectos en un solo lugar.", defEn: "Connect with professionals, find services and make your projects happen in one place.", long: true },
+  { key: "home.hero.line1", label: "Titular del inicio · línea 1", where: "Inicio · titular gigante", defEs: "CONTRATA", defEn: "HIRE" },
+  { key: "home.hero.line2", label: "Titular del inicio · línea 2 (con foto)", where: "Inicio · titular gigante", defEs: "PROFESIONALES", defEn: "VERIFIED" },
+  { key: "home.hero.line3", label: "Titular del inicio · línea 3", where: "Inicio · titular gigante", defEs: "VERIFICADOS", defEn: "PROFESSIONALS" },
+  { key: "home.hero.subtitle", label: "Subtítulo del inicio", where: "Inicio · bajo el titular", defEs: "Contrata profesionales verificados o vende tus servicios. Sin créditos por propuesta.", defEn: "Hire verified professionals or sell your services. No credits per proposal.", long: true },
   { key: "home.hero.kubiCta", label: "Botón AI MATCH del inicio", where: "Inicio · pastilla sobre el titular", defEs: "Probar AI MATCH", defEn: "Try AI MATCH" },
   { key: "home.connect.title", label: "Título «Así conecta KYVA»", where: "Inicio · sección de conexión", defEs: "Así conecta KYVA", defEn: "How KYVA connects you" },
   { key: "home.connect.sub", label: "Texto «Así conecta KYVA»", where: "Inicio · sección de conexión", defEs: "Una necesidad real y un profesional real, unidos por KYVA AGENCY: la plataforma acerca la demanda con la oferta, verifica la cédula profesional y deja cada paso registrado.", defEn: "A real need and a real professional, brought together by KYVA AGENCY: the platform matches demand with supply, verifies the professional license and keeps every step on record.", long: true },

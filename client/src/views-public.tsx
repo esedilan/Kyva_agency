@@ -132,8 +132,9 @@ export function Landing({ shell }: { shell: Shell }) {
       {/* THE ORBIT — the hero rebuilt from the owner's three references,
           with NO navy panel and NO dark background: the page stays light
           and serious (CyberNest restraint, faint isometric grid), the
-          slogan is set in monumental condensed type with an editorial
-          photo pill inside the headline (Upfluence), and the search is
+          headline is a Velour-style giant split line — CONTRATA /
+          PROFESIONALES / VERIFICADOS, one word per line with the
+          editorial photo pill on its own row in the centre — and the search is
           an AI composer (Luminai) from which a blue radial circle
           radiates across the full width — a breathing glow plus sonar
           rings that keep expanding out of the search bar. Real demand
@@ -149,7 +150,7 @@ export function Landing({ shell }: { shell: Shell }) {
       >
         <div className="iso-grid absolute inset-x-0 top-0 h-[430px]" aria-hidden="true" />
 
-        <div className="relative mx-auto max-w-3xl pt-8 text-center sm:pt-12">
+        <div className="relative mx-auto max-w-5xl pt-8 text-center sm:pt-12">
           <button
             type="button"
             onClick={() => shell.go({ name: "aimatch" })}
@@ -162,22 +163,44 @@ export function Landing({ shell }: { shell: Shell }) {
             <ArrowRight size={13} className="text-[var(--faint)]" aria-hidden="true" />
           </button>
 
-          <h1 className="hero-title kyva-rise mt-6" style={{ animationDelay: "60ms" }}>
-            <span className="font-display block text-[56px] uppercase leading-[0.98] text-[var(--text)] sm:text-[94px] lg:text-[104px]">
-              {cmsText("home.hero.supply", t("hero.supplyWord"))}
-              <span className="mx-2 inline-block h-[0.52em] w-[1.35em] overflow-hidden rounded-full align-[-0.06em] shadow-[0_10px_24px_rgba(16,24,32,0.25)] ring-1 ring-black/10 sm:mx-3" aria-hidden="true">
-                <img src={cmsImage("img.hero.photo", heroPros)} alt="" className="h-full w-full object-cover" />
+          {/* VELOUR HERO (2026-12-10) — the headline says in one breath
+              what the site is for: CONTRATA / PROFESIONALES / VERIFICADOS,
+              one giant word per line, the professional photo pill riding
+              its own row in the centre of the headline, the main slogan
+              kept as a small eyebrow above and "Conecta · Encuentra ·
+              Crece" as small caps below the brief description. Each line
+              rises in one by one on load (blur → sharp), the photo pops
+              in, then floats and slowly zooms forever. The pill sits on
+              its own row on purpose: PROFESIONALES is 13 letters and
+              cannot share a line with the pill at monumental sizes
+              without wrapping mid-word. The search composer below is
+              untouched. */}
+          <p className="kyva-rise mt-6 text-[11px] font-extrabold uppercase leading-relaxed tracking-[0.24em] text-[var(--dim)] sm:text-xs">
+            {t("hero.eyebrow")}
+          </p>
+          <h1 className="hero-title mt-4 sm:mt-5">
+            <span className="hero-line font-display block text-[clamp(44px,12.2vw,104px)] uppercase leading-[0.98] text-[var(--text)]" style={{ animationDelay: "80ms" }}>
+              {cmsText("home.hero.line1", t("hero.velourLine1"))}
+            </span>
+            <span className="hero-line mx-auto my-2 flex justify-center sm:my-2.5" style={{ animationDelay: "200ms" }} aria-hidden="true">
+              <span className="hero-photo-float inline-block h-[52px] w-[200px] overflow-hidden rounded-full shadow-[0_10px_24px_rgba(16,24,32,0.25)] ring-1 ring-black/10 sm:h-[60px] sm:w-[240px] lg:h-[70px] lg:w-[280px]">
+                <span className="hero-photo-in block h-full w-full">
+                  <img src={cmsImage("img.hero.photo", heroPros)} alt="" className="hero-photo-img h-full w-full object-cover" />
+                </span>
               </span>
             </span>
-            <span className="serif-accent my-1 block text-[27px] leading-tight text-[var(--dim)] sm:my-1.5 sm:text-[38px]">
-              {cmsText("home.hero.meets", t("hero.meetsLine"))}
+            <span className="hero-line font-display block text-[clamp(44px,12.2vw,104px)] uppercase leading-[0.98] text-[var(--text)]" style={{ animationDelay: "320ms" }}>
+              {cmsText("home.hero.line2", t("hero.velourLine2"))}
             </span>
-            <span className="font-display block text-[56px] uppercase leading-[0.98] text-[var(--text)] sm:text-[94px] lg:text-[104px]">
-              {cmsText("home.hero.demand", t("hero.demandWord"))}<span className="text-[var(--accent)]">.</span>
+            <span className="hero-line font-display block text-[clamp(44px,12.2vw,104px)] uppercase leading-[0.98] text-[var(--text)]" style={{ animationDelay: "440ms" }}>
+              {cmsText("home.hero.line3", t("hero.velourLine3"))}<span className="text-[var(--accent)]">.</span>
             </span>
           </h1>
-          <p className="hero-subtitle kyva-rise mx-auto mt-5 max-w-xl text-[15px] font-medium leading-relaxed text-[var(--dim)] sm:text-base" style={{ animationDelay: "120ms" }}>
+          <p className="hero-subtitle kyva-rise mx-auto mt-5 max-w-xl text-[15px] font-medium leading-relaxed text-[var(--dim)] sm:text-base" style={{ animationDelay: "560ms" }}>
             {cmsText("home.hero.subtitle", t("hero.subtitle"))}
+          </p>
+          <p className="kyva-rise mx-auto mt-3 text-[11px] font-extrabold uppercase tracking-[0.22em] text-[var(--faint)]" style={{ animationDelay: "640ms" }}>
+            {t("hero.sloganChips")}
           </p>
         </div>
 
