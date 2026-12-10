@@ -168,8 +168,9 @@ export const profiles = sqliteTable("profiles", {
     .notNull()
     .default(false),
   payoutRequestedAt: integer("payout_requested_at", { mode: "timestamp_ms" }),
-  // PayPal Payouts (fase 3, sandbox): email de PayPal del proveedor
-  // para retiros por Payouts API. Solo el email, nunca credenciales.
+  // PayPal Payouts: email de PayPal del proveedor para retiros
+  // por Payouts API (en vivo, contra api-m.paypal.com). Solo el
+  // email, nunca credenciales.
   paypalEmail: text("paypal_email").notNull().default(""),
   // Onboarding Express completado según el webhook account.updated
   // de Stripe (payouts_enabled en la cuenta conectada).
@@ -541,8 +542,11 @@ export const payments = sqliteTable("payments", {
   method: text("method", { enum: ["card", "spei", "mercadopago", "oxxo"] })
     .notNull()
     .default("card"),
-  // KYVA PAY runs in a clearly labeled test environment until the chosen
-  // provider (Stripe Connect) is connected with the owner's account.
+  // KYVA PAY cobra en vivo con Stripe Connect (en pruebas, solo
+  // con KYVA_PAY_MODE=test explícito, el estado es el mismo valor
+  // histórico "confirmed_test": el nombre es legado y solo indica
+  // "confirmado"; en vivo solo se escribe tras un cobro real
+  // verificado en Stripe o una aprobación de Admin con comprobante.
   status: text("status", {
     enum: ["confirmed_test", "refunded_test", "failed_test"],
   })
@@ -569,8 +573,8 @@ export const payments = sqliteTable("payments", {
   // and readers fall back to `amount` as the base.
   baseMxn: real("base_mxn").notNull().default(0),
   ivaMxn: real("iva_mxn").notNull().default(0),
-  // Stripe (fase 3): el PaymentIntent (pi_...) que cobró este pago.
-  // Vacío en SPEI/OXXO/MP y en pagos simulados sin llave.
+  // Stripe: el PaymentIntent (pi_...) que cobró este pago.
+  // Vacío en SPEI/OXXO y en pagos simulados de pruebas sin llave.
   stripePaymentIntentId: text("stripe_payment_intent_id").notNull().default(""),
   createdAt: ts("created_at"),
 });
@@ -1928,10 +1932,11 @@ export const adminAuditLog = sqliteTable("admin_audit_log", {
   createdAt: ts("created_at"),
 });
 
-// ---------- Retiros wallet -> banco (fase 3, pagos en pruebas) ----------
+// ---------- Retiros wallet -> banco (cobro en vivo) ----------
 // Un retiro mueve dinero YA acreditado en la wallet hacia el banco del
 // usuario: Stripe Connect (transferencia a su cuenta conectada) o
-// PayPal Payouts (a su email de PayPal, sandbox). El monto es BASE
+// PayPal Payouts (a su email de PayPal, en vivo contra PayPal
+// producción). El monto es BASE
 // (sin IVA). El saldo se debita al APROBAR, no al solicitar; si la
 // transferencia externa falla se re-acredita el monto completo.
 // idempotency_key es único: un reintento devuelve la fila original.
@@ -1960,7 +1965,7 @@ export const withdrawals = sqliteTable("withdrawals", {
   updatedAt: ts("updated_at"),
 });
 
-// ---------- Eventos de webhook (fase 3, pagos en pruebas) ----------
+// ---------- Eventos de webhook (cobro en vivo) ----------
 // Registro de cada evento de Stripe/PayPal recibido, con su id
 // externo como clave única: un reintento del proveedor nunca aplica
 // el mismo efecto dos veces.

@@ -3,8 +3,8 @@
 // PayPal llama aquí con cada evento de Payouts
 // (PAYMENT.PAYOUTS-ITEM.SUCCEEDED / FAILED). La firma se verifica
 // contra la API de PayPal (verify-webhook-signature) con las
-// credenciales sandbox y PAYPAL_WEBHOOK_ID: sin verificación no se
-// procesa nada. Cada evento se registra en webhook_events por su id
+// credenciales de PayPal y PAYPAL_WEBHOOK_ID: sin verificación no se
+// procesa nada. En vivo la verificación usa api-m.paypal.com. Cada evento se registra en webhook_events por su id
 // externo: un reintento de PayPal nunca aplica el mismo efecto dos
 // veces.
 //

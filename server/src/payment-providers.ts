@@ -1,4 +1,5 @@
-// KYVA PAY — proveedores de pago reales en MODO DE PRUEBAS (fase 3).
+// KYVA PAY — proveedores de pago. Cobro REAL en vivo (el dueño lo
+// activó el 2026-12-10); el modo de pruebas solo existe en sandbox.
 //
 // Este módulo es la única puerta de salida hacia Stripe y PayPal. Todo
 // lo demás (actions.ts) trabaja solo con el ledger de KYVA (payments /
@@ -7,12 +8,25 @@
 //   * NUNCA hay llaves en el código. Todo se lee de entorno
 //     (STRIPE_SECRET_KEY, STRIPE_PUBLISHABLE_KEY,
 //     STRIPE_WEBHOOK_SECRET, KYVA_PAY_MODE, PAYPAL_CLIENT_ID,
-//     PAYPAL_CLIENT_SECRET, PAYPAL_MODE) y el default es `test`.
-//   * En modo test NO se mueve dinero real: sin llaves configuradas,
-//     las funciones devuelven objetos SIMULADOS con ids `*_test_*`
-//     marcados `simulated: true`, y el ledger sigue siendo la fuente
-//     de verdad. Con llaves de PRUEBA de Stripe (sk_test_/pk_test_)
-//     las llamadas son reales contra la API de pruebas de Stripe.
+//     PAYPAL_CLIENT_SECRET, PAYPAL_MODE) y el modo debe ser
+//     EXPLÍCITO: KYVA_PAY_MODE=live o =test. Sin valor explícito
+//     los pagos se RECHAZAN (fail-closed): ya no existe el default
+//     silencioso a pruebas en producción.
+//   * En modo live, sin llaves live configuradas, checkout,
+//     onboarding, retiros y premios RECHAZAN con un error claro:
+//     jamás se registra un pago simulado como exitoso. Las
+//     funciones de este módulo lanzan en ese caso; solo en modo
+//     test explícito y sin llaves devuelven objetos SIMULADOS con
+//     ids `*_test_*` marcados `simulated: true`, y el ledger sigue
+//     siendo la fuente de verdad. Con llaves de PRUEBA de Stripe
+//     (sk_test_/pk_test_) en modo test, las llamadas son reales
+//     contra la API de pruebas de Stripe.
+//   * Una llave de pruebas en modo live (o una llave live en modo
+//     test) se RECHAZA como mismatch antes de cualquier llamada:
+//     Stripe la rechazaría y el error sería confuso en el checkout.
+//   * PayPal en vivo exige PAYPAL_MODE=live explícito + credenciales
+//     de producción: Payouts API contra api-m.paypal.com. Sin eso,
+//     el retiro por PayPal se rechaza, nunca se simula.
 //   * KYVA nunca ve ni guarda números de tarjeta ni de cuenta
 //     bancaria: la tarjeta la captura el Payment Element de Stripe
 //     en el navegador; el banco lo captura Stripe en su onboarding
@@ -31,8 +45,21 @@
 
 export type PayMode = "test" | "live";
 
+/** Error claro al usuario cuando los pagos no están configurados. */
+export const PAYMENTS_NOT_CONFIGURED_MESSAGE =
+  "Los pagos aún no están configurados en KYVA: contacta a KYVA para completar tu pago.";
+
+/** Error claro cuando las llaves no coinciden con el modo. */
+export const PAYMENT_KEY_MODE_MISMATCH_MESSAGE =
+  "Las llaves de pago no coinciden con el modo configurado (pruebas o en vivo): revisa las llaves en Vercel.";
+
 export interface PaymentConfig {
   mode: PayMode;
+  /** true solo cuando KYVA_PAY_MODE es explícitamente "live" o "test".
+   *  Sin valor explícito los pagos se rechazan (fail-closed). */
+  modeConfigured: boolean;
+  /** true cuando alguna llave de Stripe no coincide con el modo. */
+  stripeKeyMismatch: boolean;
   /** true solo cuando mode=live Y hay llave live: el cobro real exige activación expresa del dueño. */
   liveCharges: boolean;
   stripeSecretKey: string;
@@ -42,29 +69,57 @@ export interface PaymentConfig {
   paypalClientId: string;
   paypalClientSecret: string;
   paypalMode: "sandbox" | "live";
+  /** true solo cuando PAYPAL_MODE es explícito ("live" o "sandbox"). */
+  paypalModeConfigured: boolean;
   paypalConfigured: boolean;
 }
 
 export function getPaymentConfig(
   env: Record<string, string | undefined> = process.env as Record<string, string | undefined>,
 ): PaymentConfig {
-  const mode: PayMode = env.KYVA_PAY_MODE === "live" ? "live" : "test";
+  const rawMode = env.KYVA_PAY_MODE;
+  // Modo EXPLÍCITO o nada: sin KYVA_PAY_MODE=live ni =test, el modo
+  // efectivo se rechaza en todos los caminos de pago (fail-closed).
+  // El default silencioso a pruebas ya no existe en producción.
+  const modeConfigured = rawMode === "live" || rawMode === "test";
+  const mode: PayMode = rawMode === "live" ? "live" : "test";
   const stripeSecretKey = env.STRIPE_SECRET_KEY ?? "";
   const stripePublishableKey = env.STRIPE_PUBLISHABLE_KEY ?? "";
   const stripeWebhookSecret = env.STRIPE_WEBHOOK_SECRET ?? "";
-  const paypalMode: "sandbox" | "live" = env.PAYPAL_MODE === "live" ? "live" : "sandbox";
+  const rawPaypalMode = env.PAYPAL_MODE;
+  const paypalModeConfigured = rawPaypalMode === "live" || rawPaypalMode === "sandbox";
+  const paypalMode: "sandbox" | "live" = rawPaypalMode === "live" ? "live" : "sandbox";
   const paypalClientId = env.PAYPAL_CLIENT_ID ?? "";
   const paypalClientSecret = env.PAYPAL_CLIENT_SECRET ?? "";
+  // Mismatch llave/modo: una llave de pruebas en modo live (o una
+  // llave live en modo test, o una llave con prefijo desconocido)
+  // se rechaza antes de cualquier llamada a Stripe.
+  const stripeLooksTest =
+    stripeSecretKey.startsWith("sk_test_") || stripePublishableKey.startsWith("pk_test_");
+  const stripeLooksLive =
+    stripeSecretKey.startsWith("sk_live_") || stripePublishableKey.startsWith("pk_live_");
+  const stripeHasAnyKey = stripeSecretKey !== "" || stripePublishableKey !== "";
+  const stripeKeyMismatch =
+    stripeHasAnyKey &&
+    ((mode === "live" && !stripeLooksLive) || (mode === "test" && !stripeLooksTest));
   // "Configurado" = hay llave con el prefijo del modo activo. Una
   // llave live en modo test (o viceversa) NO cuenta: Stripe la
-  // rechazaría y el error sería confuso en el smoke check.
+  // rechazaría y el error sería confuso en el checkout.
   const stripeConfigured =
     mode === "live"
       ? stripeSecretKey.startsWith("sk_live_") && stripePublishableKey.startsWith("pk_live_")
       : stripeSecretKey.startsWith("sk_test_") && stripePublishableKey.startsWith("pk_test_");
-  const paypalConfigured = paypalClientId.length > 0 && paypalClientSecret.length > 0;
+  // PayPal en vivo exige PAYPAL_MODE=live EXPLÍCITO + credenciales:
+  // sin eso, en live el retiro se rechaza, nunca se simula. En test
+  // basta con credenciales (sandbox es el default de pruebas).
+  const paypalConfigured =
+    paypalClientId.length > 0 &&
+    paypalClientSecret.length > 0 &&
+    (mode === "live" ? paypalMode === "live" : paypalMode === "sandbox");
   return {
     mode,
+    modeConfigured,
+    stripeKeyMismatch,
     liveCharges: mode === "live" && stripeConfigured,
     stripeSecretKey,
     stripePublishableKey,
@@ -73,8 +128,19 @@ export function getPaymentConfig(
     paypalClientId,
     paypalClientSecret,
     paypalMode,
+    paypalModeConfigured,
     paypalConfigured,
   };
+}
+
+/** Falla cerrado cuando el modo de pago no es explícito. */
+export function assertPayModeConfigured(config: PaymentConfig): void {
+  if (!config.modeConfigured) throw new Error(PAYMENTS_NOT_CONFIGURED_MESSAGE);
+}
+
+/** Falla cerrado cuando las llaves de Stripe no coinciden con el modo. */
+export function assertStripeKeysMatchMode(config: PaymentConfig): void {
+  if (config.stripeKeyMismatch) throw new Error(PAYMENT_KEY_MODE_MISMATCH_MESSAGE);
 }
 
 /** MXN -> centavos de Stripe/PayPal (enteros, sin decimales). */
@@ -150,12 +216,20 @@ export type StripeClientLike = {
   };
 };
 
-/** Cliente Stripe real (SDK) o null cuando no hay llave de pruebas:
- *  el llamador debe usar el camino simulado en ese caso. */
+/** Cliente Stripe real (SDK) o null solo en modo test explícito sin
+ *  llave: el llamador usa entonces el camino simulado. En modo live
+ *  sin llaves live, con llaves que no coinciden con el modo, o sin
+ *  modo explícito, LANZA: jamás se devuelve un cliente que permita
+ *  registrar un cobro simulado como exitoso en vivo. */
 export async function getStripeClient(
   config: PaymentConfig = getPaymentConfig(),
 ): Promise<StripeClientLike | null> {
-  if (!config.stripeConfigured) return null;
+  assertPayModeConfigured(config);
+  assertStripeKeysMatchMode(config);
+  if (!config.stripeConfigured) {
+    if (config.mode === "live") throw new Error(PAYMENTS_NOT_CONFIGURED_MESSAGE);
+    return null;
+  }
   const mod = await import("stripe");
   const StripeCtor = (mod as unknown as { default: new (key: string, opts?: Record<string, unknown>) => StripeClientLike }).default;
   return new StripeCtor(config.stripeSecretKey, { apiVersion: "2025-08-27.basil" }) as StripeClientLike;
@@ -170,8 +244,15 @@ function testId(prefix: string): string {
 export async function createExpressAccount(
   stripe: StripeClientLike | null,
   args: { email: string; country?: string },
+  config: PaymentConfig = getPaymentConfig(),
 ): Promise<{ accountId: string; simulated: boolean }> {
-  if (!stripe) return { accountId: testId("acct"), simulated: true };
+  if (!stripe) {
+    // Defensa en profundidad: sin cliente Stripe solo se simula en
+    // modo test explícito; en vivo o sin modo, se rechaza.
+    assertPayModeConfigured(config);
+    if (config.mode === "live") throw new Error(PAYMENTS_NOT_CONFIGURED_MESSAGE);
+    return { accountId: testId("acct"), simulated: true };
+  }
   const acct = await stripe.accounts.create({ type: "express", country: args.country ?? "MX", email: args.email, capabilities: { card_payments: { requested: true }, transfers: { requested: true } } });
   return { accountId: acct.id, simulated: false };
 }
@@ -179,8 +260,13 @@ export async function createExpressAccount(
 export async function createOnboardingLink(
   stripe: StripeClientLike | null,
   args: { accountId: string; refreshUrl: string; returnUrl: string },
+  config: PaymentConfig = getPaymentConfig(),
 ): Promise<{ url: string; simulated: boolean }> {
-  if (!stripe) return { url: "", simulated: true };
+  if (!stripe) {
+    assertPayModeConfigured(config);
+    if (config.mode === "live") throw new Error(PAYMENTS_NOT_CONFIGURED_MESSAGE);
+    return { url: "", simulated: true };
+  }
   const link = await stripe.accountLinks.create({
     account: args.accountId,
     refresh_url: args.refreshUrl,
@@ -193,8 +279,11 @@ export async function createOnboardingLink(
 export async function createDestinationPaymentIntent(
   stripe: StripeClientLike | null,
   charge: ReturnType<typeof buildDestinationCharge>,
+  config: PaymentConfig = getPaymentConfig(),
 ): Promise<{ paymentIntentId: string; clientSecret: string | null; simulated: boolean }> {
   if (!stripe) {
+    assertPayModeConfigured(config);
+    if (config.mode === "live") throw new Error(PAYMENTS_NOT_CONFIGURED_MESSAGE);
     return { paymentIntentId: testId("pi"), clientSecret: null, simulated: true };
   }
   const pi = await stripe.paymentIntents.create({
@@ -208,8 +297,13 @@ export async function createDestinationPaymentIntent(
 export async function createStripeTransfer(
   stripe: StripeClientLike | null,
   args: { amountMxn: number; destination: string; description: string; reference: string },
+  config: PaymentConfig = getPaymentConfig(),
 ): Promise<{ transferId: string; simulated: boolean }> {
-  if (!stripe) return { transferId: testId("tr"), simulated: true };
+  if (!stripe) {
+    assertPayModeConfigured(config);
+    if (config.mode === "live") throw new Error(PAYMENTS_NOT_CONFIGURED_MESSAGE);
+    return { transferId: testId("tr"), simulated: true };
+  }
   const tr = await stripe.transfers.create({
     amount: toCents(args.amountMxn),
     currency: "mxn",
@@ -223,8 +317,13 @@ export async function createStripeTransfer(
 export async function createStripeRefund(
   stripe: StripeClientLike | null,
   args: { paymentIntentId: string; amountMxn: number },
+  config: PaymentConfig = getPaymentConfig(),
 ): Promise<{ refundId: string; simulated: boolean }> {
-  if (!stripe) return { refundId: testId("re"), simulated: true };
+  if (!stripe) {
+    assertPayModeConfigured(config);
+    if (config.mode === "live") throw new Error(PAYMENTS_NOT_CONFIGURED_MESSAGE);
+    return { refundId: testId("re"), simulated: true };
+  }
   const r = await stripe.refunds.create({
     payment_intent: args.paymentIntentId,
     amount: toCents(args.amountMxn),
@@ -292,7 +391,7 @@ export async function signStripeTestPayload(
   return `t=${timestamp},v1=${hex}`;
 }
 
-// ---------- PayPal Sandbox (REST directo, sin SDK) ----------
+// ---------- PayPal (REST directo, sin SDK) ----------
 
 export function paypalApiBase(mode: "sandbox" | "live"): string {
   return mode === "live" ? "https://api-m.paypal.com" : "https://api-m.sandbox.paypal.com";
@@ -318,15 +417,26 @@ export async function getPayPalAccessToken(
 
 /** Retiro vía PayPal Payouts API al email PayPal del proveedor.
  *  El monto es BASE (sin IVA) en MXN. Devuelve el batch id de PayPal,
- *  que es lo que el webhook/IPN confirma después (SUCCESS/FAILED). */
+ *  que es lo que el webhook/IPN confirma después (SUCCESS/FAILED).
+ *  En vivo exige PAYPAL_MODE=live + credenciales de producción: sin
+ *  eso se RECHAZA, nunca se simula un retiro. Solo en modo test
+ *  explícito y sin credenciales se devuelve un retiro simulado. */
 export async function createPayPalPayout(
   fetchImpl: typeof fetch,
   config: PaymentConfig,
   args: { recipientEmail: string; amountMxn: number; batchId: string; note: string },
 ): Promise<{ batchId: string; paypalBatchId: string; simulated: boolean }> {
+  assertPayModeConfigured(config);
+  if (config.mode === "live") {
+    if (config.paypalMode !== "live") {
+      throw new Error("PayPal aún no está configurado para retiros en vivo: pon PAYPAL_MODE=live con las credenciales de producción en Vercel.");
+    }
+    if (!config.paypalConfigured) throw new Error(PAYMENTS_NOT_CONFIGURED_MESSAGE);
+  }
   if (!config.paypalConfigured) {
-    // Sin credenciales sandbox: retiro simulado, marcado como tal en
-    // el ledger. Nunca se presenta como enviado a PayPal.
+    // Solo modo test explícito sin credenciales: retiro simulado,
+    // marcado como tal en el ledger. Nunca se presenta como enviado
+    // a PayPal.
     return { batchId: args.batchId, paypalBatchId: testId("paypal_batch"), simulated: true };
   }
   const token = await getPayPalAccessToken(fetchImpl, config);

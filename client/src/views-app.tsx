@@ -1278,7 +1278,7 @@ function HourlyPanel({ contractId, userId, role, hourlyRateMxn, shell, counterpa
         setNotice(`Comprobante SPEI enviado: el pago de esta semana está EN VERIFICACIÓN (referencia ${r.reference}). La semana se marcará pagada en cuanto KYVA confirme que la transferencia llegó.`);
         setWlProof(null);
       } else {
-        setNotice(`Semana pagada (entorno de pruebas): ${money(r.proNet + r.commission)}. El profesional recibe el 95% (${money(r.proNet)}), garantizado con el folio ${r.payoutReference}; KYVA retiene el 5% (${money(r.commission)}). Comprobante ${r.reference}.`);
+        setNotice(`Semana pagada: ${money(r.proNet + r.commission)}. El profesional recibe el 95% (${money(r.proNet)}), garantizado con el folio ${r.payoutReference}; KYVA retiene el 5% (${money(r.commission)}). Comprobante ${r.reference}.`);
       }
       inv();
     },
@@ -2225,7 +2225,7 @@ export function Contracts({ shell, contractId }: { shell: Shell; contractId?: nu
             {selected.status === "refunded" && (
               <p className="mt-4 flex items-start gap-2 rounded-xl bg-[var(--green-soft)] px-4 py-3 text-sm font-semibold leading-relaxed text-[#14704f]" role="status">
                 <BadgeCheck size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
-                Reembolso completado (entorno de pruebas): se devolvió el 100% de lo que pagó el cliente, se revirtió el 95% del profesional y KYVA devolvió su comisión del 5%. El comprobante conserva la referencia original del pago.
+                Reembolso completado: se devolvió el 100% de lo que pagó el cliente, se revirtió el 95% del profesional y KYVA devolvió su comisión del 5%. El comprobante conserva la referencia original del pago.
                 {selected.refundDecisionNote && <> Motivo registrado: {selected.refundDecisionNote}</>}
               </p>
             )}
@@ -5006,10 +5006,10 @@ export function WalletView({ shell }: { shell: Shell }) {
         setDepNotice(`Comprobante SPEI enviado: tu depósito de ${money(r.grossMxn)} está EN VERIFICACIÓN. Se acreditarán ${money(r.netMxn)} (neto del 2%) en cuanto KYVA confirme que la transferencia llegó. Referencia ${r.reference}.`);
       } else if ("netMxn" in r) {
         setDepAmount("");
-        setDepNotice(`Depósito registrado (prueba): se acreditaron ${money(r.netMxn)} a tu wallet. Comprobante ${r.reference}.`);
+        setDepNotice(`Depósito registrado: se acreditaron ${money(r.netMxn)} a tu wallet. Comprobante ${r.reference}.`);
       } else {
         setDepAmount("");
-        setDepNotice(`Depósito con Mercado Pago registrado (prueba): tu saldo se acreditó neto del cargo del 2%. Comprobante ${r.reference}.`);
+        setDepNotice(`Depósito con Mercado Pago registrado: tu saldo se acreditó neto del cargo del 2%. Comprobante ${r.reference}.`);
       }
       qc.invalidateQueries({ queryKey: ["wallet", userId] });
       qc.invalidateQueries({ queryKey: ["session", userId] });
@@ -5069,7 +5069,7 @@ export function WalletView({ shell }: { shell: Shell }) {
         <dl className="mt-3 space-y-1.5 text-sm">
           <div className="flex flex-wrap justify-between gap-2"><dt className="text-[var(--dim)]">Proveedor de pagos</dt><dd className="font-bold text-[var(--text)]">{payout?.provider ?? "Stripe Connect"}</dd></div>
           <div className="flex flex-wrap justify-between gap-2"><dt className="text-[var(--dim)]">Cuenta de la plataforma</dt><dd className="font-bold text-[var(--text)]">{payout?.providerConnected ? "Conectada" : "Sin conectar"}</dd></div>
-          <div className="flex flex-wrap justify-between gap-2"><dt className="text-[var(--dim)]">Cobro real</dt><dd className="font-bold text-[var(--text)]">{payout?.liveCharges ? "Activo" : "Modo de pruebas (sin cargos reales)"}</dd></div>
+          <div className="flex flex-wrap justify-between gap-2"><dt className="text-[var(--dim)]">Cobro real</dt><dd className="font-bold text-[var(--text)]">{payout?.liveCharges ? "Activo" : "No configurado: los pagos con tarjeta se rechazan hasta conectar las llaves en vivo"}</dd></div>
           <div className="flex flex-wrap justify-between gap-2"><dt className="text-[var(--dim)]">Tu cuenta de liquidación</dt><dd className="font-bold text-[var(--text)]">{payout?.payoutsEnabled ? "Vinculada y activa" : payout?.requested ? "Solicitud registrada" : "Pendiente de vincular"}</dd></div>
         </dl>
         <p className="mt-3 text-xs leading-relaxed text-[var(--faint)]">
@@ -5155,7 +5155,7 @@ export function WalletView({ shell }: { shell: Shell }) {
             <h2 id="wallet-balance-h" className="text-xs font-bold uppercase tracking-wide text-white/70">Saldo en tu KYVA WALLET</h2>
             <p className="mt-0.5 text-3xl font-extrabold">{money(wallet.data?.balance ?? 0)}</p>
           </div>
-          <p className="max-w-[240px] text-[11px] font-medium leading-relaxed text-white/70">Saldo informativo en entorno de pruebas. KYVA no custodia fondos: las liquidaciones reales las procesa Stripe Connect.</p>
+          <p className="max-w-[240px] text-[11px] font-medium leading-relaxed text-white/70">KYVA no custodia fondos: las liquidaciones las procesa Stripe Connect.</p>
         </div>
         <form
           className="grid gap-4 p-5 sm:grid-cols-[1fr_170px]"
@@ -6188,9 +6188,10 @@ export function OxxoSlip({ ticket, amount, expiresAt, reference, concept }: {
 
 // ---------------- Stripe Payment Element (fase 3) ----------------
 // La tarjeta se escribe SOLO en el elemento de Stripe: KYVA nunca ve
-// ni guarda el número. Sin llaves de prueba en el servidor este
-// componente no se monta y el checkout usa el camino simulado de
-// siempre (sin pedir el número de tarjeta).
+// ni guarda el número. Sin llaves en el servidor este componente no
+// se monta y el checkout usa el camino simulado de siempre en modo
+// de pruebas (sin pedir el número de tarjeta); en vivo, sin llaves
+// live, el pago con tarjeta se rechaza.
 function StripePaymentElement({ clientSecret, publishableKey, amountLabel, disabled, onConfirmed, onError }: {
   clientSecret: string;
   publishableKey: string;
@@ -6304,11 +6305,11 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
   const idGate = identity.data ? identity.data.identity?.status !== "verificada" : false;
   useTopOnSwap(shell.top, [done, pendingVerif, mpTicket]);
 
-  // FASE 3: Stripe en modo de pruebas. Con llaves de prueba en el
-  // servidor, la tarjeta se cobra con el Payment Element y el
-  // PaymentIntent confirmado se liquida con payContract (el servidor
-  // verifica el cobro en Stripe antes de liquidar). Sin llaves, el
-  // checkout usa el camino simulado de siempre.
+  // Stripe en vivo. Con llaves en el servidor, la tarjeta se cobra
+  // con el Payment Element y el PaymentIntent confirmado se liquida
+  // con payContract (el servidor verifica el cobro en Stripe antes
+  // de liquidar). Sin llaves, en modo de pruebas el checkout usa el
+  // camino simulado de siempre; en vivo se rechaza.
   const providerStatus = useQuery({ queryKey: ["paymentProviderStatus"], queryFn: () => api.paymentProviderStatus({}) });
   const [stripeIntent, setStripeIntent] = useState<{ paymentIntentId: string; clientSecret: string; publishableKey: string } | null>(null);
   const [stripeIntentError, setStripeIntentError] = useState("");
@@ -6438,7 +6439,6 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
             {kind === "contract" && (done.discountApplied ?? 0) > 0 && ` Se aplicó tu descuento de referido de ${money(done.discountApplied ?? 0)}, cubierto por KYVA: tu total a pagar fue ${money(totalPay - (done.discountApplied ?? 0))}.`}
           </p>
           <p className="mt-3 text-sm font-bold text-[var(--text)]">Referencia: {done.reference}</p>
-          <p className="mt-1 text-xs text-[var(--faint)]">Operación registrada en el entorno de pruebas de KYVA PAY: no se realizó ningún cargo real.</p>
           {kind === "plan" && (
             <div className="mt-6 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] p-4 text-left">
               <p className="text-sm font-extrabold text-[var(--text)]">{t("planflow.nextTitle")}</p>
@@ -6494,8 +6494,8 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
         <p className="mt-3 flex items-start gap-2 rounded-xl bg-[var(--surface-2)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--dim)]">
           <ShieldCheck size={16} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
           {mpStatus.data?.credentialsConnected
-            ? "Las credenciales de Mercado Pago del propietario están conectadas. El cobro sigue en modo de pruebas hasta que el propietario active expresamente el cobro en vivo."
-            : "Mercado Pago está en modo de pruebas: las credenciales del propietario aún no se conectan en KYVA ADMIN, así que ningún cargo es real todavía. El cobro en vivo se activa solo cuando el propietario conecte su cuenta de Mercado Pago."}
+            ? "Las credenciales de Mercado Pago del propietario están conectadas. Mercado Pago aún no cobra en vivo: los pagos por ese canal se rechazan."
+            : "Mercado Pago aún no está activado para cobros en vivo: ningún cargo por ese canal es real. Paga con tarjeta o por SPEI."}
         </p>
       )}
       <div className="mt-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
@@ -6566,8 +6566,8 @@ export function Checkout({ shell, kind, contractId, plan, title, amount }: {
             ) : (
               <p className="rounded-xl bg-[var(--surface-2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
                 {mpMethod === "card"
-                  ? "En producción, Mercado Pago captura tu tarjeta en su página segura (KYVA nunca ve el número). En el entorno de pruebas el cargo se confirma al instante con su comprobante."
-                  : "Pagas con el saldo de tu cuenta de Mercado Pago. En el entorno de pruebas el cargo se confirma al instante con su comprobante; en producción Mercado Pago te pedirá autorizarlo en tu cuenta."}
+                  ? "Mercado Pago captura tu tarjeta en su página segura (KYVA nunca ve el número). En vivo, este canal aún no está activado: usa tarjeta (Stripe) o SPEI."
+                  : "Pagas con el saldo de tu cuenta de Mercado Pago. En vivo, este canal aún no está activado: usa tarjeta (Stripe) o SPEI."}
               </p>
             )}
             {error && <p className="rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{error}</p>}
@@ -8718,7 +8718,7 @@ function AdminMpPacPanel({ adminId }: { adminId: number }) {
 
   const saveMp = useMutation({
     mutationFn: async (args: { accessToken: string; publicKey: string }) => await api.adminSetMpConfig({ adminId, ...args }),
-    onSuccess: () => { setMsg("Credenciales de Mercado Pago guardadas. El cobro sigue en modo de pruebas hasta la activación expresa del propietario."); setErr(""); setMpToken(""); qc.invalidateQueries({ queryKey: ["adminMp", adminId] }); qc.invalidateQueries({ queryKey: ["mpStatus"] }); },
+    onSuccess: () => { setMsg("Credenciales de Mercado Pago guardadas. Mercado Pago aún no cobra en vivo: los pagos por ese canal se rechazan hasta que se active expresamente el cobro en vivo."); setErr(""); setMpToken(""); qc.invalidateQueries({ queryKey: ["adminMp", adminId] }); qc.invalidateQueries({ queryKey: ["mpStatus"] }); },
     onError: (e) => { setErr(e instanceof Error ? e.message : "No se pudo guardar."); setMsg(""); },
   });
   const savePac = useMutation({
@@ -8733,7 +8733,7 @@ function AdminMpPacPanel({ adminId }: { adminId: number }) {
         <Store size={20} className="text-[var(--accent)]" aria-hidden="true" /> Mercado Pago · OXXO · Facturación CFDI (PAC)
       </h2>
       <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
-        Aquí el propietario conecta las dos piezas que KYVA no puede inventar: sus credenciales de Mercado Pago (para cobrar con tarjeta, cuenta MP y efectivo en OXXO) y su PAC (para timbrar CFDIs reales ante el SAT). Guardar credenciales <strong className="text-[var(--text)]">no activa</strong> el cobro ni la facturación en vivo: ambos siguen en modo de pruebas hasta la activación expresa del propietario. El Access Token y la clave del PAC son de solo escritura: nunca se muestran.
+        Aquí el propietario conecta las dos piezas que KYVA no puede inventar: sus credenciales de Mercado Pago (para cobrar con tarjeta, cuenta MP y efectivo en OXXO) y su PAC (para timbrar CFDIs reales ante el SAT). Guardar credenciales <strong className="text-[var(--text)]">no activa</strong> el cobro en vivo por Mercado Pago: ese canal aún no cobra en vivo y sus pagos se rechazan. La facturación real (CFDI) se activa con el PAC. El Access Token y la clave del PAC son de solo escritura: nunca se muestran.
       </p>
       {msg && <p className="mt-3 rounded-lg bg-[var(--green-soft)] px-3 py-2.5 text-xs font-bold text-[var(--green)]" role="status">{msg}</p>}
       {err && <p className="mt-3 rounded-lg bg-[var(--red-soft)] px-3 py-2.5 text-xs font-bold text-[var(--red)]" role="alert">{err}</p>}
@@ -8743,8 +8743,8 @@ function AdminMpPacPanel({ adminId }: { adminId: number }) {
           <h3 className="text-sm font-extrabold text-[var(--text)]">Mercado Pago</h3>
           <p className={`mt-2 rounded-lg px-3 py-2.5 text-xs font-bold ${mp.data?.configured ? "bg-[var(--green-soft)] text-[var(--green)]" : "bg-[var(--amber-soft)] text-[var(--amber)]"}`} role="status">
             {mp.isPending ? "Cargando…" : mp.data?.configured
-              ? "Credenciales conectadas · cobro en modo de pruebas (sin cargos reales)"
-              : "Sin credenciales: el rail de Mercado Pago opera solo como registro de pruebas"}
+              ? "Credenciales conectadas · Mercado Pago aún no cobra en vivo"
+              : "Sin credenciales: Mercado Pago aún no cobra en vivo"}
           </p>
           {mp.data?.configured && <p className="mt-2 break-all text-xs font-semibold text-[var(--dim)]">Public Key: <span className="text-[var(--text)]">{mp.data.publicKey}</span></p>}
           <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">Dónde obtenerlas: Mercado Pago → Tu negocio → Configuración → Credenciales (o «Tus integraciones»). Usa primero las credenciales de prueba; las de producción solo cuando el propietario active el cobro en vivo.</p>
@@ -8836,7 +8836,7 @@ function AdminBillingPanel({ adminId }: { adminId: number }) {
         <Receipt size={20} className="text-[var(--accent)]" aria-hidden="true" /> Facturación CFDI y pagos OXXO
       </h2>
       <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
-        Supervisión completa: facturas solicitadas, emitidas y canceladas con su desglose (total, comisión KYVA 5%, neto del profesional 95%), y las fichas OXXO pendientes y vencidas de Mercado Pago. Todo en modo de pruebas hasta que el propietario conecte su PAC y su cuenta de Mercado Pago.
+        Supervisión completa: facturas solicitadas, emitidas y canceladas con su desglose (total, comisión KYVA 5%, neto del profesional 95%), y las fichas OXXO pendientes y vencidas de Mercado Pago. El timbrado real se activa cuando el propietario conecte su PAC.
       </p>
       {msg && <p className="mt-3 rounded-lg bg-[var(--accent-soft)] px-3 py-2.5 text-xs font-bold text-[var(--accent-strong)]" role="status">{msg}</p>}
       {data.data && (
@@ -9775,7 +9775,7 @@ export function Admin({ shell }: { shell: Shell }) {
       <section aria-labelledby="adm-pay-h" className="mt-9">
         <h2 id="adm-pay-h" className="text-xl font-extrabold text-[var(--text)]">Pagos recientes</h2>
         <p className="mt-2 rounded-xl bg-[var(--amber-soft)] px-4 py-3 text-xs font-semibold leading-relaxed text-[var(--amber)]">
-          Proveedor: Stripe Connect — la cuenta de la plataforma está conectada, pero el cobro real sigue en modo de pruebas hasta que el dueño lo active expresamente. Ningún cargo real se ha realizado. Reparto: contratos 95% profesional / 5% KYVA; membresías 100% KYVA.
+          Proveedor: Stripe Connect — el cobro en vivo está activo. Reparto: contratos 95% profesional / 5% KYVA; membresías 100% KYVA.
         </p>
         {data.data.payments.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">Sin pagos registrados.</p>}
         <ul className="mt-3 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">

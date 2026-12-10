@@ -1,13 +1,17 @@
 // KYVA AGENCY — server actions.
 // One account, dual role (client + professional). KYVA PAY's provider is
-// Stripe Connect: the owner's account is connected, but live charging stays
-// in a clearly labeled test mode (status *_test, no real money moves) until
-// the owner expressly activates real charges.
+// Stripe Connect. El cobro REAL está activado (decisión del dueño,
+// 2026-12-10): en vivo, sin llaves live configuradas, los pagos se
+// RECHAZAN (fail-closed) y jamás se registra un pago simulado como
+// exitoso. El modo de pruebas solo existe en sandbox con
+// KYVA_PAY_MODE=test explícito.
 
 import { defineAction, definePrivilegedContracts, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, asc, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import * as schema from "./schema.js";
 import {
+  assertPayModeConfigured,
+  assertStripeKeysMatchMode,
   buildDestinationCharge,
   canTransitionWithdrawal,
   createDestinationPaymentIntent,
@@ -20,6 +24,7 @@ import {
   getStripeClient,
   validateWithdrawalAmount,
   type PaymentConfig,
+  type StripeClientLike,
 } from "./payment-providers.js";
 
 // The one host contract KYVA declares (reading the deployment's
@@ -497,12 +502,15 @@ async function refundHeldEscrowContract(db: Db, c: ContractRow, ctx?: Ctx | null
   // refundableAmount). Refunding the full amount here would hand the
   // client $100 of KYVA's money.
   const refundable = refundableAmount(pay);
+  // Cobro real: primero vuelve a la tarjeta en Stripe; en vivo sin
+  // Stripe configurado esto lanza y el ledger no se toca.
+  await refundRealStripeCharge(pay, refundable);
   await db.batch([
     db.update(schema.payments).set({ status: "refunded_test" }).where(eq(schema.payments.id, pay.id)),
     db.update(schema.contracts).set({ status: "refunded", refundFromStatus: "", escrowStatus: "none", updatedAt: new Date() }).where(eq(schema.contracts.id, c.id)),
     db.update(schema.payouts).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.payouts.paymentId, pay.id)),
   ]);
-  await notifyUser(ctx, db, c.clientId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.` });
+  await notifyUser(ctx, db, c.clientId, "payment", `Reembolso ejecutado en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Reembolso ejecutado en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. La cuenta del profesional fue eliminada de forma permanente por KYVA, así que el pago retenido en KYVA ESCROW se te devolvió completo.` });
   // FASE 7 — copia al CEO del reembolso (dinero devuelto al cliente).
   await bestEffort("ceo copy contract refund", async () =>
     notifyCeoCopy(ctx, db, {
@@ -510,7 +518,7 @@ async function refundHeldEscrowContract(db: Db, c: ContractRow, ctx?: Ctx | null
       sourceId: c.id,
       subject: `[KYVA] Reembolso: “${c.title}” — ${moneyFmt(refundable)} devueltos al cliente`,
       bodyText: ceoCopyBody("Reembolso de contrato", [
-        "Evento: reembolso ejecutado (entorno de pruebas) del pago retenido en KYVA ESCROW.",
+        "Evento: reembolso ejecutado del pago retenido en KYVA ESCROW.",
         `Contrato: “${c.title}” (#${c.id})`,
         `Cliente (recibe la devolución): ${await ceoPerson(db, c.clientId)}`,
         `Profesional: ${await ceoPerson(db, c.professionalId)}`,
@@ -779,16 +787,18 @@ async function processExpiredSuspensions(db: Db, ctx: Ctx): Promise<number> {
 }
 
 // ---------- KYVA PAY provider (Stripe Connect) ----------
-// FASE 3: la configuración ya NO es una constante hardcodeada: se lee
-// del entorno en cada arranque (STRIPE_SECRET_KEY,
+// La configuración ya NO es una constante hardcodeada: se lee del
+// entorno en cada arranque (STRIPE_SECRET_KEY,
 // STRIPE_PUBLISHABLE_KEY, STRIPE_WEBHOOK_SECRET, KYVA_PAY_MODE) con
-// default `test` (ver server/src/payment-providers.ts). Sin llaves de
-// PRUEBA configuradas, los cobros siguen siendo simulados y el ledger
-// es la única verdad; con llaves sk_test_/pk_test_ los cobros son
-// destination charges reales contra la API de pruebas de Stripe
+// modo EXPLÍCITO (ver server/src/payment-providers.ts): KYVA_PAY_MODE
+// debe ser "live" o "test"; sin valor explícito los pagos se rechazan.
+// En vivo, sin llaves live, ningún cobro se registra: checkout,
+// onboarding, retiros y premios fallan cerrado. En modo test
+// explícito y sin llaves, los cobros siguen siendo simulados y el
+// ledger es la única verdad; con llaves sk_test_/pk_test_ los cobros
+// son destination charges reales contra la API de pruebas de Stripe
 // (application_fee_amount = 5% de la base, transferencia al proveedor
-// conectado). El cobro REAL (live) exige KYVA_PAY_MODE=live + llaves
-// live + activación expresa del dueño: nunca se activa solo.
+// conectado).
 function paymentProviderConfig(): PaymentConfig {
   return getPaymentConfig();
 }
@@ -796,9 +806,101 @@ const PAYMENT_PROVIDER = {
   name: "Stripe Connect",
   accountConnected: paymentProviderConfig().stripeConfigured,
   liveCharges: paymentProviderConfig().liveCharges,
-  mode: paymentProviderConfig().mode,
+  mode: paymentProviderConfig().modeConfigured ? paymentProviderConfig().mode : "unconfigured",
   commissionRate: 0.05,
 };
+
+/**
+ * Verificación compartida de un cobro con tarjeta (KYVA PAY / Stripe):
+ * el PaymentIntent debe existir, estar `succeeded`, cobrar el total
+ * exacto y pertenecer a esta operación (metadato kyva_*), y no haberse
+ * registrado ya en otro pago de KYVA. Sin cliente Stripe (modo test
+ * explícito sin llaves) no hay nada que verificar: el camino simulado
+ * sigue vigente solo en pruebas. En vivo, getStripeClient ya lanzó
+ * antes de llegar aquí cuando faltan las llaves live.
+ */
+async function verifyCardPaymentIntent(
+  db: Db,
+  stripe: StripeClientLike | null,
+  args: {
+    paymentIntentId: string;
+    expectedTotalMxn: number;
+    metadataKey?: "kyva_contract_id" | "kyva_contest_id" | "kyva_weekly_log_id";
+    metadataValue?: string;
+    what: string;
+  },
+): Promise<void> {
+  if (!stripe) return; // test sin llaves: camino simulado
+  if (!args.paymentIntentId) throw new Error("Falta el cobro con tarjeta: completa el pago en Stripe y vuelve a intentarlo.");
+  if (args.paymentIntentId.startsWith("pi_test_")) throw new Error("El cobro con tarjeta no es un PaymentIntent real de Stripe: completa el pago y vuelve a intentarlo.");
+  const pi = await stripe.paymentIntents.retrieve(args.paymentIntentId);
+  if (pi.status !== "succeeded") throw new Error("El cobro con tarjeta aún no está confirmado en Stripe: completa el pago y vuelve a intentarlo.");
+  if (pi.amount !== Math.round(args.expectedTotalMxn * 100)) throw new Error(`El cobro de Stripe no coincide con el total ${args.what}.`);
+  const meta = pi.metadata ?? {};
+  for (const key of ["kyva_contract_id", "kyva_contest_id", "kyva_weekly_log_id"] as const) {
+    const v = meta[key];
+    if (!v) continue;
+    if (args.metadataKey === key && String(args.metadataValue) === v) continue;
+    throw new Error("El cobro de Stripe pertenece a otra operación.");
+  }
+  if (args.metadataKey && meta[args.metadataKey] && meta[args.metadataKey] !== String(args.metadataValue)) {
+    throw new Error("El cobro de Stripe pertenece a otra operación.");
+  }
+  // Un PaymentIntent real solo liquida una vez en todo KYVA.
+  const reused = await db
+    .select({ id: schema.payments.id })
+    .from(schema.payments)
+    .where(eq(schema.payments.stripePaymentIntentId, args.paymentIntentId))
+    .limit(1);
+  if (reused.length > 0) throw new Error("Este cobro de Stripe ya se registró en KYVA.");
+}
+
+/**
+ * Gate de tarjeta para las acciones que AÚN no tienen su propio flujo
+ * de Payment Element en el cliente (membresía, depósito a wallet y
+ * semana por hora): en vivo exigen un PaymentIntent real verificado;
+ * sin él, el pago con tarjeta se rechaza y queda SPEI (con
+ * comprobante y verificación de KYVA). En modo test no cambia nada:
+ * el camino simulado sigue vigente.
+ */
+async function requireLiveCardPaymentIntent(
+  db: Db,
+  cfg: PaymentConfig,
+  args: {
+    paymentIntentId: string;
+    expectedTotalMxn: number;
+    metadataKey?: "kyva_contract_id" | "kyva_contest_id" | "kyva_weekly_log_id";
+    metadataValue?: string;
+    what: string;
+    noCardMessage: string;
+  },
+): Promise<void> {
+  assertPayModeConfigured(cfg);
+  if (cfg.mode !== "live") return; // test: camino simulado de siempre
+  if (!args.paymentIntentId) throw new Error(args.noCardMessage);
+  const stripe = await getStripeClient(cfg); // lanza sin llaves live
+  await verifyCardPaymentIntent(db, stripe, args);
+}
+
+/**
+ * Reembolso en Stripe de un cobro REAL, antes de revertir el ledger.
+ * Solo se usa cuando el pago tiene un PaymentIntent real (no
+ * pi_test_): en vivo sin Stripe configurado LANZA y el ledger no se
+ * toca, para que el dinero no se dé por devuelto sin haber vuelto a
+ * la tarjeta del cliente. Los pagos simulados o por SPEI/OXXO no
+ * tienen nada que devolver en Stripe y revierten solo el ledger.
+ */
+async function refundRealStripeCharge(
+  pay: { stripePaymentIntentId: string },
+  refundableMxn: number,
+): Promise<void> {
+  if (!pay.stripePaymentIntentId || pay.stripePaymentIntentId.startsWith("pi_test_")) return;
+  const cfg = paymentProviderConfig();
+  assertStripeKeysMatchMode(cfg);
+  const stripe = await getStripeClient(cfg); // lanza en vivo sin llaves
+  if (!stripe) return; // test sin llaves: nada que devolver en Stripe
+  await createStripeRefund(stripe, { paymentIntentId: pay.stripePaymentIntentId, amountMxn: refundableMxn }, cfg);
+}
 
 function splitServicePayment(amount: number): { commission: number; proNet: number } {
   const commission = Math.round(amount * PAYMENT_PROVIDER.commissionRate);
@@ -1019,11 +1121,11 @@ async function settleContractPayment(
     })
     .where(eq(schema.contracts.id, contract.id));
   if (mode === "immediate") {
-    await notifyUser(ctx, db, contract.professionalId, "payment", `Pago confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote} Puedes verla en KYVA WALLET.`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote} Puedes verla en KYVA WALLET.` });
-    await notifyUser(ctx, db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}` });
+    await notifyUser(ctx, db, contract.professionalId, "payment", `Pago confirmado: ${moneyFmt(iva.total)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote} Puedes verla en KYVA WALLET.`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago confirmado: ${moneyFmt(iva.total)} por “${contract.title}”. Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA y registrada a tu nombre con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote} Puedes verla en KYVA WALLET.` });
+    await notifyUser(ctx, db, payerId, "payment", `Pago registrado: ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago registrado: ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. La liquidación del profesional (95%, ${moneyFmt(proNet)}) quedó garantizada con el folio ${payoutReference}; KYVA retiene solo su comisión del 5% (${moneyFmt(commission)}).${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}` });
   } else {
-    await notifyUser(ctx, db, contract.professionalId, "payment", `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido confirmado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote}` });
-    await notifyUser(ctx, db, payerId, "payment", `Pago protegido registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido registrado (entorno de pruebas): ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}` });
+    await notifyUser(ctx, db, contract.professionalId, "payment", `Pago protegido confirmado: ${moneyFmt(iva.total)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido confirmado: ${moneyFmt(iva.total)} por “${contract.title}”. Como es una relación nueva, tu liquidación neta de ${moneyFmt(proNet)} (95%, folio ${payoutReference}) quedó RETENIDA en KYVA ESCROW: se libera en cuanto el cliente apruebe tu entrega o automáticamente 48 horas después de que la marques entregada. La comisión KYVA del 5% es ${moneyFmt(commission)}.${ivaNote}` });
+    await notifyUser(ctx, db, payerId, "payment", `Pago protegido registrado: ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}`, `contract:${contract.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago protegido registrado: ${moneyFmt(iva.total)} por “${contract.title}”. Comprobante ${reference}. Tu dinero queda protegido con KYVA ESCROW: el profesional recibe su 95% (${moneyFmt(proNet)}) solo cuando apruebes la entrega, o automáticamente 48 horas después de la entrega si no respondes.${ivaNote}${discountApplied > 0 ? ` Se aplicó tu descuento de referido de ${moneyFmt(discountApplied)}: pagas ${moneyFmt(contract.amount - discountApplied)} en total y KYVA cubre la diferencia.` : ""}` });
   }
   // FASE 7 — copia al CEO de la compra (una sola, aunque el cobro
   // llegue por tarjeta, SPEI, OXXO, Mercado Pago o plan recurrente:
@@ -1034,7 +1136,7 @@ async function settleContractPayment(
       sourceId: pay!.id,
       subject: `[KYVA] Compra: contrato “${contract.title}” — ${moneyFmt(iva.total)}`,
       bodyText: ceoCopyBody("Compra de contrato", [
-        "Evento: pago de contrato (KYVA PAY, modo de pruebas).",
+        "Evento: pago de contrato (KYVA PAY).",
         `Contrato: “${contract.title}” (#${contract.id})`,
         `Cliente (pagó): ${await ceoPerson(db, payerId)}`,
         `Profesional (recibe): ${await ceoPerson(db, contract.professionalId)}`,
@@ -1680,11 +1782,11 @@ return [
     match: ["como pago", "como pagar", "metodos de pago", "formas de pago", "payment methods", "how do i pay", "how to pay", "tarjeta", "spei", "oxxo", "mercado pago", "pagar con"],
     es: {
       title: "Cómo se paga en KYVA",
-      body: "Se paga con KYVA PAY: tarjeta, SPEI, OXXO o Mercado Pago. Los pagos por SPEI y OXXO necesitan tu identidad verificada (INE) y un comprobante, y solo se liquidan cuando KYVA confirma que el dinero llegó. Hoy KYVA PAY está en modo de pruebas: no se mueve dinero real.",
+      body: "Se paga con KYVA PAY: tarjeta, SPEI, OXXO o Mercado Pago. Los pagos por SPEI y OXXO necesitan tu identidad verificada (INE) y un comprobante, y solo se liquidan cuando KYVA confirma que el dinero llegó. Los pagos con tarjeta se cobran con KYVA PAY (Stripe).",
     },
     en: {
       title: "How payments work on KYVA",
-      body: "You pay with KYVA PAY: card, SPEI bank transfer, OXXO cash or Mercado Pago. SPEI and OXXO payments need your verified identity (INE) and a receipt, and they only settle once KYVA confirms the money arrived. KYVA PAY is in test mode today: no real money moves.",
+      body: "You pay with KYVA PAY: card, SPEI bank transfer, OXXO cash or Mercado Pago. SPEI and OXXO payments need your verified identity (INE) and a receipt, and they only settle once KYVA confirms the money arrived. Card payments are charged with KYVA PAY (Stripe).",
     },
     links: ["help"],
   },
@@ -5654,14 +5756,16 @@ async function rawAll(db: Db, text: string): Promise<Array<Record<string, unknow
 
 // ---------- Mercado Pago + CFDI (facturación) ----------
 // Second payment rail, owner-chosen: Mercado Pago — card, MP account
-// balance and cash at OXXO with a payment slip. Like KYVA PAY/Stripe,
-// the rail runs in a clearly labeled TEST mode: charges are recorded
-// with their real references and no real money moves until the owner
-// pastes his Mercado Pago credentials in KYVA ADMIN and expressly
-// activates live charging. CFDI invoicing follows the same rule: the
-// full request → issue → cancel flow works in test mode with KYVA
-// test folios, and real SAT-stamped CFDIs start only when the owner
-// connects a PAC and each emisor loads their CSD certificates.
+// balance and cash at OXXO with a payment slip. FUERA DEL COBRO EN
+// VIVO: este rail nunca cobra de verdad (no hay integración con la
+// API de Mercado Pago: los pagos solo se registraban en modo de
+// pruebas). En vivo, createMpPayment RECHAZA cualquier pago por este
+// canal — tarjeta, cuenta MP y OXXO — con un error claro; quedan
+// la tarjeta por Stripe y SPEI con comprobante y verificación de
+// KYVA. CFDI invoicing follows the same rule: the full request →
+// issue → cancel flow works in test mode with KYVA test folios, and
+// real SAT-stamped CFDIs start only when the owner connects a PAC
+// and each emisor loads their CSD certificates.
 
 const MP_PROVIDER = {
   name: "Mercado Pago",
@@ -5743,7 +5847,7 @@ async function activateSubscriptionMp(db: Db, userId: number, plan: PlanKey, met
       sourceId: subPay!.id,
       subject: `[KYVA] Compra: membresía ${planDisplayName(plan)} — ${moneyFmt(price)}/mes`,
       bodyText: ceoCopyBody("Compra de membresía", [
-        "Evento: compra de membresía (KYVA PAY, modo de pruebas, vía Mercado Pago).",
+        "Evento: compra de membresía (KYVA PAY, vía Mercado Pago).",
         `Membresía: ${planDisplayName(plan)}`,
         `Usuario (pagó): ${await ceoPerson(db, userId)}`,
         `Precio final con IVA incluido: ${moneyFmt(price)}/mes`,
@@ -5764,7 +5868,7 @@ async function applyWalletDepositMp(db: Db, userId: number, gross: number, metho
   const bd = walletDepositBreakdown(gross);
   const [dep] = await db.insert(schema.walletDeposits).values({ userId, grossMxn: gross, feeMxn: bd.fee, feeIvaMxn: bd.feeIva, totalFeeMxn: bd.totalFee, netMxn: bd.net, method, reference }).returning({ id: schema.walletDeposits.id });
   await creditWallet(db, userId, bd.net);
-  await notifyUser(ctx, db, userId, "payment", `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET vía Mercado Pago (entorno de pruebas): ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${reference}.` });
+  await notifyUser(ctx, db, userId, "payment", `Depósito a tu KYVA WALLET vía Mercado Pago: ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET vía Mercado Pago: ${moneyFmt(gross)}, cargo por depósito 2%: ${moneyFmt(bd.fee)} + IVA 16% ${moneyFmt(bd.feeIva)} = ${moneyFmt(bd.totalFee)} descontados, acreditado: ${moneyFmt(bd.net)}. Comprobante ${reference}.` });
   // FASE 7 — copia al CEO del depósito en wallet (vía Mercado Pago).
   await bestEffort("ceo copy wallet deposit mp", async () =>
     notifyCeoCopy(ctx, db, {
@@ -5772,7 +5876,7 @@ async function applyWalletDepositMp(db: Db, userId: number, gross: number, metho
       sourceId: dep!.id,
       subject: `[KYVA] Compra: depósito a KYVA WALLET — ${moneyFmt(gross)}`,
       bodyText: ceoCopyBody("Depósito a KYVA WALLET", [
-        "Evento: depósito a KYVA WALLET (KYVA PAY, modo de pruebas, vía Mercado Pago).",
+        "Evento: depósito a KYVA WALLET (KYVA PAY, vía Mercado Pago).",
         `Usuario (depositó): ${await ceoPerson(db, userId)}`,
         `Monto bruto: ${moneyFmt(gross)}`,
         `Cargo por depósito 2%: ${moneyFmt(bd.fee)}`,
@@ -5823,7 +5927,7 @@ async function applyMpEffects(db: Db, mp: MpRow, ctx?: Ctx | null): Promise<void
   }
 }
 
-/** Confirms a Mercado Pago payment (test-mode stand-in for the webhook) and applies its effects. */
+/** Confirms a Mercado Pago payment (test-mode stand-in for the webhook; in live this is unreachable for new payments) and applies its effects. */
 async function confirmMpPaymentRow(db: Db, mp: MpRow, ctx?: Ctx | null): Promise<void> {
   await applyMpEffects(db, mp, ctx);
   await db
@@ -5880,7 +5984,7 @@ async function hasPendingVerification(db: Db, userId: number, kind: PaymentVerif
 }
 
 /** Settles an APPROVED weekly log: payment row + guaranteed 95/5 settlement + log marked paid. Shared by the card path and the SPEI verification approval. */
-async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number, method: PayMethod, ctx?: Ctx | null): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutReference: string; ivaMxn: number; totalMxn: number; baseMxn: number }> {
+async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number, method: PayMethod, ctx?: Ctx | null, opts?: { stripePaymentIntentId?: string }): Promise<{ paymentId: number; reference: string; commission: number; proNet: number; payoutReference: string; ivaMxn: number; totalMxn: number; baseMxn: number }> {
   const c = (await db.select().from(schema.contracts).where(eq(schema.contracts.id, log.contractId)).limit(1))[0];
   if (!c) throw new Error("Contratación no encontrada.");
   if (await isSuspended(db, c.professionalId)) {
@@ -5917,6 +6021,7 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
       proNetMxn: proNet,
       baseMxn: log.totalAmountMxn,
       ivaMxn: iva.iva,
+      stripePaymentIntentId: opts?.stripePaymentIntentId ?? "",
     })
     .returning({ id: schema.payments.id });
   const payoutReference = ref("KYVA-LIQ");
@@ -5940,8 +6045,8 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
   const paidLogs = await db.select().from(schema.weeklyLogs).where(eq(schema.weeklyLogs.contractId, c.id));
   const paidTotal = paidLogs.filter((l) => l.status === "paid").reduce((a, l) => a + l.totalAmountMxn, 0);
   await db.update(schema.contracts).set({ amount: paidTotal, updatedAt: now }).where(eq(schema.contracts.id, c.id));
-  await notifyUser(ctx, db, c.professionalId, "payment", `Semana pagada (entorno de pruebas): ${moneyFmt(iva.total)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Semana pagada (entorno de pruebas): ${moneyFmt(iva.total)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.` });
-  await notifyUser(ctx, db, payerId, "payment", `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago registrado (entorno de pruebas): ${moneyFmt(iva.total)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.` });
+  await notifyUser(ctx, db, c.professionalId, "payment", `Semana pagada: ${moneyFmt(iva.total)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Semana pagada: ${moneyFmt(iva.total)} por el registro semanal de “${c.title}” (semana del ${log.weekStart}). Tu liquidación neta de ${moneyFmt(proNet)} (95%) quedó GARANTIZADA con el folio ${payoutReference}; la comisión KYVA del 5% es ${moneyFmt(commission)}. Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.` });
+  await notifyUser(ctx, db, payerId, "payment", `Pago registrado: ${moneyFmt(iva.total)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Pago registrado: ${moneyFmt(iva.total)} por la semana del ${log.weekStart} de “${c.title}”. Comprobante ${reference}. El profesional recibe el 95% (${moneyFmt(proNet)}), garantizado con el folio ${payoutReference}; KYVA retiene su 5% (${moneyFmt(commission)}). Precio base ${moneyFmt(log.totalAmountMxn)} + IVA 16% ${moneyFmt(iva.iva)} = total ${moneyFmt(iva.total)}.` });
   // FASE 7 — copia al CEO del pago semanal (contrato por hora). Una
   // sola por semana: el registro ya quedó marcado como pagado.
   await bestEffort("ceo copy weekly log payment", async () =>
@@ -5950,7 +6055,7 @@ async function settleWeeklyLogPayment(db: Db, log: WeeklyLogRow, payerId: number
       sourceId: pay!.id,
       subject: `[KYVA] Compra: semana del ${log.weekStart} de “${c.title}” — ${moneyFmt(iva.total)}`,
       bodyText: ceoCopyBody("Pago de registro semanal (contrato por hora)", [
-        "Evento: pago de una semana trabajada (KYVA PAY, modo de pruebas).",
+        "Evento: pago de una semana trabajada (KYVA PAY).",
         `Contrato: “${c.title}” (#${c.id}) · Semana del ${log.weekStart}`,
         `Cliente (pagó): ${await ceoPerson(db, payerId)}`,
         `Profesional (recibe): ${await ceoPerson(db, c.professionalId)}`,
@@ -6515,17 +6620,20 @@ async function refundContestEscrow(
     : undefined;
   if (!pay || pay.status !== "confirmed_test") return false;
   const refundable = refundableAmount(pay);
+  // Cobro real: primero vuelve a la tarjeta en Stripe; en vivo sin
+  // Stripe configurado esto lanza y el ledger no se toca.
+  await refundRealStripeCharge(pay, refundable);
   await db.batch([
     db.update(schema.payments).set({ status: "refunded_test" }).where(eq(schema.payments.id, pay.id)),
     db.update(schema.contests).set({ status: terminalStatus, escrowStatus: "refunded", closeReason: reason, updatedAt: new Date() }).where(eq(schema.contests.id, c.id)),
     db.update(schema.contestSettlements).set({ status: "reversed", updatedAt: new Date() }).where(eq(schema.contestSettlements.contestId, c.id)),
   ]);
-  await notifyUser(ctx, db, c.clientId, "payment", `Reembolso ejecutado (entorno de pruebas) en tu concurso “${c.title}”: se te devolvió el 100% de lo que pagaste por el premio, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. Motivo: ${reason}`, `contest:${c.id}`, {
+  await notifyUser(ctx, db, c.clientId, "payment", `Reembolso ejecutado en tu concurso “${c.title}”: se te devolvió el 100% de lo que pagaste por el premio, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. Motivo: ${reason}`, `contest:${c.id}`, {
     kind: "payment",
     subject: "KYVA PAY: reembolso del premio de tu concurso",
-    bodyText: `Reembolso ejecutado (entorno de pruebas) en tu concurso “${c.title}”: se te devolvió el 100% de lo que pagaste por el premio, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}.\n\nMotivo: ${reason}`,
+    bodyText: `Reembolso ejecutado en tu concurso “${c.title}”: se te devolvió el 100% de lo que pagaste por el premio, ${moneyFmt(refundable)}, a tu método de pago original. Comprobante ${pay.reference}.\n\nMotivo: ${reason}`,
     subjectEn: "KYVA PAY: refund of your contest prize",
-    bodyTextEn: `Refund completed (test environment) for your contest "${c.title}": 100% of what you paid for the prize, ${moneyFmt(refundable)}, was returned to your original payment method. Receipt ${pay.reference}.\n\nReason: ${reason}`,
+    bodyTextEn: `Refund completed for your contest "${c.title}": 100% of what you paid for the prize, ${moneyFmt(refundable)}, was returned to your original payment method. Receipt ${pay.reference}.\n\nReason: ${reason}`,
     sourceId: c.id,
   });
   // FASE 7 — copia al CEO del reembolso del premio del concurso.
@@ -6536,7 +6644,7 @@ async function refundContestEscrow(
       sourceId: c.id,
       subject: `[KYVA] Reembolso: premio del concurso “${c.title}” — ${moneyFmt(refundable)}`,
       bodyText: ceoCopyBody("Reembolso del premio de concurso", [
-        "Evento: reembolso del premio retenido en KYVA ESCROW (entorno de pruebas).",
+        "Evento: reembolso del premio retenido en KYVA ESCROW.",
         `Concurso: “${c.title}” (#${c.id})`,
         `Cliente (recibe la devolución): ${await ceoPerson(db, c.clientId)}`,
         `Premio base: ${moneyFmt(pay.baseMxn > 0 ? pay.baseMxn : c.prizeMxn)}`,
@@ -8712,8 +8820,8 @@ export const Actions = {
   // membresía activa participan con entradas (máx. 3 por concurso);
   // el cliente elige una ganadora y el 95% del premio se liquida a
   // su nombre (5% KYVA); sin ganador, el premio se reembolsa al
-  // cliente al 100%. Todo en modo de pruebas, como KYVA PAY (fase 3):
-  // ningún dinero real se mueve; el pago con tarjeta se verifica en
+  // cliente al 100%. En vivo el premio se cobra de verdad; en pruebas
+  // no se mueve dinero real. El pago con tarjeta se verifica en
   // Stripe cuando hay llave configurada, igual que payContract.
 
   createContest: defineAction({
@@ -8800,7 +8908,7 @@ export const Actions = {
   }),
 
   payContestPrize: defineAction({
-    description: "KYVA PAY test-mode checkout for a contest prize: charges prize + 16% VAT, holds the full prize in KYVA ESCROW and opens the contest for entries. With a Stripe key configured the card PaymentIntent is verified first (succeeded, exact total, this contest), exactly like payContract; without one the simulated test charge is recorded. No real money moves in test mode.",
+    description: "KYVA PAY checkout for a contest prize: charges prize + 16% VAT, holds the full prize in KYVA ESCROW and opens the contest for entries. The card PaymentIntent is verified first (succeeded, exact total, this contest), exactly like payContract; in test mode without keys the simulated charge is recorded. In live mode without live keys the prize payment is rejected, never simulated.",
     request: z.object({
       contestId: z.number().int().positive(),
       userId: z.number().int().positive(),
@@ -8819,22 +8927,21 @@ export const Actions = {
       const existing = await db.select({ id: schema.payments.id }).from(schema.payments).where(and(eq(schema.payments.contestId, c.id), eq(schema.payments.status, "confirmed_test"))).limit(1);
       if (existing.length > 0) throw new Error("El premio de este concurso ya fue registrado (protección contra pagos duplicados).");
       if (await isSuspended(db, args.userId)) throw new Error(SUSPENDED_MSG);
-      // Fase 3 / D2, mismo candado que payContract: con Stripe
-      // configurado el PaymentIntent debe existir, estar succeeded,
-      // cobrar el total exacto (premio + IVA) y pertenecer a este
-      // concurso. Sin PaymentIntent no se abre nada.
+      // Mismo candado que payContract: el PaymentIntent debe
+      // existir, estar succeeded, cobrar el total exacto (premio +
+      // IVA) y pertenecer a este concurso. Sin PaymentIntent no se
+      // abre nada. En vivo sin llaves live se rechaza.
       const iva = addIva(c.prizeMxn);
       const { commission, proNet } = splitServicePayment(c.prizeMxn);
       const cfg = paymentProviderConfig();
       const stripe = await getStripeClient(cfg);
-      if (stripe) {
-        if (!args.paymentIntentId) throw new Error("Falta el cobro con tarjeta: completa el pago en Stripe y vuelve a intentarlo.");
-        if (args.paymentIntentId.startsWith("pi_test_")) throw new Error("El cobro con tarjeta no es un PaymentIntent real de Stripe: completa el pago y vuelve a intentarlo.");
-        const pi = await stripe.paymentIntents.retrieve(args.paymentIntentId);
-        if (pi.status !== "succeeded") throw new Error("El cobro con tarjeta aún no está confirmado en Stripe: completa el pago y vuelve a intentarlo.");
-        if (pi.amount !== Math.round(iva.total * 100)) throw new Error("El cobro de Stripe no coincide con el total del premio de este concurso.");
-        if (pi.metadata?.kyva_contest_id && pi.metadata.kyva_contest_id !== String(c.id)) throw new Error("El cobro de Stripe pertenece a otro concurso.");
-      }
+      await verifyCardPaymentIntent(db, stripe, {
+        paymentIntentId: args.paymentIntentId,
+        expectedTotalMxn: iva.total,
+        metadataKey: "kyva_contest_id",
+        metadataValue: String(c.id),
+        what: "del premio de este concurso",
+      });
       const reference = ref("KYVA-PAY");
       const [pay] = await db
         .insert(schema.payments)
@@ -8858,12 +8965,12 @@ export const Actions = {
         .update(schema.contests)
         .set({ status: "open", escrowStatus: "held", paymentId: pay!.id, updatedAt: new Date() })
         .where(eq(schema.contests.id, c.id));
-      await notifyUser(ctx, db, args.userId, "payment", `Premio pagado (entorno de pruebas): ${moneyFmt(iva.total)} por tu concurso “${c.title}” (premio base ${moneyFmt(c.prizeMxn)} + IVA 16% ${moneyFmt(iva.iva)}). Comprobante ${reference}. El premio queda RETENIDO en KYVA ESCROW: la ganadora recibirá su 95% (${moneyFmt(proNet)}) cuando la elijas; si no hay ganadora, se te devuelve el 100%. Tu concurso ya está abierto y recibe participaciones hasta el ${c.deadlineAt.toLocaleDateString("es-MX")}.`, `contest:${c.id}`, {
+      await notifyUser(ctx, db, args.userId, "payment", `Premio pagado: ${moneyFmt(iva.total)} por tu concurso “${c.title}” (premio base ${moneyFmt(c.prizeMxn)} + IVA 16% ${moneyFmt(iva.iva)}). Comprobante ${reference}. El premio queda RETENIDO en KYVA ESCROW: la ganadora recibirá su 95% (${moneyFmt(proNet)}) cuando la elijas; si no hay ganadora, se te devuelve el 100%. Tu concurso ya está abierto y recibe participaciones hasta el ${c.deadlineAt.toLocaleDateString("es-MX")}.`, `contest:${c.id}`, {
         kind: "payment",
         subject: "KYVA PAY: premio de tu concurso en escrow",
-        bodyText: `Premio pagado (entorno de pruebas): ${moneyFmt(iva.total)} por tu concurso “${c.title}” (premio base ${moneyFmt(c.prizeMxn)} + IVA 16% ${moneyFmt(iva.iva)}). Comprobante ${reference}.\n\nEl premio queda RETENIDO en KYVA ESCROW: la ganadora recibirá su 95% (${moneyFmt(proNet)}) cuando la elijas; si no hay ganadora, se te devuelve el 100%. Tu concurso ya está abierto y recibe participaciones hasta el ${c.deadlineAt.toLocaleDateString("es-MX")}.`,
+        bodyText: `Premio pagado: ${moneyFmt(iva.total)} por tu concurso “${c.title}” (premio base ${moneyFmt(c.prizeMxn)} + IVA 16% ${moneyFmt(iva.iva)}). Comprobante ${reference}.\n\nEl premio queda RETENIDO en KYVA ESCROW: la ganadora recibirá su 95% (${moneyFmt(proNet)}) cuando la elijas; si no hay ganadora, se te devuelve el 100%. Tu concurso ya está abierto y recibe participaciones hasta el ${c.deadlineAt.toLocaleDateString("es-MX")}.`,
         subjectEn: "KYVA PAY: your contest prize is in escrow",
-        bodyTextEn: `Prize paid (test environment): ${moneyFmt(iva.total)} for your contest "${c.title}" (base prize ${moneyFmt(c.prizeMxn)} + 16% VAT ${moneyFmt(iva.iva)}). Receipt ${reference}.\n\nThe prize stays HELD in KYVA ESCROW: the winner gets their 95% (${moneyFmt(proNet)}) when you pick them; if there is no winner, you get 100% back. Your contest is now open for entries until ${c.deadlineAt.toLocaleDateString("es-MX")}.`,
+        bodyTextEn: `Prize paid: ${moneyFmt(iva.total)} for your contest "${c.title}" (base prize ${moneyFmt(c.prizeMxn)} + 16% VAT ${moneyFmt(iva.iva)}). Receipt ${reference}.\n\nThe prize stays HELD in KYVA ESCROW: the winner gets their 95% (${moneyFmt(proNet)}) when you pick them; if there is no winner, you get 100% back. Your contest is now open for entries until ${c.deadlineAt.toLocaleDateString("es-MX")}.`,
         sourceId: c.id,
       });
       // FASE 7 — copia al CEO del pago del premio del concurso.
@@ -8873,7 +8980,7 @@ export const Actions = {
           sourceId: pay!.id,
           subject: `[KYVA] Compra: premio del concurso “${c.title}” — ${moneyFmt(iva.total)}`,
           bodyText: ceoCopyBody("Pago del premio de concurso", [
-            "Evento: pago del premio de un concurso (KYVA PAY, modo de pruebas).",
+            "Evento: pago del premio de un concurso (KYVA PAY).",
             `Concurso: “${c.title}” (#${c.id})`,
             `Cliente (pagó): ${await ceoPerson(db, args.userId)}`,
             `Premio base: ${moneyFmt(c.prizeMxn)}`,
@@ -11000,7 +11107,7 @@ export const Actions = {
   }),
 
   payContract: defineAction({
-    description: "KYVA PAY test-mode checkout: records the service payment, confirms the contract and — in the same flow — creates the professional's settlement (payouts ledger) for exactly the 95% net with its own folio, then notifies both parties. Double track: a professional with a verified track record (or a repeat client) settles immediately as guaranteed; a new relationship settles as KYVA ESCROW held, released on delivery approval or automatically 48 h after delivery. An invited user on their first hire gets the KYVA-funded referral discount. No real money moves in the test environment; in live mode the same settlement is the Stripe Connect destination transfer.",
+    description: "KYVA PAY checkout: records the service payment, confirms the contract and — in the same flow — creates the professional's settlement (payouts ledger) for exactly the 95% net with its own folio, then notifies both parties. Double track: a professional with a verified track record (or a repeat client) settles immediately as guaranteed; a new relationship settles as KYVA ESCROW held, released on delivery approval or automatically 48 h after delivery. An invited user on their first hire gets the KYVA-funded referral discount. Card payments are verified in Stripe before settling; in live mode without live keys the checkout is rejected, never simulated. SPEI payments stay in verification until KYVA confirms the money arrived.",
     request: z.object({
       contractId: z.number().int().positive(),
       userId: z.number().int().positive(),
@@ -11012,11 +11119,12 @@ export const Actions = {
       // settles when KYVA confirms the money really arrived.
       payerName: z.string().trim().max(120).default(""),
       transferKey: z.string().trim().max(60).default(""),
-      // FASE 3: el PaymentIntent de Stripe ya confirmado en el
-      // navegador con el Payment Element (pi_...). Cuando hay llave
-      // de pruebas, el servidor lo verifica en Stripe (estado,
-      // monto y contratación) antes de liquidar; sin llave, un
-      // pi_test_... simulado se acepta y se registra como tal.
+      // El PaymentIntent de Stripe ya confirmado en el navegador
+      // con el Payment Element (pi_...). El servidor lo verifica en
+      // Stripe (estado, monto y contratación) antes de liquidar; sin
+      // llave en modo test, un pi_test_... simulado se acepta y se
+      // registra como tal. En vivo sin llaves live el cobro se
+      // rechaza y no se registra nada.
       paymentIntentId: z.string().trim().max(80).default(""),
       proofImage: z
         .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
@@ -11077,25 +11185,25 @@ export const Actions = {
         ctx.invalidateQueries();
         return { paymentId: 0, reference, commission: 0, proNet: 0, payoutId: 0, payoutReference: "", mode: "verification", discountApplied: 0, pendingVerification: true, verificationId: v!.id, totalMxn: iva.total, baseMxn: c.amount, ivaMxn: iva.iva };
       }
-      // FASE 3 / D2: con tarjeta y Stripe configurado, el cobro es
-      // obligatorio y se verifica en Stripe ANTES de liquidar: el
-      // PaymentIntent debe existir, estar `succeeded`, cobrar el
-      // total exacto (base + IVA) y pertenecer a esta contratación.
-      // Sin PaymentIntent no se liquida nada: un pago sin verificar
-      // no puede crear la liquidación del 95%. Un id inventado, de
-      // otra contratación o simulado (pi_test_...) tampoco liquida.
-      // Sin Stripe configurado sigue vigente el camino simulado.
+      // Con tarjeta, el cobro se verifica en Stripe ANTES de
+      // liquidar: el PaymentIntent debe existir, estar `succeeded`,
+      // cobrar el total exacto (base + IVA) y pertenecer a esta
+      // contratación. Sin PaymentIntent no se liquida nada: un pago
+      // sin verificar no puede crear la liquidación del 95%. Un id
+      // inventado, de otra contratación o simulado (pi_test_...)
+      // tampoco liquida. En vivo, getStripeClient lanza sin llaves
+      // live y no se registra nada; en test sin llaves sigue
+      // vigente el camino simulado.
       if (args.method === "card") {
         const cfg = paymentProviderConfig();
         const stripe = await getStripeClient(cfg);
-        if (stripe) {
-          if (!args.paymentIntentId) throw new Error("Falta el cobro con tarjeta: completa el pago en Stripe y vuelve a intentarlo.");
-          if (args.paymentIntentId.startsWith("pi_test_")) throw new Error("El cobro con tarjeta no es un PaymentIntent real de Stripe: completa el pago y vuelve a intentarlo.");
-          const pi = await stripe.paymentIntents.retrieve(args.paymentIntentId);
-          if (pi.status !== "succeeded") throw new Error("El cobro con tarjeta aún no está confirmado en Stripe: completa el pago y vuelve a intentarlo.");
-          if (pi.amount !== Math.round(iva.total * 100)) throw new Error("El cobro de Stripe no coincide con el total de esta contratación.");
-          if (pi.metadata?.kyva_contract_id && pi.metadata.kyva_contract_id !== String(c.id)) throw new Error("El cobro de Stripe pertenece a otra contratación.");
-        }
+        await verifyCardPaymentIntent(db, stripe, {
+          paymentIntentId: args.paymentIntentId,
+          expectedTotalMxn: iva.total,
+          metadataKey: "kyva_contract_id",
+          metadataValue: String(c.id),
+          what: "de esta contratación",
+        });
       }
       const settled = await settleContractPayment(db, c, args.userId, args.method, ctx, {
         stripePaymentIntentId: args.paymentIntentId,
@@ -11586,7 +11694,7 @@ export const Actions = {
   }),
 
   payWeeklyLog: defineAction({
-    description: "KYVA PAY test-mode payment of an APPROVED weekly log: records the payment with the same 95/5 split (5% KYVA commission, 95% professional net) and creates the professional's guaranteed settlement in the same flow — the client's approval of the log is the delivery approval, so no escrow hold applies. No real money moves in test mode.",
+    description: "KYVA PAY payment of an APPROVED weekly log: records the payment with the same 95/5 split (5% KYVA commission, 95% professional net) and creates the professional's guaranteed settlement in the same flow — the client's approval of the log is the delivery approval, so no escrow hold applies. No real money moves in test mode.",
     request: z.object({
       userId: z.number().int().positive(),
       weeklyLogId: z.number().int().positive(),
@@ -11599,6 +11707,10 @@ export const Actions = {
       proofImage: z
         .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
         .optional(),
+      // En vivo: el PaymentIntent de Stripe ya confirmado (pi_...).
+      // Estas acciones aún no tienen flujo de Payment Element en el
+      // cliente; sin PI, la tarjeta se rechaza en vivo y queda SPEI.
+      paymentIntentId: z.string().trim().max(80).default(""),
     }),
     response: z.object({ paymentId: z.number(), reference: z.string(), commission: z.number(), proNet: z.number(), payoutReference: z.string(), pendingVerification: z.boolean(), verificationId: z.number(), totalMxn: z.number(), baseMxn: z.number(), ivaMxn: z.number() }),
     async handler(ctx, args) {
@@ -11648,7 +11760,18 @@ export const Actions = {
         ctx.invalidateQueries();
         return { paymentId: 0, reference, commission: 0, proNet: 0, payoutReference: "", pendingVerification: true, verificationId: v!.id, totalMxn: addIva(log.totalAmountMxn).total, baseMxn: log.totalAmountMxn, ivaMxn: addIva(log.totalAmountMxn).iva };
       }
-      const settled = await settleWeeklyLogPayment(db, log, args.userId, args.method, ctx);
+      // En vivo, la tarjeta exige un cobro real verificado en Stripe.
+      await requireLiveCardPaymentIntent(db, paymentProviderConfig(), {
+        paymentIntentId: args.paymentIntentId,
+        expectedTotalMxn: addIva(log.totalAmountMxn).total,
+        metadataKey: "kyva_weekly_log_id",
+        metadataValue: String(log.id),
+        what: "de esta semana",
+        noCardMessage: "En vivo, el pago con tarjeta de la semana aún no está disponible: paga por SPEI y KYVA verificará tu comprobante antes de marcar la semana como pagada.",
+      });
+      const settled = await settleWeeklyLogPayment(db, log, args.userId, args.method, ctx, {
+        stripePaymentIntentId: args.paymentIntentId,
+      });
       ctx.invalidateQueries();
       return { ...settled, pendingVerification: false, verificationId: 0 };
     },
@@ -11657,7 +11780,7 @@ export const Actions = {
   // ---------- subscriptions ----------
 
   subscribe: defineAction({
-    description: "Activates a KYVA membership through the KYVA PAY test checkout: KYVA CLIENT or KYVA PROFESSIONAL at $75 MXN/month, KYVA BUSINESS (company accounts only, both sides) at $120 MXN/month. Prices are FINAL with 16% IVA included; only the base is KYVA revenue.",
+    description: "Activates a KYVA membership through KYVA PAY: KYVA CLIENT or KYVA PROFESSIONAL at $75 MXN/month, KYVA BUSINESS (company accounts only, both sides) at $120 MXN/month. Prices are FINAL with 16% IVA included; only the base is KYVA revenue. In live mode a card payment requires a verified Stripe PaymentIntent; without one the card payment is rejected and SPEI remains. SPEI payments stay in verification until KYVA confirms the money arrived.",
     request: z.object({
       userId: z.number().int().positive(),
       plan: z.enum(["client", "professional", "company"]),
@@ -11670,6 +11793,10 @@ export const Actions = {
       proofImage: z
         .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
         .optional(),
+      // En vivo: el PaymentIntent de Stripe ya confirmado (pi_...).
+      // Estas acciones aún no tienen flujo de Payment Element en el
+      // cliente; sin PI, la tarjeta se rechaza en vivo y queda SPEI.
+      paymentIntentId: z.string().trim().max(80).default(""),
     }),
     response: z.object({ subscription: subscriptionShape.nullable(), reference: z.string(), pendingVerification: z.boolean(), verificationId: z.number(), totalMxn: z.number(), baseMxn: z.number(), ivaMxn: z.number() }),
     async handler(ctx, args) {
@@ -11724,6 +11851,13 @@ export const Actions = {
         ctx.invalidateQueries();
         return { subscription: null, reference, pendingVerification: true, verificationId: v!.id, totalMxn: price, baseMxn: base, ivaMxn: iva };
       }
+      // En vivo, la tarjeta exige un cobro real verificado en Stripe.
+      await requireLiveCardPaymentIntent(db, paymentProviderConfig(), {
+        paymentIntentId: args.paymentIntentId,
+        expectedTotalMxn: price,
+        what: "de esta membresía",
+        noCardMessage: "En vivo, el pago con tarjeta de la membresía aún no está disponible: paga por SPEI y KYVA verificará tu comprobante antes de activar la membresía.",
+      });
       const reference = ref("KYVA-SUB");
       // Subscriptions go 100% to KYVA on the BASE (no professional
       // split): the base is recorded as platform revenue on the payment
@@ -11740,6 +11874,7 @@ export const Actions = {
         proNetMxn: 0,
         baseMxn: base,
         ivaMxn: iva,
+        stripePaymentIntentId: args.paymentIntentId,
       }).returning({ id: schema.payments.id });
       const now = new Date();
       const end = new Date(now.getTime() + 30 * 864e5);
@@ -11774,7 +11909,7 @@ export const Actions = {
           sourceId: subPay!.id,
           subject: `[KYVA] Compra: membresía ${planDisplayName(args.plan)} — ${moneyFmt(price)}/mes`,
           bodyText: ceoCopyBody("Compra de membresía", [
-            "Evento: compra de membresía (KYVA PAY, modo de pruebas).",
+            "Evento: compra de membresía (KYVA PAY).",
             `Membresía: ${planDisplayName(args.plan)}`,
             `Usuario (pagó): ${await ceoPerson(db, args.userId)}`,
             `Precio final con IVA incluido: ${moneyFmt(price)}/mes`,
@@ -12142,7 +12277,7 @@ export const Actions = {
   }),
 
   depositWallet: defineAction({
-    description: "Funds the client's KYVA WALLET: a transparent 2% deposit fee goes to KYVA, plus 16% IVA on that fee, and the net is credited to the wallet balance (deposit $1,000 → fee $20 + IVA $3.20 = $23.20 discounted, $976.80 credited). KYVA PAY test mode — a recorded test deposit, no real charge.",
+    description: "Funds the client's KYVA WALLET: a transparent 2% deposit fee goes to KYVA, plus 16% IVA on that fee, and the net is credited to the wallet balance (deposit $1,000 → fee $20 + IVA $3.20 = $23.20 discounted, $976.80 credited). In live mode a card deposit requires a verified Stripe PaymentIntent; without one the card deposit is rejected and SPEI remains. SPEI deposits stay in verification until KYVA confirms the money arrived.",
     request: z.object({
       userId: z.number().int().positive(),
       amount: z.number().int().min(50).max(100000),
@@ -12155,6 +12290,10 @@ export const Actions = {
       proofImage: z
         .object({ dataBase64: z.string().min(100).max(8_000_000), mimeType: z.string().max(40) })
         .optional(),
+      // En vivo: el PaymentIntent de Stripe ya confirmado (pi_...).
+      // Estas acciones aún no tienen flujo de Payment Element en el
+      // cliente; sin PI, la tarjeta se rechaza en vivo y queda SPEI.
+      paymentIntentId: z.string().trim().max(80).default(""),
     }),
     response: z.object({ depositId: z.number(), reference: z.string(), grossMxn: z.number(), feeMxn: z.number(), feeIvaMxn: z.number(), totalFeeMxn: z.number(), netMxn: z.number(), balance: z.number(), pendingVerification: z.boolean(), verificationId: z.number() }),
     async handler(ctx, args) {
@@ -12213,6 +12352,13 @@ export const Actions = {
         ctx.invalidateQueries();
         return { depositId: 0, reference, grossMxn: args.amount, feeMxn: walletDepositBreakdown(args.amount).fee, feeIvaMxn: walletDepositBreakdown(args.amount).feeIva, totalFeeMxn: walletDepositBreakdown(args.amount).totalFee, netMxn: walletDepositBreakdown(args.amount).net, balance: meRow[0]?.walletBalanceMxn ?? 0, pendingVerification: true, verificationId: v!.id };
       }
+      // En vivo, la tarjeta exige un cobro real verificado en Stripe.
+      await requireLiveCardPaymentIntent(db, paymentProviderConfig(), {
+        paymentIntentId: args.paymentIntentId,
+        expectedTotalMxn: args.amount,
+        what: "de este depósito",
+        noCardMessage: "En vivo, el depósito con tarjeta aún no está disponible: deposita por SPEI y KYVA verificará tu comprobante antes de acreditarlo a tu wallet.",
+      });
       // IVA (migración 0046): 16% IVA on the 2% deposit fee.
       const bd = walletDepositBreakdown(args.amount);
       const feeMxn = bd.fee;
@@ -12245,7 +12391,7 @@ export const Actions = {
       const balance = (me[0]?.walletBalanceMxn ?? 0) + netMxn;
       await db.update(schema.users).set({ walletBalanceMxn: balance }).where(eq(schema.users.id, args.userId));
       await bestEffort("depositWallet notify", () =>
-        notifyUser(ctx, db, args.userId, "payment", `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN + IVA 16% ${bd.feeIva.toLocaleString("es-MX")} MXN = ${bd.totalFee.toLocaleString("es-MX")} MXN descontados, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET (entorno de pruebas): ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN + IVA 16% ${bd.feeIva.toLocaleString("es-MX")} MXN = ${bd.totalFee.toLocaleString("es-MX")} MXN descontados, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.` }));
+        notifyUser(ctx, db, args.userId, "payment", `Depósito a tu KYVA WALLET: ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN + IVA 16% ${bd.feeIva.toLocaleString("es-MX")} MXN = ${bd.totalFee.toLocaleString("es-MX")} MXN descontados, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Depósito a tu KYVA WALLET: ${args.amount.toLocaleString("es-MX")} MXN, cargo por depósito 2%: ${feeMxn.toLocaleString("es-MX")} MXN + IVA 16% ${bd.feeIva.toLocaleString("es-MX")} MXN = ${bd.totalFee.toLocaleString("es-MX")} MXN descontados, acreditado: ${netMxn.toLocaleString("es-MX")} MXN. Comprobante ${reference}.` }));
       // FASE 7 — copia al CEO del depósito en wallet (tarjeta). La vía
       // SPEI no acredita aquí: queda pendiente de verificación y su
       // copia sale al aprobarse en applyPaymentVerification.
@@ -12255,7 +12401,7 @@ export const Actions = {
           sourceId: d!.id,
           subject: `[KYVA] Compra: depósito a KYVA WALLET — ${moneyFmt(args.amount)}`,
           bodyText: ceoCopyBody("Depósito a KYVA WALLET", [
-            "Evento: depósito a KYVA WALLET (KYVA PAY, modo de pruebas).",
+            "Evento: depósito a KYVA WALLET (KYVA PAY).",
             `Usuario (depositó): ${await ceoPerson(db, args.userId)}`,
             `Monto bruto: ${moneyFmt(args.amount)}`,
             `Cargo por depósito 2%: ${moneyFmt(feeMxn)}`,
@@ -12290,16 +12436,16 @@ export const Actions = {
       for (const a of admins) {
         await notify(db, a.id, "payment", `Solicitud de conexión de cobros (Stripe Connect): el usuario #${args.userId} pidió vincular su cuenta de liquidación.`, "admin");
       }
-      await notifyUser(ctx, db, args.userId, "payment", "Recibimos tu solicitud para conectar tus cobros con Stripe Connect. La cuenta de la plataforma ya está conectada; cuando se active el cobro real completarás tu registro seguro directamente en Stripe (KYVA nunca te pedirá tu tarjeta o cuenta bancaria por chat). Por ahora KYVA PAY sigue en modo de pruebas y no se mueve dinero real.", "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: "Recibimos tu solicitud para conectar tus cobros con Stripe Connect. La cuenta de la plataforma ya está conectada; cuando se active el cobro real completarás tu registro seguro directamente en Stripe (KYVA nunca te pedirá tu tarjeta o cuenta bancaria por chat). Por ahora KYVA PAY sigue en modo de pruebas y no se mueve dinero real." });
+      await notifyUser(ctx, db, args.userId, "payment", "Recibimos tu solicitud para conectar tus cobros con Stripe Connect. Completarás tu registro seguro directamente en Stripe (KYVA nunca te pedirá tu tarjeta o cuenta bancaria por chat).", "wallet", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: "Recibimos tu solicitud para conectar tus cobros con Stripe Connect. Completarás tu registro seguro directamente en Stripe (KYVA nunca te pedirá tu tarjeta o cuenta bancaria por chat)." });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
   }),
 
-  // ---------- FASE 3: Stripe Connect real (test) + PayPal Sandbox + retiros ----------
+  // ---------- KYVA PAY: Stripe Connect + PayPal + retiros (cobro en vivo) ----------
 
   paymentProviderStatus: defineAction({
-    description: "Public KYVA PAY provider status: test/live mode, whether Stripe test keys and PayPal sandbox credentials are configured, and the publishable key the browser needs for the Payment Element (publishable keys are safe to expose; secret keys never leave the server).",
+    description: "Public KYVA PAY provider status: live/test mode, whether Stripe live keys and PayPal credentials are configured, and the publishable key the browser needs for the Payment Element (publishable keys are safe to expose; secret keys never leave the server). Without an explicit KYVA_PAY_MODE the mode reports as unconfigured and payments are rejected.",
     request: z.object({}),
     response: z.object({
       mode: z.string(),
@@ -12312,7 +12458,7 @@ export const Actions = {
     async handler() {
       const cfg = paymentProviderConfig();
       return {
-        mode: cfg.mode,
+        mode: cfg.modeConfigured ? cfg.mode : "unconfigured",
         liveCharges: cfg.liveCharges,
         stripeConfigured: cfg.stripeConfigured,
         stripePublishableKey: cfg.stripeConfigured ? cfg.stripePublishableKey : "",
@@ -12323,7 +12469,7 @@ export const Actions = {
   }),
 
   createContractPaymentIntent: defineAction({
-    description: "Creates the Stripe destination-charge PaymentIntent for a contract checkout (total = base + 16% IVA; application_fee_amount = 5% of the base; transfer to the professional's connected Stripe account when they have one). Returns the clientSecret for the Payment Element — the card number is typed only in Stripe's element, never in KYVA's own inputs. Without Stripe test keys it returns a simulated intent (pi_test_...) and the checkout falls back to the recorded test payment.",
+    description: "Creates the Stripe destination-charge PaymentIntent for a contract checkout (total = base + 16% IVA; application_fee_amount = 5% of the base; transfer to the professional's connected Stripe account when they have one). Returns the clientSecret for the Payment Element — the card number is typed only in Stripe's element, never in KYVA's own inputs. In test mode without Stripe keys it returns a simulated intent (pi_test_...) and the checkout falls back to the recorded test payment. In live mode without live keys it is rejected: payments are never simulated.",
     request: z.object({
       contractId: z.number().int().positive(),
       userId: z.number().int().positive(),
@@ -12364,7 +12510,7 @@ export const Actions = {
         professionalId: c.professionalId,
         reference: ref("KYVA-PAY"),
       });
-      const pi = await createDestinationPaymentIntent(stripe, charge);
+      const pi = await createDestinationPaymentIntent(stripe, charge, cfg);
       ctx.invalidateQueries();
       return {
         paymentIntentId: pi.paymentIntentId,
@@ -12382,7 +12528,7 @@ export const Actions = {
   }),
 
   createStripeOnboardingLink: defineAction({
-    description: "Starts real Stripe Express onboarding for a professional: creates their Express account (or reuses the stored one) and returns the Stripe-hosted onboarding URL, where they enter their bank details. KYVA never sees those details. Without Stripe test keys it records the request only (same as requestStripeOnboarding) and returns no URL.",
+    description: "Starts real Stripe Express onboarding for a professional: creates their Express account (or reuses the stored one) and returns the Stripe-hosted onboarding URL, where they enter their bank details. KYVA never sees those details. In test mode without Stripe keys it records the request only (same as requestStripeOnboarding) and returns no URL. In live mode without live keys it is rejected.",
     request: z.object({
       userId: z.number().int().positive(),
       refreshUrl: z.string().trim().max(500).default(""),
@@ -12407,7 +12553,7 @@ export const Actions = {
       }
       let accountId = prof.stripeAccountId ?? "";
       if (!accountId) {
-        const acct = await createExpressAccount(stripe, { email: me?.email ?? "" });
+        const acct = await createExpressAccount(stripe, { email: me?.email ?? "" }, cfg);
         accountId = acct.accountId;
         await db.update(schema.profiles).set({ stripeAccountId: accountId, payoutRequestedAt: new Date() }).where(eq(schema.profiles.id, prof.id));
       }
@@ -12416,14 +12562,14 @@ export const Actions = {
         accountId,
         refreshUrl: args.refreshUrl || `${origin}/wallet`,
         returnUrl: args.returnUrl || `${origin}/wallet`,
-      });
+      }, cfg);
       ctx.invalidateQueries();
       return { url: link.url, accountId, simulated: link.simulated, requested: true };
     },
   }),
 
   savePaypalEmail: defineAction({
-    description: "Saves the professional's PayPal email for Payouts withdrawals (sandbox). Only the email is stored — never PayPal credentials. The email must belong to a PayPal account that can receive MXN payouts.",
+    description: "Saves the professional's PayPal email for Payouts withdrawals. Only the email is stored — never PayPal credentials. The email must belong to a PayPal account that can receive MXN payouts. In live mode the payouts run against PayPal production (PAYPAL_MODE=live).",
     request: z.object({
       userId: z.number().int().positive(),
       paypalEmail: z.string().trim().max(160).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "Escribe un correo electrónico válido."),
@@ -12435,7 +12581,7 @@ export const Actions = {
       const profRows = await db.select().from(schema.profiles).where(eq(schema.profiles.userId, args.userId)).limit(1);
       if (!profRows[0]) throw new Error("Primero crea tu perfil profesional.");
       await db.update(schema.profiles).set({ paypalEmail: args.paypalEmail.toLowerCase() }).where(eq(schema.profiles.id, profRows[0].id));
-      await notifyUser(ctx, db, args.userId, "payment", `Guardamos tu correo de PayPal (${args.paypalEmail}) para tus retiros por PayPal (sandbox). KYVA nunca te pedirá tu contraseña de PayPal: los retiros llegan a ese correo y los confirmas en tu cuenta de PayPal.`, "wallet", { kind: "payment", subject: "KYVA PAY: tu correo de PayPal", bodyText: `Guardamos tu correo de PayPal (${args.paypalEmail}) para tus retiros por PayPal (sandbox).` });
+      await notifyUser(ctx, db, args.userId, "payment", `Guardamos tu correo de PayPal (${args.paypalEmail}) para tus retiros por PayPal. KYVA nunca te pedirá tu contraseña de PayPal: los retiros llegan a ese correo y los confirmas en tu cuenta de PayPal.`, "wallet", { kind: "payment", subject: "KYVA PAY: tu correo de PayPal", bodyText: `Guardamos tu correo de PayPal (${args.paypalEmail}) para tus retiros por PayPal.` });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -12663,7 +12809,7 @@ export const Actions = {
             destination: w.destination,
             description: `KYVA retiro ${w.reference}`,
             reference: w.reference,
-          });
+          }, cfg);
           externalReference = tr.transferId;
         } else {
           const payout = await createPayPalPayout(fetch, cfg, {
@@ -12689,7 +12835,7 @@ export const Actions = {
           covered += p.netMxn;
           await db.update(schema.payouts).set({ withdrawalId: w.id, updatedAt: new Date() }).where(eq(schema.payouts.id, p.id));
         }
-        await notifyUser(ctx, db, w.userId, "payment", `KYVA aprobó tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) y ya se envió por ${w.method === "stripe" ? "Stripe Connect a tu cuenta bancaria" : `PayPal a ${w.destination}`}. Referencia externa ${externalReference}. En modo de pruebas el envío es de prueba: el dinero real llega solo con el cobro en vivo.`, "wallet", { kind: "payment", subject: "KYVA PAY: tu retiro fue aprobado", bodyText: `Tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) fue aprobado y enviado. Referencia externa ${externalReference}.` });
+        await notifyUser(ctx, db, w.userId, "payment", `KYVA aprobó tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) y ya se envió por ${w.method === "stripe" ? "Stripe Connect a tu cuenta bancaria" : `PayPal a ${w.destination}`}. Referencia externa ${externalReference}.`, "wallet", { kind: "payment", subject: "KYVA PAY: tu retiro fue aprobado", bodyText: `Tu retiro de ${moneyFmt(w.amountMxn)} (folio ${w.reference}) fue aprobado y enviado. Referencia externa ${externalReference}.` });
         await logAdminAction(db, { actorId: admin.id, actorName: admin.name, actorRole: "admin", action: "withdrawal_approved", targetType: "withdrawal", targetId: w.id, targetName: w.reference, detail: `Retiro de ${moneyFmt(w.amountMxn)} por ${w.method} enviado. Referencia externa ${externalReference}.` });
         // FASE 7 — copia al CEO del retiro aprobado (el dinero ya salió
         // de la wallet hacia el banco del usuario).
@@ -12699,7 +12845,7 @@ export const Actions = {
             sourceId: w.id,
             subject: `[KYVA] Retiro aprobado: ${moneyFmt(w.amountMxn)} a ${w.method === "stripe" ? "banco (Stripe Connect)" : "PayPal"}`,
             bodyText: ceoCopyBody("Retiro wallet → banco aprobado y enviado", [
-              "Evento: retiro de KYVA WALLET aprobado por KYVA ADMIN y enviado (modo de pruebas).",
+              "Evento: retiro de KYVA WALLET aprobado por KYVA ADMIN y enviado.",
               `Usuario (recibe): ${await ceoPerson(db, w.userId)}`,
               `Monto: ${moneyFmt(w.amountMxn)} (base, sin IVA)`,
               `Método: ${w.method === "stripe" ? "Stripe Connect (a su cuenta bancaria vinculada)" : `PayPal (a ${w.destination})`}`,
@@ -12708,7 +12854,7 @@ export const Actions = {
               `Referencia externa: ${externalReference}`,
               `Aprobado por: ${admin.name}`,
               `Saldo restante en wallet: ${moneyFmt(newBalance)}`,
-              "Estado: enviado (en pruebas).",
+              "Estado: enviado.",
             ]),
           }),
         );
@@ -12729,7 +12875,7 @@ export const Actions = {
   // ---------- Mercado Pago: card / MP account / OXXO cash ----------
 
   mpStatus: defineAction({
-    description: "Mercado Pago rail status for the checkout: provider, test/live mode, whether the owner has connected his Mercado Pago credentials in KYVA ADMIN, and the OXXO slip validity window.",
+    description: "Mercado Pago rail status for the checkout: provider, live/test mode, whether the owner has connected his Mercado Pago credentials in KYVA ADMIN, and the OXXO slip validity window. Mercado Pago never charges live (liveCharges is always false).",
     request: z.object({}),
     response: z.object({
       provider: z.string(),
@@ -12742,10 +12888,11 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const token = await getSetting(db, "mp_access_token");
       const pub = await getSetting(db, "mp_public_key");
+      const cfg = paymentProviderConfig();
       return {
         provider: MP_PROVIDER.name,
-        mode: MP_PROVIDER.mode,
-        liveCharges: MP_PROVIDER.liveCharges,
+        mode: cfg.modeConfigured ? cfg.mode : "unconfigured",
+        liveCharges: false,
         credentialsConnected: token !== "" && pub !== "",
         oxxoExpiryHours: MP_PROVIDER.oxxoExpiryHours,
       };
@@ -12753,7 +12900,7 @@ export const Actions = {
   }),
 
   createMpPayment: defineAction({
-    description: "Creates a Mercado Pago payment for a contract, a membership or a KYVA WALLET deposit. Card and MP-account payments confirm immediately in test mode and apply their effects at once; OXXO creates a pending payment slip (ticket number + barcode digits) with a 72-hour expiry and applies nothing until the cash payment is confirmed.",
+    description: "Creates a Mercado Pago payment for a contract, a membership or a KYVA WALLET deposit. TEST MODE ONLY: card and MP-account payments confirm immediately in test mode and apply their effects at once; OXXO creates a pending payment slip with a 72-hour expiry and applies nothing until the cash payment is confirmed. In live mode every Mercado Pago payment is rejected — the rail has no real Mercado Pago integration, so it can never charge for real; card (Stripe) and SPEI remain.",
     request: z.object({
       userId: z.number().int().positive(),
       purpose: z.enum(["contract", "subscription", "wallet_deposit"]),
@@ -12774,6 +12921,16 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await assertAccountActive(db, args.userId);
       await enforceRateLimit(db, `user:${args.userId}`, "mp_payment", 15, 60);
+      // FUERA DEL COBRO EN VIVO: Mercado Pago no tiene integración
+      // real con su API (los pagos solo se registraban en pruebas) y
+      // la ficha OXXO se inventa en local, así que en vivo ningún
+      // pago por este canal puede cobrarse de verdad. Se rechaza con
+      // un error claro; quedan tarjeta (Stripe) y SPEI.
+      const mpCfg = paymentProviderConfig();
+      assertPayModeConfigured(mpCfg);
+      if (mpCfg.mode === "live") {
+        throw new Error("Mercado Pago aún no está activado para cobros en vivo: paga con tarjeta o por SPEI. Si ya pagaste en efectivo, escríbenos en Contáctanos con tu comprobante.");
+      }
       // Antifraud gate (owner rule): the whole Mercado Pago rail —
       // card, MP account and OXXO cash alike — requires a verified
       // legal identity on file, so every payment on this rail is tied
@@ -12869,7 +13026,7 @@ export const Actions = {
         ctx.invalidateQueries();
         return { mpPaymentId: mp.id, reference, status: "confirmed_test", amountMxn, oxxoTicket: "", expiresAt: "" };
       }
-      await notifyUser(ctx, db, args.userId, "payment", `Tu ficha de pago OXXO (entorno de pruebas) quedó generada: ${moneyFmt(amountMxn)} con la referencia ${mp.oxxoTicket}. Vence el ${expiresAt!.toLocaleString("es-MX")}; tu pago queda pendiente hasta que se confirme el depósito en tienda.`, "payments", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Tu ficha de pago OXXO (entorno de pruebas) quedó generada: ${moneyFmt(amountMxn)} con la referencia ${mp.oxxoTicket}. Vence el ${expiresAt!.toLocaleString("es-MX")}; tu pago queda pendiente hasta que se confirme el depósito en tienda.` });
+      await notifyUser(ctx, db, args.userId, "payment", `Tu ficha de pago OXXO quedó generada: ${moneyFmt(amountMxn)} con la referencia ${mp.oxxoTicket}. Vence el ${expiresAt!.toLocaleString("es-MX")}; tu pago queda pendiente hasta que se confirme el depósito en tienda.`, "payments", { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Tu ficha de pago OXXO quedó generada: ${moneyFmt(amountMxn)} con la referencia ${mp.oxxoTicket}. Vence el ${expiresAt!.toLocaleString("es-MX")}; tu pago queda pendiente hasta que se confirme el depósito en tienda.` });
       ctx.invalidateQueries();
       return {
         mpPaymentId: mp.id,
@@ -13770,7 +13927,8 @@ export const Actions = {
       if (!admin[0] || admin[0].accountType !== "admin") throw new Error("Acceso restringido a KYVA ADMIN.");
       const token = await getSetting(db, "mp_access_token");
       const pub = await getSetting(db, "mp_public_key");
-      return { configured: token !== "" && pub !== "", accessTokenSet: token !== "", publicKey: pub, mode: MP_PROVIDER.mode, liveCharges: MP_PROVIDER.liveCharges };
+      const cfg = paymentProviderConfig();
+      return { configured: token !== "" && pub !== "", accessTokenSet: token !== "", publicKey: pub, mode: cfg.modeConfigured ? cfg.mode : "unconfigured", liveCharges: false };
     },
   }),
 
@@ -13799,7 +13957,7 @@ export const Actions = {
       }
       await setSetting(db, "mp_access_token", args.accessToken);
       await setSetting(db, "mp_public_key", args.publicKey);
-      await notify(db, args.adminId, "security", "Las credenciales de Mercado Pago quedaron guardadas. El cobro sigue en modo de pruebas hasta que actives expresamente el cobro en vivo.", "admin");
+      await notify(db, args.adminId, "security", "Las credenciales de Mercado Pago quedaron guardadas. Mercado Pago aún no cobra en vivo: los pagos por ese canal se rechazan hasta que se active expresamente el cobro en vivo.", "admin");
       await logAdminAction(db, {
         actorId: admin[0].id,
         actorName: admin[0].name,
@@ -16847,20 +17005,23 @@ export const Actions = {
       // it on a refund.
       const refundable = refundableAmount(pay);
       const discount = pay.referralDiscountMxn ?? 0;
-      // FASE 3: si el pago se cobró con un PaymentIntent real de
-      // Stripe, el reembolso se ejecuta PRIMERO en Stripe (el dinero
-      // vuelve a la tarjeta del cliente) y solo si Stripe lo acepta
-      // se revierte el ledger. Si Stripe lo rechaza, el reembolso
-      // entero se aborta y el súper admin puede reintentarlo. Los
-      // pagos simulados (pi_test_... o sin PaymentIntent) no tienen
-      // nada que devolver en Stripe: se revierte solo el ledger.
+      // Si el pago se cobró con un PaymentIntent real de Stripe,
+      // el reembolso se ejecuta PRIMERO en Stripe (el dinero vuelve
+      // a la tarjeta del cliente) y solo si Stripe lo acepta se
+      // revierte el ledger. Si Stripe lo rechaza, el reembolso entero
+      // se aborta y el súper admin puede reintentarlo. En vivo sin
+      // Stripe configurado, getStripeClient lanza y el ledger no se
+      // toca: el dinero nunca se da por devuelto sin haber vuelto a
+      // la tarjeta. Los pagos simulados (pi_test_... o sin
+      // PaymentIntent) no tienen nada que devolver en Stripe: se
+      // revierte solo el ledger.
       let stripeRefundId = "";
       if (pay.stripePaymentIntentId && !pay.stripePaymentIntentId.startsWith("pi_test_")) {
         const cfg = paymentProviderConfig();
         const stripe = await getStripeClient(cfg);
         if (stripe) {
           try {
-            const r = await createStripeRefund(stripe, { paymentIntentId: pay.stripePaymentIntentId, amountMxn: refundable });
+            const r = await createStripeRefund(stripe, { paymentIntentId: pay.stripePaymentIntentId, amountMxn: refundable }, cfg);
             stripeRefundId = r.refundId;
           } catch (err) {
             throw new Error(`Stripe rechazó el reembolso y el ledger no se tocó: ${err instanceof Error ? err.message : String(err)} Revisa el cobro en el Dashboard de Stripe e inténtalo de nuevo.`);
@@ -16894,8 +17055,8 @@ export const Actions = {
       // If this was the client's only completed hire, the referral
       // reward ($100 each side) was unearned and is reversed.
       await maybeReverseReferralReward(db, c.clientId, ctx);
-      await notifyUser(ctx, db, c.clientId, "payment", `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${money(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó.${discount > 0 ? ` Tu descuento de referido de ${money(discount)} no se devuelve: lo cubrió KYVA y nunca lo pagaste.` : ""} Motivo registrado: ${args.note}`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Reembolso aprobado y ejecutado (entorno de pruebas) en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${money(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó.${discount > 0 ? ` Tu descuento de referido de ${money(discount)} no se devuelve: lo cubrió KYVA y nunca lo pagaste.` : ""} Motivo registrado: ${args.note}` });
-      await notifyUser(ctx, db, c.professionalId, "payment", `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(refundable)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Reembolso ejecutado (entorno de pruebas) en “${c.title}”: se devolvieron ${money(refundable)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}` });
+      await notifyUser(ctx, db, c.clientId, "payment", `Reembolso aprobado y ejecutado en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${money(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó.${discount > 0 ? ` Tu descuento de referido de ${money(discount)} no se devuelve: lo cubrió KYVA y nunca lo pagaste.` : ""} Motivo registrado: ${args.note}`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Reembolso aprobado y ejecutado en “${c.title}”: se te devolvió el 100% de lo que pagaste, ${money(refundable)}, a tu método de pago original. Comprobante ${pay.reference}. KYVA no retuvo comisión en este reembolso porque la contratación no se completó.${discount > 0 ? ` Tu descuento de referido de ${money(discount)} no se devuelve: lo cubrió KYVA y nunca lo pagaste.` : ""} Motivo registrado: ${args.note}` });
+      await notifyUser(ctx, db, c.professionalId, "payment", `Reembolso ejecutado en “${c.title}”: se devolvieron ${money(refundable)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}`, `contract:${c.id}`, { kind: "payment", subject: "KYVA PAY: hay novedades sobre tu pago", bodyText: `Reembolso ejecutado en “${c.title}”: se devolvieron ${money(refundable)} al cliente y se revirtió tu liquidación neta de ${money(eff.proNet)} (95%); la comisión KYVA de ${money(eff.commission)} (5%) también se devolvió, porque KYVA solo conserva su comisión en contrataciones completadas. Motivo registrado: ${args.note}` });
       // FASE 7 — copia al CEO del reembolso aprobado. (La solicitud ya
       // le llegó como form "refund_request"; esta es la DECISIÓN con
       // el dinero ya movido. La decide el súper admin — Dilan o
@@ -16907,7 +17068,7 @@ export const Actions = {
           sourceId: c.id,
           subject: `[KYVA] Reembolso aprobado: “${c.title}” — ${money(refundable)}`,
           bodyText: ceoCopyBody("Reembolso aprobado por el súper admin", [
-            "Evento: reembolso aprobado y ejecutado (entorno de pruebas).",
+            "Evento: reembolso aprobado y ejecutado.",
             `Contrato: “${c.title}” (#${c.id})`,
             `Cliente (recibe la devolución): ${await ceoPerson(db, c.clientId)}`,
             `Profesional: ${await ceoPerson(db, c.professionalId)}`,
@@ -17084,7 +17245,7 @@ export const Actions = {
   }),
 
   submitSupport: defineAction({
-    description: "The public door for backing KYVA: a sponsorship or collaboration inquiry (KYVA ADMIN reviews it before anything is published) or a voluntary one-time donation recorded at once through KYVA PAY in clearly labeled test mode. Honeypot-guarded and rate-limited.",
+    description: "The public door for backing KYVA: a sponsorship or collaboration inquiry (KYVA ADMIN reviews it before anything is published) or a voluntary one-time donation recorded at once (test mode only: in live mode online donations are rejected because there is no payment behind them). Honeypot-guarded and rate-limited.",
     request: z.object({
       kind: z.enum(["sponsorship", "collaboration", "donation"]),
       name: z.string().trim().min(2).max(120),
@@ -17131,6 +17292,13 @@ export const Actions = {
         ivaMxn = iva.iva;
         totalMxn = iva.total;
       } else if (args.kind === "donation") {
+        // En vivo no se puede registrar una donación como recibida:
+        // no hay ningún cobro detrás (las donaciones en línea no
+        // tienen flujo de pago). Solo en pruebas se registra.
+        const donationCfg = paymentProviderConfig();
+        if (donationCfg.mode === "live" || !donationCfg.modeConfigured) {
+          throw new Error("Las donaciones en línea aún no están activadas: escríbenos en Contáctanos y te decimos cómo apoyar a KYVA.");
+        }
         if (args.amountMxn < 10) throw new Error("El monto mínimo de una donación es $10 MXN.");
         amountMxn = args.amountMxn;
         totalMxn = args.amountMxn;
@@ -17159,7 +17327,7 @@ export const Actions = {
         .where(eq(schema.users.accountType, "admin"));
       const note =
         args.kind === "donation"
-          ? `Nueva donación voluntaria de ${amountMxn.toLocaleString("es-MX")} MXN de ${args.name} (KYVA PAY, modo de pruebas, comprobante ${reference}).`
+          ? `Nueva donación voluntaria de ${amountMxn.toLocaleString("es-MX")} MXN de ${args.name} (KYVA PAY, comprobante ${reference}).`
           : args.kind === "sponsorship"
             ? `Nueva solicitud de patrocinio (${tier}, ${totalMxn.toLocaleString("es-MX")} MXN/mes con IVA incluido: base ${amountMxn.toLocaleString("es-MX")} + IVA ${ivaMxn.toLocaleString("es-MX")}): ${args.name}${args.organization ? ` · ${args.organization}` : ""}. Revísala en KYVA ADMIN → Patrocinios y colaboraciones.`
             : `Nueva propuesta de colaboración de ${args.name}${args.organization ? ` · ${args.organization}` : ""}. Revísala en KYVA ADMIN → Patrocinios y colaboraciones.`;

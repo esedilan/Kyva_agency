@@ -3939,8 +3939,7 @@ export function GuaranteePage({ shell }: { shell: Shell }) {
       <h1 className="mt-4 text-3xl font-extrabold tracking-tight text-[var(--text)] sm:text-4xl">Tu dinero, protegido en cada contratación</h1>
       <p className="mt-3 max-w-3xl text-[15px] leading-relaxed text-[var(--dim)]">
         Estas son las reglas públicas de la Garantía KYVA: qué cubre, en qué plazo puedes reclamar y cómo se resuelve.
-        Aplican a toda contratación pagada con KYVA PAY. KYVA PAY opera hoy en entorno de pruebas (ningún cargo es real);
-        las reglas y los folios son los mismos que regirán con el cobro en vivo vía Stripe Connect.
+        Aplican a toda contratación pagada con KYVA PAY. KYVA PAY cobra en vivo vía Stripe Connect: los cargos son reales y quedan protegidos por KYVA ESCROW como se describe aquí.
       </p>
       <div className="mt-8 grid gap-4 sm:grid-cols-2">
         {covers.map((c) => (
@@ -3979,7 +3978,7 @@ export function Help({ shell }: { shell: Shell }) {
   const topics = [
     { t: "Contratar un servicio", d: "Busca en Explorar, abre el perfil, revisa servicios y reseñas, y contrata directamente o publica una solicitud para recibir propuestas comparables.", action: () => shell.go({ name: "explore" }), cta: "Ir a Explorar" },
     { t: "Publicar una solicitud", d: "Describe qué necesitas, tu presupuesto y modalidad. Los profesionales de la categoría reciben la oportunidad y te envían cotizaciones con alcance y precio.", action: () => shell.go({ name: "publish" }), cta: "Publicar solicitud" },
-    { t: "Pagos con KYVA PAY", d: "Al aceptar una propuesta pagas dentro de KYVA con tarjeta, SPEI, Mercado Pago o en OXXO. Ambas partes reciben comprobante y la contratación queda en seguimiento. Después de una contratación completada puedes solicitar tu CFDI. KYVA PAY opera hoy en entorno de pruebas: ningún cargo es real.", action: () => shell.go({ name: "contracts" }), cta: "Ver mis contrataciones" },
+    { t: "Pagos con KYVA PAY", d: "Al aceptar una propuesta pagas dentro de KYVA con tarjeta, SPEI, Mercado Pago o en OXXO. Ambas partes reciben comprobante y la contratación queda en seguimiento. Después de una contratación completada puedes solicitar tu CFDI. KYVA PAY cobra en vivo: los cargos con tarjeta son reales.", action: () => shell.go({ name: "contracts" }), cta: "Ver mis contrataciones" },
     { t: "Garantía KYVA y pago protegido", d: "En relaciones nuevas tu pago queda retenido con KYVA ESCROW y se libera al aprobar la entrega o a las 48 horas; los profesionales con historial verificado cobran su 95% garantizado al instante. Lee las reglas completas: qué cubre, plazos y cómo se resuelve.", action: () => shell.go({ name: "guarantee" }), cta: "Leer la Garantía KYVA" },
     { t: "KYVA VERIFIED", d: "Correo, teléfono, identidad y credenciales son verificaciones distintas. Envía tu documentación desde el centro de verificación y un administrador la revisa.", action: () => shell.go({ name: "verification" }), cta: "Centro de verificación" },
     { t: "Disputas y reembolsos", d: "Desde el detalle de una contratación puedes solicitar reembolso o abrir una disputa. El equipo KYVA revisa el caso con el historial de la conversación y los comprobantes. Si el reembolso se aprueba, recibes el 100% del importe: KYVA solo conserva su comisión del 5% en contrataciones completadas.", action: () => shell.go({ name: "contracts" }), cta: "Abrir mis contrataciones" },
@@ -4137,7 +4136,7 @@ export function TermsPage({ shell }: { shell: Shell }) {
       title: "8. KYVA PAY y procesamiento de pagos",
       body: [
         "Los pagos se procesan a través de proveedores de pago autorizados (actualmente Stripe Connect). KYVA nunca solicita ni almacena los números completos de tu tarjeta ni tus credenciales bancarias: esos datos los captura y custodia directamente el procesador de pagos en sus páginas seguras.",
-        "KYVA PAY opera actualmente en entorno de pruebas: ningún cargo es real ni se mueve dinero real. Cuando el cobro en vivo se active expresamente, la plataforma lo indicará de forma visible en cada pantalla de pago antes de cualquier cargo, y estos Términos se actualizarán conforme a la sección 19.",
+        "KYVA PAY opera con cobro en vivo a través de Stripe Connect: los cargos con tarjeta son reales y se cobran antes de liquidar al profesional. Si el cobro con tarjeta no está configurado, el pago se rechaza y quedan SPEI (con comprobante y verificación de KYVA) y los demás canales indicados en cada pantalla de pago.",
         "La liquidación del Profesional (95%) se registra con folio propio en el momento del pago en las contrataciones con historial verificado, o queda retenida bajo KYVA ESCROW en contrataciones nuevas, conforme a la sección 9.",
       ],
     },
