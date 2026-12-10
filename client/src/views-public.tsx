@@ -1839,7 +1839,6 @@ export function ProfessionalPage({ shell, profileId }: { shell: Shell; profileId
           ref={coverParallax.ref}
           className="absolute inset-0"
           aria-hidden="true"
-          style={{ viewTransitionName: `kyva-pro-${profileId}` }}
         >
           <img
             src={profile.bannerUrl || categoryImage(profile.category)}

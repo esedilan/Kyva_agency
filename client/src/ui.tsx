@@ -1321,28 +1321,19 @@ export function ProCard({
   // bad route). The full-zone monogram stands underneath on the brand
   // gradient from first paint; the photo paints over it once decoded.
   //
-  // (2026-12-09, ronda 3: on iOS/WebKit the zone read as a solid
-  // black rectangle with NO monogram — while Chrome at the same width
-  // showed the photo fine. The bytes were proven good: valid bright
-  // VP8 WebP, no alpha, no ICC, byte-identical to the local source,
-  // and the live bundle already contained the ronda 2 code. The
-  // black box was the <img> itself sitting opaque over the monogram
-  // inside Tilt's preserve-3d compositing context — so the fix
-  // removes every way an <img> can be an opaque box here:
-  //  - NO opacity gate: visibility never depends on onLoad firing
-  //    (an undecoded <img> is transparent by itself; the monogram
-  //    underneath is the placeholder by construction).
-  //  - onError unmounts the <img> instead of leaving it in layout.
-  //  - the preserve-3d Tilt context is flattened on touch devices
-  //    (theme.css), where pointer tilt is inert anyway.
-  //  - the category covers are re-encoded without the XMP/C2PA
-  //    metadata chunks, so the bytes carry nothing unusual for
-  //    WebKit's decoder and the new content hashes bust any stale
-  //    service-worker/HTTP cache of the old files.)
+  // (2026-12-10, ronda 4: the zone STILL read as a solid black
+  // rectangle on the real iPhone after ronda 3 — the same URL paints
+  // bright in the category mosaic/chips/services on the same page
+  // load, so bytes and cache are ruled out. By elimination the only
+  // traits unique to ProCard were the viewTransitionName on the
+  // photo container and the <Tilt> wrapper, so both were removed:
+  // the <Tilt> unwrap (desktop loses mouse tilt; hover lift stays)
+  // and no viewTransitionName on the card cover or the profile
+  // cover. The ronda 3 notes still hold: no opacity gate, onError
+  // unmounts the <img>, covers re-encoded without XMP/C2PA.)
   const [imgFailed, setImgFailed] = useState(false);
   const imgSrc = profile.bannerUrl || categoryImage(profile.category);
   return (
-    <Tilt className="h-full" innerClassName="h-full rounded-[26px]">
     <button
       type="button"
       onClick={() => onOpen(profile.id)}
@@ -1351,7 +1342,6 @@ export function ProCard({
     >
       <span
         className="relative block aspect-[16/10] shrink-0 overflow-hidden bg-[linear-gradient(135deg,#163b5c,#246bfd_55%,#5ea0ff)]"
-        style={{ viewTransitionName: `kyva-pro-${profile.id}` } as CSSProperties}
       >
         {/* Full-zone monogram: always mounted underneath, so the zone
             is a branded tile from first paint — never a bare photo
@@ -1452,7 +1442,6 @@ export function ProCard({
         </span>
       </span>
     </button>
-    </Tilt>
   );
 }
 
