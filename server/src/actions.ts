@@ -42,6 +42,18 @@ const HostContracts = definePrivilegedContracts({
     request: z.object({}),
     response: z.object({ apiKey: z.string(), from: z.string() }),
   },
+  readInferenceEnv: {
+    request: z.object({}),
+    response: z.object({ configured: z.boolean() }),
+  },
+  // Voice-note transcription (opt-in per note): answered by the host
+  // (server/src/privileged.ts in the Muse runtime, api/_lib/runtime.ts
+  // on Vercel) — see the contract comment there. Action code only
+  // ever learns ok / text / reason, never the key.
+  transcribeAudio: {
+    request: z.object({ dataBase64: z.string(), mimeType: z.string() }),
+    response: z.object({ ok: z.boolean(), text: z.string(), reason: z.string() }),
+  },
 });
 
 type Db = ReturnType<Ctx["db"]>;
@@ -2011,6 +2023,23 @@ async function readResendEnv(ctx: Ctx): Promise<{ apiKey: string; from: string }
     return { apiKey: env.apiKey.trim(), from: env.from.trim() };
   } catch {
     return { apiKey: "", from: "" };
+  }
+}
+
+/**
+ * Whether the deployment configures an inference API key in its
+ * environment (OPENAI_API_KEY / AI_API_KEY), read through the same
+ * host contract as the Resend env: action code never touches the
+ * host environment directly. Presence only — no key value is read.
+ * Any failure degrades to "not configured", so /admin simply warns
+ * that story moderation runs fail-closed.
+ */
+async function readInferenceConfigured(ctx: Ctx): Promise<boolean> {
+  try {
+    const env = await ctx.executePrivileged(HostContracts.readInferenceEnv, {});
+    return env.configured;
+  } catch {
+    return false;
   }
 }
 
@@ -10052,6 +10081,18 @@ export const Actions = {
           otherAvatarUrl: z.string(),
           otherHeadline: z.string(),
           lastMessage: z.string(),
+          // Identity of the newest visible message, so the site-wide
+          // new-message popup can tell a genuinely NEW incoming
+          // message from a re-render: its id, whether the viewer sent
+          // it, its raw body (E2EE ciphertext when encrypted — the
+          // popup decrypts it on this user's own device with the
+          // conversation key, exactly like the thread does, and never
+          // renders raw ciphertext) and the other participant's
+          // public key for that local decryption.
+          lastId: z.number(),
+          lastMine: z.boolean(),
+          lastBody: z.string(),
+          peerPublicKey: z.string(),
           // True when the newest message is E2EE ciphertext: the
           // preview must never render (or leak) the raw ciphertext, so
           // the client shows a lock label instead of a text preview.
@@ -10119,6 +10160,10 @@ export const Actions = {
           // from the body: the preview shows "Llamada / Videollamada"
           // or "Mensaje de voz" instead of the encrypted label's
           // (or the encrypted transcript's) lock placeholder.
+          lastId: last?.id ?? 0,
+          lastMine: last ? last.senderId === args.userId : false,
+          lastBody: last && !lastDeletedForAll ? last.body : "",
+          peerPublicKey: other[0]?.chatPublicKey ?? "",
           lastMessage: last && !lastDeletedForAll && last.kind !== "call" && last.kind !== "voice" && last.kind !== "location" && !last.body.startsWith("e2ee1:") ? last.body : "",
           lastEncrypted: !!last && !lastDeletedForAll && last.kind !== "call" && last.kind !== "voice" && last.kind !== "location" && last.body.startsWith("e2ee1:"),
           lastKind: last?.kind ?? "text",
@@ -10201,6 +10246,13 @@ export const Actions = {
           locationLabel: z.string(),
           locationAddress: z.string(),
           locationMapsUrl: z.string(),
+          // Live-GPS shares only: the exact point, its accuracy in
+          // metres and the capture moment, from the payload (0 / ""
+          // for a branch share by Maps link).
+          locationLat: z.number(),
+          locationLng: z.number(),
+          locationAccuracyM: z.number(),
+          locationCapturedAt: z.string(),
         }),
       ),
       otherName: z.string(),
@@ -10346,6 +10398,10 @@ export const Actions = {
           locationLabel: typeof payload.label === "string" ? payload.label : "",
           locationAddress: typeof payload.address === "string" ? payload.address : "",
           locationMapsUrl: typeof payload.mapsUrl === "string" ? payload.mapsUrl : "",
+          locationLat: typeof payload.lat === "number" ? payload.lat : 0,
+          locationLng: typeof payload.lng === "number" ? payload.lng : 0,
+          locationAccuracyM: typeof payload.accuracyM === "number" ? payload.accuracyM : 0,
+          locationCapturedAt: typeof payload.capturedAt === "string" ? payload.capturedAt : "",
         });
       }
       return {
@@ -10669,6 +10725,88 @@ export const Actions = {
     },
   }),
 
+  transcribeVoiceAudio: defineAction({
+    description: "Transcribes ONE KYVA CONNECT voice note, only when a participant of that conversation explicitly asks for it (the in-chat 'Transcribir' button, behind a notice that the audio leaves the device to the transcription service). The requester must be a participant of the message's conversation and the message must be a voice note; the clip bytes are magic-byte-validated exactly like an upload. Transcription runs on the host (privileged contract) with the deployment's inference key: when no key is configured the action answers status 'unavailable' (fail-closed — no invented text, no cryptic error). The returned plain text is NEVER stored by this action: the requesting device encrypts it with the conversation key and stores it via saveVoiceTranscript, so at rest the transcript is E2EE ciphertext like every other body.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      messageId: z.number().int().positive(),
+      dataBase64: z.string().min(100).max(6_000_000),
+      mimeType: z.string().max(40),
+    }),
+    response: z.object({
+      status: z.enum(["ok", "unavailable"]),
+      text: z.string(),
+    }),
+    privileged: [HostContracts.readInferenceEnv, HostContracts.transcribeAudio],
+    async handler(ctx, args): Promise<{ status: "ok" | "unavailable"; text: string }> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
+      const msg = rows[0];
+      if (!msg || msg.kind !== "voice" || msg.deletedForAllAt !== null || !msg.audioBlobKey) {
+        throw new Error("Ese mensaje de voz ya no está disponible.");
+      }
+      const convs = await db.select().from(schema.conversations).where(eq(schema.conversations.id, msg.conversationId)).limit(1);
+      const conv = convs[0];
+      if (!conv || (conv.clientId !== args.userId && conv.professionalId !== args.userId)) {
+        throw new Error("Conversación no encontrada.");
+      }
+      await assertAccountActive(db, args.userId);
+      await enforceRateLimit(db, `user:${args.userId}`, "voice_transcribe", 15, 60);
+      // Same anti-disguise validation as the original upload path.
+      decodeAudioUpload(args.dataBase64, args.mimeType);
+      // Fail-closed: no inference key in the deployment environment
+      // means transcription simply does not exist yet — the client
+      // shows a clear "not available" state, never a fake transcript.
+      if (!(await readInferenceConfigured(ctx))) {
+        return { status: "unavailable" as const, text: "" };
+      }
+      let out: { ok: boolean; text: string; reason: string };
+      try {
+        out = await ctx.executePrivileged(HostContracts.transcribeAudio, { dataBase64: args.dataBase64, mimeType: args.mimeType });
+      } catch {
+        out = { ok: false, text: "", reason: "provider_error" };
+      }
+      if (!out.ok || !out.text.trim()) {
+        if (out.reason === "not_configured") return { status: "unavailable" as const, text: "" };
+        throw new Error("No se pudo transcribir el audio. Inténtalo de nuevo en un momento.");
+      }
+      return { status: "ok" as const, text: out.text.trim().slice(0, 8000) };
+    },
+  }),
+
+  saveVoiceTranscript: defineAction({
+    description: "Stores the E2EE-encrypted transcript of a KYVA CONNECT voice note as the message body. Called by the device that requested the transcription, after encrypting the text locally with the conversation key — the server only ever sees ciphertext (it verifies the e2ee1: envelope, never the content). Only a participant of the conversation, only for a voice note that has no transcript yet, so an existing transcript can never be silently overwritten.",
+    request: z.object({
+      userId: z.number().int().positive(),
+      messageId: z.number().int().positive(),
+      body: z.string().min(1).max(12000),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
+      const msg = rows[0];
+      if (!msg || msg.kind !== "voice" || msg.deletedForAllAt !== null) {
+        throw new Error("Ese mensaje de voz ya no está disponible.");
+      }
+      const convs = await db.select().from(schema.conversations).where(eq(schema.conversations.id, msg.conversationId)).limit(1);
+      const conv = convs[0];
+      if (!conv || (conv.clientId !== args.userId && conv.professionalId !== args.userId)) {
+        throw new Error("Conversación no encontrada.");
+      }
+      await assertAccountActive(db, args.userId);
+      if (!args.body.startsWith("e2ee1:")) {
+        throw new Error("La transcripción debe viajar cifrada de extremo a extremo.");
+      }
+      if (msg.body.trim() !== "") {
+        throw new Error("Este mensaje de voz ya tiene una transcripción.");
+      }
+      await db.update(schema.messages).set({ body: args.body }).where(eq(schema.messages.id, msg.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
   sendChatOffer: defineAction({
     description: "Sends one of the sender's own published services as an offer card inside a KYVA CONNECT conversation. The card's public data (title, price, delivery time) is stored as payload; the body carries the E2EE-encrypted label.",
     request: z.object({
@@ -10778,6 +10916,13 @@ export const Actions = {
       mapsUrl: z.string().trim().max(600).default(""),
       lat: z.number().min(-90).max(90).optional(),
       lng: z.number().min(-180).max(180).optional(),
+      // Freshness proof for a live GPS share: the fix's accuracy in
+      // metres and the moment it was captured (ISO). Stored in the
+      // payload so the receiving card can show the exact point, its
+      // precision and its time — a stale cached point can never pose
+      // as "current" (2026-12-10 chat fixes).
+      accuracyM: z.number().min(0).max(100000).optional(),
+      capturedAt: z.string().trim().max(40).optional().default(""),
     }),
     response: z.object({ id: z.number(), mapsUrl: z.string() }),
     async handler(ctx, args) {
@@ -10791,12 +10936,17 @@ export const Actions = {
       if (!mapsUrl || !isGoogleMapsUrl(mapsUrl)) {
         throw new Error("Comparte un enlace válido de Google Maps o usa tu ubicación actual.");
       }
+      // The capture time is only kept when it parses as a real date;
+      // anything else is dropped rather than stored.
+      const capturedAt = args.capturedAt && !Number.isNaN(new Date(args.capturedAt).getTime()) ? new Date(args.capturedAt).toISOString() : "";
       const payload = JSON.stringify({
         label: args.label,
         address: args.address,
         mapsUrl,
         lat: args.lat ?? null,
         lng: args.lng ?? null,
+        accuracyM: args.accuracyM ?? null,
+        capturedAt,
       });
       const [m] = await db
         .insert(schema.messages)
@@ -15040,6 +15190,7 @@ export const Actions = {
         inferenceConfigured: z.boolean(),
       }),
     }),
+    privileged: [HostContracts.readInferenceEnv],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const admin = await db.select().from(schema.users).where(eq(schema.users.id, args.adminId)).limit(1);
@@ -15114,7 +15265,7 @@ export const Actions = {
           // Presence only — the key value never leaves the server.
           // When false, /admin warns that story moderation runs
           // fail-closed (doubtful cases wait in the review queue).
-          inferenceConfigured: Boolean(process.env.OPENAI_API_KEY ?? process.env.AI_API_KEY),
+          inferenceConfigured: await readInferenceConfigured(ctx),
         },
       };
     },

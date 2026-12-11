@@ -41,6 +41,16 @@ export function ImageCropper({
   const [busy, setBusy] = useState(false);
   const frameRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ px: number; py: number; ox: number; oy: number } | null>(null);
+  // The frame size is MEASURED state, kept current by a
+  // ResizeObserver — never read from the DOM during render. The old
+  // code read frameRef.current.clientWidth mid-render: it is 0 on
+  // the first paint and goes stale whenever the laid-out frame moves
+  // (dialog open animation, rotation, keyboard), while the frame's
+  // real height comes from CSS aspect-ratio — so the image's forced
+  // pixel width and height were computed from a frame that did not
+  // exist and the two axes drifted apart, stretching the photo in
+  // one direction only (2026-12-10, bug 5).
+  const [frameSize, setFrameSize] = useState({ w: 0, h: 0 });
 
   useEffect(() => {
     const url = URL.createObjectURL(file);
@@ -48,9 +58,26 @@ export function ImageCropper({
     return () => URL.revokeObjectURL(url);
   }, [file]);
 
-  const frameW = frameRef.current?.clientWidth ?? 0;
-  const frameH = frameW > 0 ? frameW / aspect : 0;
+  useEffect(() => {
+    const el = frameRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setFrameSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const frameW = frameSize.w;
+  const frameH = frameSize.h > 0 ? frameSize.h : frameW > 0 ? frameW / aspect : 0;
   const cover = nat && frameW > 0 ? Math.max(frameW / nat.w, frameH / nat.h) : 1;
+  // ONE uniform scale drives both axes: the displayed width and
+  // height are always the natural size times this same number, so
+  // the photo can never stretch in a single direction at any zoom.
   const scale = cover * zoom;
   const dispW = nat ? nat.w * scale : 0;
   const dispH = nat ? nat.h * scale : 0;

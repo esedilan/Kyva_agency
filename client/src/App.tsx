@@ -33,7 +33,8 @@ import { StoryDetail, SuccessStories } from "./views-stories";
 import { ContestDetail, ContestsBoard, PublishContest } from "./views-contests";
 import { ApiDocsPage, ApiKeysPanel } from "./views-api";
 import { GuidedTour } from "./tour";
-import { ensureChatKeys } from "./e2ee";
+import { decryptBody, deriveConversationKey, ensureChatKeys, isEncryptedBody } from "./e2ee";
+import { openChatState } from "./open-chat";
 import { ensurePushSubscription, routeForOpen } from "./pwa";
 
 const STORAGE_KEY = "kyva-user-id";
@@ -288,6 +289,192 @@ function RoleSwitchModal({
           </>
         )}
       </div>
+    </div>
+  );
+}
+
+// ---------- Site-wide new-message popup (KYVA CONNECT) ----------
+// When a chat message arrives and the user is NOT looking at that
+// conversation — wherever they are in the site — a small card deals
+// itself into the bottom-right corner: sender avatar + name, a
+// preview, the time, a close button, and an accent fuse that drains
+// over its 7 s lifetime. Clicking it opens that chat. At most 3 are
+// visible at once; further arrivals queue. Own messages never pop,
+// and neither does a message in the conversation already on screen.
+//
+// E2EE honesty: the preview is decrypted HERE, on the user's own
+// device, with the conversation key derived locally — the server
+// only ever held ciphertext. When the key or the peer's public key
+// is not available on this device, the preview falls back to the
+// lock label instead of ever showing ciphertext.
+type PopupItem = {
+  key: string;
+  conversationId: number;
+  name: string;
+  avatarUrl: string;
+  preview: string;
+  at: string;
+};
+
+const POPUP_LIFETIME_MS = 7000;
+
+function NewMessagePopups({
+  userId,
+  viewingConversationId,
+  onOpen,
+}: {
+  userId: number;
+  viewingConversationId: number | null;
+  onOpen: (conversationId: number) => void;
+}) {
+  const convs = useQuery({
+    queryKey: ["conversations", userId],
+    queryFn: () => api.listConversations({ userId }),
+    refetchInterval: 4000,
+  });
+  const [items, setItems] = useState<PopupItem[]>([]);
+  // lastId seen per conversation; null until the first list lands —
+  // that first list is the baseline and never pops (it is history,
+  // not news).
+  const seenRef = useRef<Map<number, number> | null>(null);
+  const timersRef = useRef<Map<string, number>>(new Map());
+
+  const isViewing = useCallback(
+    (conversationId: number) =>
+      viewingConversationId === conversationId || openChatState.conversationId === conversationId,
+    [viewingConversationId],
+  );
+
+  const dismiss = useCallback((key: string) => {
+    const tId = timersRef.current.get(key);
+    if (tId !== undefined) window.clearTimeout(tId);
+    timersRef.current.delete(key);
+    setItems((prev) => prev.filter((p) => p.key !== key));
+  }, []);
+
+  useEffect(() => {
+    const list = convs.data?.conversations;
+    if (!list) return;
+    if (seenRef.current === null) {
+      seenRef.current = new Map(list.map((c) => [c.id, c.lastId]));
+      return;
+    }
+    const seen = seenRef.current;
+    // A conversation the user opened since (e.g. from the inbox)
+    // loses its popup: they are already reading it.
+    setItems((prev) => prev.filter((p) => !isViewing(p.conversationId)));
+    for (const c of list) {
+      const prevSeen = seen.get(c.id) ?? 0;
+      if (c.lastId <= prevSeen) continue;
+      seen.set(c.id, c.lastId);
+      if (c.lastMine || c.lastDeletedForAll || c.unread === 0 || isViewing(c.id)) continue;
+      const conv = c;
+      void (async () => {
+        let preview = "";
+        if (conv.lastKind === "voice") preview = t("chat.voiceNote");
+        else if (conv.lastKind === "call") preview = t("call.label");
+        else if (conv.lastKind === "location") preview = t("chat.locationShared");
+        else if (conv.lastKind === "document") preview = t("chat.document");
+        else if (conv.lastBody && isEncryptedBody(conv.lastBody) && conv.peerPublicKey) {
+          try {
+            await ensureChatKeys(userId);
+            const key = await deriveConversationKey(userId, conv.peerPublicKey, conv.id);
+            const plain = key ? await decryptBody(key, conv.lastBody) : null;
+            preview = plain ?? (conv.lastKind === "image" ? t("chat.photoPreview") : t("chat.encryptedPreview"));
+          } catch {
+            preview = conv.lastKind === "image" ? t("chat.photoPreview") : t("chat.encryptedPreview");
+          }
+        } else if (conv.lastMessage) {
+          preview = conv.lastMessage;
+        } else if (conv.lastKind === "image") {
+          preview = t("chat.photoPreview");
+        } else {
+          preview = t("chat.encryptedPreview");
+        }
+        const item: PopupItem = {
+          key: `${conv.id}:${conv.lastId}`,
+          conversationId: conv.id,
+          name: conv.otherName,
+          avatarUrl: conv.otherAvatarUrl,
+          preview,
+          at: conv.lastAt,
+        };
+        setItems((prev) => [...prev.filter((p) => p.conversationId !== conv.id), item]);
+      })();
+    }
+  }, [convs.data, isViewing, userId]);
+
+  // Auto-dismiss: each VISIBLE popup (first 3) gets one timer;
+  // queued ones wait without a fuse.
+  useEffect(() => {
+    items.slice(0, 3).forEach((p) => {
+      if (!timersRef.current.has(p.key)) {
+        const tId = window.setTimeout(() => dismiss(p.key), POPUP_LIFETIME_MS);
+        timersRef.current.set(p.key, tId);
+      }
+    });
+  }, [items, dismiss]);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((tId) => window.clearTimeout(tId));
+      timers.clear();
+    };
+  }, []);
+
+  if (items.length === 0) return null;
+  return (
+    <div
+      className="fixed bottom-[calc(6.25rem+env(safe-area-inset-bottom,0px))] right-3 z-[75] flex w-[min(92vw,350px)] flex-col gap-2 sm:right-5 lg:bottom-6 lg:right-6"
+      aria-live="polite"
+    >
+      {items.slice(0, 3).map((p) => (
+        <div
+          key={p.key}
+          className="popup-in relative overflow-hidden rounded-[22px] border border-[var(--border)] bg-[var(--surface)] shadow-[0_24px_60px_rgba(9,13,19,0.35)]"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              dismiss(p.key);
+              onOpen(p.conversationId);
+            }}
+            className="flex w-full items-start gap-3 px-4 pb-3.5 pt-3.5 text-left transition hover:bg-[var(--surface-2)] active:scale-[0.99]"
+            aria-label={`${t("chat.popupNew")} — ${p.name}`}
+          >
+            <span className="relative shrink-0">
+              <Avatar name={p.name} size={44} src={p.avatarUrl} />
+              <span className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full bg-[var(--accent)] ring-2 ring-[var(--surface)]" aria-hidden="true" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="flex items-baseline justify-between gap-2 pr-6">
+                <span className="truncate text-sm font-extrabold text-[var(--text)]">{p.name}</span>
+                <span className="shrink-0 text-[10px] font-semibold text-[var(--faint)]">
+                  {new Date(p.at).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" })}
+                </span>
+              </span>
+              <span className="mt-0.5 flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wide text-[var(--accent)]">
+                <MessageCircle size={10} aria-hidden="true" /> {t("chat.popupNew")}
+              </span>
+              <span className="mt-0.5 line-clamp-2 block text-[13px] leading-snug text-[var(--dim)]">{p.preview}</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => dismiss(p.key)}
+            aria-label={t("crop.cancel")}
+            className="absolute right-2 top-2 grid h-7 w-7 place-items-center rounded-full text-[var(--faint)] transition hover:bg-[var(--surface-2)] hover:text-[var(--text)] active:scale-90"
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+          <span
+            className="popup-drain absolute bottom-0 left-0 h-[3px] w-full bg-[var(--accent)]"
+            style={{ animationDuration: `${POPUP_LIFETIME_MS}ms` }}
+            aria-hidden="true"
+          />
+        </div>
+      ))}
     </div>
   );
 }
@@ -1431,6 +1618,17 @@ export function App() {
           ))}
         </div>
       </nav>
+
+      {/* New KYVA CONNECT message popup — lives above everything
+          except dialogs, bottom-right on desktop and floating clear
+          of the mobile bottom navigation on phones. */}
+      {user && (
+        <NewMessagePopups
+          userId={user.id}
+          viewingConversationId={route.name === "chat" ? (route.conversationId ?? null) : null}
+          onOpen={(conversationId) => go({ name: "chat", conversationId })}
+        />
+      )}
     </div>
   );
 }

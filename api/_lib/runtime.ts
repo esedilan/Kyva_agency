@@ -636,12 +636,49 @@ function makeCtx(client: Client, db: Db): Ctx {
     // Vercel the function process IS the host, so it is answered
     // directly here — the same values the Muse runtime's privileged
     // runner returns from server/src/privileged.ts.
-    executePrivileged: async (contract: { name?: string }) => {
+    executePrivileged: async (contract: { name?: string }, args?: { dataBase64?: string; mimeType?: string }) => {
       if (contract?.name === "readResendEnv") {
         return {
           apiKey: process.env.RESEND_API_KEY ?? "",
           from: process.env.RESEND_FROM ?? "",
         };
+      }
+      if (contract?.name === "readInferenceEnv") {
+        return {
+          configured: Boolean(process.env.OPENAI_API_KEY ?? process.env.AI_API_KEY),
+        };
+      }
+      if (contract?.name === "transcribeAudio") {
+        // KYVA CONNECT voice-note transcription (opt-in per note,
+        // participant-confirmed): same host contract the Muse
+        // runtime answers from server/src/privileged.ts. The key
+        // comes only from this function's environment; without one
+        // the answer is fail-closed "not_configured".
+        const apiKey = process.env.OPENAI_API_KEY ?? process.env.AI_API_KEY ?? "";
+        if (!apiKey) return { ok: false, text: "", reason: "not_configured" };
+        const extByMime: Record<string, string> = {
+          "audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a",
+          "audio/mpeg": "mp3", "audio/wav": "wav", "audio/x-wav": "wav",
+        };
+        const mimeType = args?.mimeType ?? "";
+        try {
+          const bytes = Buffer.from(args?.dataBase64 ?? "", "base64");
+          const form = new FormData();
+          form.append("file", new Blob([bytes], { type: mimeType }), `voice.${extByMime[mimeType] ?? "webm"}`);
+          form.append("model", "whisper-1");
+          const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+            method: "POST",
+            headers: { authorization: `Bearer ${apiKey}` },
+            body: form,
+            signal: AbortSignal.timeout(60_000),
+          });
+          if (!res.ok) return { ok: false, text: "", reason: "provider_error" };
+          const out = (await res.json()) as { text?: unknown };
+          const text = typeof out.text === "string" ? out.text.trim() : "";
+          return text ? { ok: true, text, reason: "" } : { ok: false, text: "", reason: "empty_result" };
+        } catch {
+          return { ok: false, text: "", reason: "provider_error" };
+        }
       }
       throw new Error(`Privileged contract is not available in the Vercel runtime: ${contract?.name ?? "unknown"}`);
     },

@@ -19,6 +19,7 @@ passwordMeetsPolicy, proposalStatus, urgencyLabel, COUNTRIES,
 } from "./ui";
 import { decryptBody, deriveConversationKey, encryptBody, ensureChatKeys, isEncryptedBody, rewrapChatKeyBackup } from "./e2ee";
 import { ImageCropper } from "./cropper";
+import { openChatState } from "./open-chat";
 import { CallOverlay, fmtCallDuration, type CallKind, type CallSession } from "./call";
 import { getLang, locale, t } from "./i18n";
 import { LanguageToggle, ThemeToggle } from "./appearance";
@@ -2557,7 +2558,7 @@ function DocTypeIcon({ mime }: { mime: string }) {
 }
 
 function VoiceBubble({
-  id, url, durationSec, transcript, undecryptable, timeLabel,
+  id, url, durationSec, transcript, undecryptable, timeLabel, canTranscribe, onTranscribe,
 }: {
   id: number;
   url: string;
@@ -2565,12 +2566,31 @@ function VoiceBubble({
   transcript: string;
   undecryptable: boolean;
   timeLabel: string;
+  /** True when this device may request the on-demand transcription
+   * (real message, clip URL present, conversation key ready). */
+  canTranscribe?: boolean;
+  /** Runs the opt-in transcription; resolves with its outcome. The
+   * transcript itself lands through the thread refetch. */
+  onTranscribe?: () => Promise<"ok" | "unavailable" | "error">;
 }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
   const bars = voiceWave(id, 30);
   const shownSec = playing || progress > 0 ? progress * (durationSec || 0) : durationSec;
+  // On-demand transcription (2026-12-10, Dilan's rule: ONLY when
+  // asked). Nothing is sent anywhere from render: the flow is
+  // idle → confirm (the notice that the audio leaves the device) →
+  // busy → done (the transcript arrives via refetch) / unavailable
+  // (fail-closed state) / error (retryable).
+  const [txPhase, setTxPhase] = useState<"idle" | "confirm" | "busy" | "unavailable" | "error">("idle");
+  const runTranscribe = async () => {
+    if (!onTranscribe || txPhase === "busy") return;
+    setTxPhase("busy");
+    const out = await onTranscribe().catch(() => "error" as const);
+    if (out === "ok") setTxPhase("idle");
+    else setTxPhase(out);
+  };
 
   // One voice note plays at a time across the whole thread: starting
   // one broadcasts its id, and every other bubble pauses itself.
@@ -2645,8 +2665,53 @@ function VoiceBubble({
             </p>
             <p className="mt-1 whitespace-pre-line text-[13px] leading-relaxed text-[var(--text)]">{transcript}</p>
           </>
+        ) : txPhase === "unavailable" ? (
+          <p className="text-xs italic leading-relaxed text-[var(--faint)]">{t("chat.transcribeUnavailable")}</p>
+        ) : canTranscribe && onTranscribe ? (
+          <div>
+            {txPhase === "confirm" || txPhase === "error" ? (
+              <>
+                <p className="text-xs leading-relaxed text-[var(--dim)]">{t("chat.transcribeNotice")}</p>
+                {txPhase === "error" && <p className="mt-1 text-xs font-bold text-[var(--red)]" role="alert">{t("chat.transcribeError")}</p>}
+                <span className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void runTranscribe()}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-extrabold text-white transition hover:opacity-90 active:scale-95"
+                  >
+                    <FileText size={12} aria-hidden="true" /> {t("chat.transcribeConfirm")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTxPhase("idle")}
+                    className="rounded-full border border-[var(--border)] px-3.5 py-1.5 text-xs font-extrabold text-[var(--dim)] transition hover:bg-[var(--surface-2)] active:scale-95"
+                  >
+                    {t("crop.cancel")}
+                  </button>
+                </span>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={txPhase === "busy"}
+                onClick={() => setTxPhase("confirm")}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent)] bg-[var(--accent-soft)] px-3.5 py-1.5 text-xs font-extrabold text-[var(--accent-strong)] transition hover:opacity-90 active:scale-95 disabled:opacity-60"
+              >
+                {txPhase === "busy" ? (
+                  <>
+                    <span className="rec-dot h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden="true" />
+                    {t("chat.transcribing")}
+                  </>
+                ) : (
+                  <>
+                    <FileText size={12} aria-hidden="true" /> {t("chat.transcribe")}
+                  </>
+                )}
+              </button>
+            )}
+          </div>
         ) : (
-          <p className="text-xs italic leading-relaxed text-[var(--faint)]">{t("chat.voiceNoTranscript")}</p>
+          <p className="text-xs italic leading-relaxed text-[var(--faint)]">{t("chat.voiceNote")}</p>
         )}
         <p className="mt-1.5 text-right text-[10px] font-semibold text-[var(--faint)]">{timeLabel}</p>
       </div>
@@ -2783,45 +2848,59 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
     if (el) el.scrollTop = el.scrollHeight;
   }, [displayMessages.length, threadOpen]);
 
-  // ---- Mobile thread height follows the VISUAL viewport ----
-  // On phones the on-screen keyboard shrinks the visual viewport but
-  // not the layout viewport, so a dvh-sized thread would leave the
-  // composer buried under the keyboard. While a thread is open on a
-  // phone-width screen we size the thread from visualViewport.height:
-  // header + bottom navigation are reserved while the keyboard is
-  // closed, and only the header once it opens — the composer then
-  // always sits right above the keyboard or above the bottom menu,
-  // never under either. Desktop / tablet keep their fixed heights.
+  // ---- Mobile thread = a full-screen sheet glued to the VISUAL
+  // viewport (bug 1, 2026-12-10) ----
+  // The old thread lived in the page flow with a hand-computed
+  // height (visualViewport height minus a guessed header and a
+  // bottom-nav reserve that flipped between 84px and 10px based on a
+  // "baseline" that only ever grew). On iOS Safari the page itself
+  // also scrolls when the keyboard opens, the reserves stopped
+  // matching reality, and the composer ended up stranded mid-screen
+  // over a huge empty gap — even AFTER the keyboard closed.
+  // Now, below the lg split view, the open thread is a fixed sheet
+  // whose height and top track visualViewport EXACTLY (no reserves,
+  // no baseline): the keyboard shrinks the sheet, the composer —
+  // the last item of its flex column — rides right above the
+  // keyboard, and closing the keyboard restores the full sheet.
+  // The page behind is scroll-locked while the sheet is up so it
+  // can never drag the thread away. Desktop keeps its fixed column.
   const [threadH, setThreadH] = useState<number | null>(null);
+  const [threadTop, setThreadTop] = useState(0);
   useEffect(() => {
     if (!threadOpen) {
       setThreadH(null);
       return;
     }
     const vv = window.visualViewport;
-    let baseline = vv ? vv.height : window.innerHeight;
     const update = () => {
-      if (window.innerWidth >= 640) {
+      if (window.innerWidth >= 1024) {
         setThreadH(null);
         return;
       }
-      const visible = vv ? vv.height : window.innerHeight;
-      if (visible > baseline) baseline = visible;
-      const headerH =
-        Number.parseFloat(
-          getComputedStyle(document.documentElement).getPropertyValue("--kyva-header-h"),
-        ) || 57;
-      const keyboardOpen = baseline - visible > 120;
-      // Bottom nav reserve: 56px bar + 12px inset + a small margin.
-      const navReserve = keyboardOpen ? 10 : 84;
-      setThreadH(Math.max(300, Math.round(visible - headerH - navReserve)));
+      setThreadH(Math.round(vv ? vv.height : window.innerHeight));
+      setThreadTop(Math.round(vv ? vv.offsetTop : 0));
     };
     update();
     vv?.addEventListener("resize", update);
+    vv?.addEventListener("scroll", update);
     window.addEventListener("resize", update);
+    const prevOverflow = document.body.style.overflow;
+    if (window.innerWidth < 1024) document.body.style.overflow = "hidden";
     return () => {
       vv?.removeEventListener("resize", update);
+      vv?.removeEventListener("scroll", update);
       window.removeEventListener("resize", update);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [threadOpen, active]);
+
+  // Publish the open thread so the site-wide new-message popup
+  // never announces a message in the conversation already on
+  // screen (see open-chat.ts / App.tsx).
+  useEffect(() => {
+    openChatState.conversationId = threadOpen ? active : null;
+    return () => {
+      openChatState.conversationId = null;
     };
   }, [threadOpen, active]);
 
@@ -2892,6 +2971,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
               chargeScope: "", chargeDeliverables: "", chargeDeliveryDate: "",
               callId: 0, callKind: "", callOutcome: "", callDurationSec: 0, conferenceId: 0,
               locationLabel: "", locationAddress: "", locationMapsUrl: "",
+              locationLat: 0, locationLng: 0, locationAccuracyM: 0, locationCapturedAt: "",
             },
           ],
         });
@@ -3130,6 +3210,46 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
       setNotice(e instanceof Error ? e.message : t("chat.sendError"));
     },
   });
+
+  // ---- On-demand transcription of a sent voice note ----
+  // Dilan's rule (2026-12-10): transcription happens ONLY when a
+  // participant taps "Transcribir" on that note and confirms the
+  // notice. This device downloads the clip, sends its bytes to the
+  // transcribeVoiceAudio action (participant-checked server-side,
+  // fail-closed when the deployment has no inference key), receives
+  // the plain text, encrypts it HERE with the conversation key and
+  // stores only the ciphertext via saveVoiceTranscript — so the
+  // stored transcript is E2EE like every other message body, and
+  // both participants read it under the audio.
+  const transcribeVoiceNote = async (m: DisplayMsg): Promise<"ok" | "unavailable" | "error"> => {
+    if (!convKey || !m.audioUrl || m.id <= 0) return "error";
+    try {
+      const res = await fetch(m.audioUrl);
+      if (!res.ok) return "error";
+      const blob = await res.blob();
+      const mimeType = ((blob.type || "audio/mp4").split(";")[0] ?? "audio/mp4").trim() || "audio/mp4";
+      const file = new File([blob], "voice-note", { type: mimeType });
+      const encoded = await fileToBase64(file);
+      const out = await api.transcribeVoiceAudio({
+        userId,
+        messageId: m.id,
+        dataBase64: encoded.dataBase64,
+        mimeType,
+      });
+      if (out.status === "unavailable") return "unavailable";
+      if (out.status !== "ok") return "error";
+      // An empty transcript is a failure the bubble reports with its
+      // visible error + retry state — never a silent success.
+      const text = out.text.trim();
+      if (text.length === 0) return "error";
+      const cipher = await encryptBody(convKey, text);
+      await api.saveVoiceTranscript({ userId, messageId: m.id, body: cipher });
+      invalidateThread();
+      return "ok";
+    } catch {
+      return "error";
+    }
+  };
 
   const startVoiceRecognition = () => {
     const w = window as unknown as {
@@ -3384,8 +3504,12 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   // E2EE-encrypted into the body like every other card; the place
   // data (address + Maps URL, or live coordinates) rides the payload.
   const [locForm, setLocForm] = useState({ label: "", address: "", mapsUrl: "" });
-  const [locCoords, setLocCoords] = useState<{ lat: number; lng: number } | null>(null);
+  // A live GPS fix: the exact point, its accuracy in metres and the
+  // moment it was captured — all three travel to the location card
+  // so the other side can see the point is from right now.
+  const [locCoords, setLocCoords] = useState<{ lat: number; lng: number; accuracy: number; at: number } | null>(null);
   const [locBusy, setLocBusy] = useState(false);
+  const [locError, setLocError] = useState("");
   const locationMut = useMutation({
     mutationFn: async () => {
       const label = locForm.label.trim() || t("chat.locationCard");
@@ -3397,31 +3521,59 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
         label,
         address: locForm.address.trim(),
         mapsUrl: locCoords ? "" : locForm.mapsUrl.trim(),
-        ...(locCoords ? { lat: locCoords.lat, lng: locCoords.lng } : {}),
+        ...(locCoords
+          ? {
+              lat: locCoords.lat,
+              lng: locCoords.lng,
+              accuracyM: Math.max(0, Math.round(locCoords.accuracy)),
+              capturedAt: new Date(locCoords.at).toISOString(),
+            }
+          : {}),
       });
     },
     onSuccess: () => {
       setPanel("none");
       setLocForm({ label: "", address: "", mapsUrl: "" });
       setLocCoords(null);
+      setLocError("");
       invalidateThread();
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : t("chat.sendError")),
   });
   const useMyLocation = () => {
-    if (!("geolocation" in navigator)) { setNotice(t("chat.locationGeoError")); return; }
+    if (!("geolocation" in navigator)) { setLocError(t("chat.locationUnavailable")); return; }
     setLocBusy(true);
+    setLocError("");
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setLocBusy(false);
-        setLocCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        // maximumAge: 0 below means this fix is from THIS moment —
+        // never a cached point dressed up as current (bug 4).
+        setLocCoords({
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: pos.coords.accuracy,
+          at: pos.timestamp || Date.now(),
+        });
+        // Name the card for the sender when they left the label
+        // empty, so sending is one more tap, never a dead end.
+        setLocForm((f) => (f.label.trim() ? f : { ...f, label: t("chat.locationCurrentLabel") }));
         setNotice("");
       },
-      () => {
+      (err) => {
         setLocBusy(false);
-        setNotice(t("chat.locationGeoError"));
+        // Never silent: the panel itself explains what happened and
+        // how to fix it (the old code wrote this to a notice line
+        // rendered off-screen under the broken layout).
+        setLocError(
+          err.code === err.PERMISSION_DENIED
+            ? t("chat.locationDenied")
+            : err.code === err.TIMEOUT
+              ? t("chat.locationTimeout")
+              : t("chat.locationUnavailable"),
+        );
       },
-      { enableHighAccuracy: true, timeout: 12000 },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
     );
   };
   const hireMut = useMutation({
@@ -3575,7 +3727,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
   return (
     <div className="mx-auto max-w-6xl px-0 sm:px-4 sm:py-8">
       <div className={`px-4 pt-5 sm:px-0 sm:pt-0 ${threadOpen ? "hidden lg:block" : ""}`}>
-        <PageTitle title="KYVA CONNECT" sub="Mensajería privada entre clientes y profesionales, con cifrado de extremo a extremo: solo los dos participantes pueden leer los mensajes. Desde aquí también llaman y hacen videollamadas en vivo, y al colgar KYVA guarda el resumen de lo hablado en el contrato, en su sección Conferencias. Y pueden enviarse mensajes de voz que se transcriben en vivo, palabra por palabra, mientras se graban." />
+        <PageTitle title="KYVA CONNECT" sub="Mensajería privada entre clientes y profesionales, con cifrado de extremo a extremo: solo los dos participantes pueden leer los mensajes. Desde aquí también llaman y hacen videollamadas en vivo, y al colgar KYVA guarda el resumen de lo hablado en el contrato, en su sección Conferencias. Y pueden enviarse mensajes de voz: su transcripción es opcional y solo se genera cuando alguien la pide con el botón «Transcribir» de cada nota." />
       </div>
       {convs.data && convs.data.conversations.length === 0 && (
         <div className="mt-6 px-4 sm:px-0"><EmptyState title="Sin conversaciones todavía" body="Abre un perfil y toca «Iniciar conversación», o acepta una propuesta: la conversación se crea automáticamente con la contratación.">
@@ -3619,13 +3771,18 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
             )}
           </div>
 
-          {/* THREAD — immersive full-screen view on mobile. Solid
-              colors only: no gradients anywhere in the chat. */}
+          {/* THREAD — on mobile an immersive full-screen sheet
+              (WhatsApp-style): fixed over the whole visual viewport,
+              full width and height, its height/top glued to
+              visualViewport by the effect above so the keyboard
+              shrinks the sheet instead of stranding the composer.
+              On lg it is the split view's right column. Solid colors
+              only: no gradients anywhere in the chat. */}
           <div
-            className={`thread-in relative flex-col lg:flex ${threadOpen ? "flex" : "hidden"} h-[calc(100dvh-8.75rem)] sm:h-[560px] lg:h-[600px]`}
-            style={threadH !== null ? { height: `${threadH}px` } : undefined}
+            className={`thread-in flex-col lg:flex lg:h-[600px] ${threadOpen ? "flex max-lg:fixed max-lg:inset-x-0 max-lg:top-0 max-lg:z-[66] max-lg:h-[100dvh] max-lg:bg-[var(--surface)] max-lg:shadow-[0_0_60px_rgba(9,13,19,0.35)]" : "hidden"}`}
+            style={threadH !== null ? { height: `${threadH}px`, top: `${threadTop}px` } : undefined}
           >
-            <div className="flex items-center gap-2.5 bg-[var(--navy)] px-3 py-3 text-white sm:px-5">
+            <div className="flex items-center gap-2.5 bg-[var(--navy)] px-3 py-3 text-white max-lg:pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-5">
               <button
                 type="button"
                 onClick={() => setThreadOpen(false)}
@@ -3716,10 +3873,10 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
               </div>
             )}
 
-            <div className="relative flex-1 overflow-hidden">
+            <div className="relative min-h-0 flex-1 overflow-hidden">
               <div
                 ref={scrollRef}
-                className={`h-full space-y-2 overflow-y-auto bg-[var(--bg)] px-3.5 py-4 sm:px-5 ${afk ? "afk-blur" : "afk-clear"}`}
+                className={`h-full space-y-2 overflow-y-auto overscroll-contain bg-[var(--bg)] px-3.5 py-4 sm:px-5 ${afk ? "afk-blur" : "afk-clear"}`}
                 aria-hidden={afk}
               >
                 <div className="mx-auto flex max-w-md items-start gap-2 rounded-2xl bg-[var(--accent-soft)] px-3.5 py-2.5" role="note">
@@ -3733,7 +3890,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   </div>
                 )}
                 {displayMessages.map((m) => (
-                  <div key={m.id} className={`msg-in msg-row flex items-end gap-1.5 ${m.mine ? "flex-row-reverse" : "flex-row"}`}>
+                  <div key={m.id} className={`${m.mine ? "msg-in-mine" : "msg-in"} msg-row flex items-end gap-1.5 ${m.mine ? "flex-row-reverse" : "flex-row"}`}>
                     <div
                       className={`max-w-[82%] shadow-[0_4px_14px_rgba(16,24,32,0.08)] sm:max-w-[75%] ${
                         m.deletedForAll
@@ -3909,6 +4066,14 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                           <div className="px-3.5 py-3">
                             <p className="text-sm font-extrabold leading-snug text-[var(--text)]">{m.locationLabel || m.plain || t("chat.locationCard")}</p>
                             {m.locationAddress && <p className="mt-0.5 text-[13px] leading-snug text-[var(--dim)]">{m.locationAddress}</p>}
+                            {m.locationCapturedAt && (
+                              <p className="mt-1 text-[11px] font-semibold leading-relaxed tabular-nums text-[var(--dim)]">
+                                <span className="font-extrabold text-[var(--green)]">{t("chat.locationLive")}</span>
+                                {" · "}{m.locationLat.toFixed(6)}, {m.locationLng.toFixed(6)}
+                                {m.locationAccuracyM > 0 && <> · {t("chat.locationAccuracy")} ±{Math.round(m.locationAccuracyM)} m</>}
+                                {" · "}{timeOf(m.locationCapturedAt)}
+                              </p>
+                            )}
                             <p className="mt-0.5 text-[10px] font-semibold text-[var(--faint)]">
                               {timeOf(m.createdAt)}{m.mine && (m.read ? " · Leído" : " · Enviado")}
                             </p>
@@ -3972,6 +4137,8 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                           transcript={m.plain}
                           undecryptable={m.undecryptable}
                           timeLabel={`${timeOf(m.createdAt)}${m.mine ? (m.read ? " · Leído" : " · Enviado") : ""}`}
+                          canTranscribe={!m.undecryptable && !!convKey && m.id > 0 && !!m.audioUrl}
+                          onTranscribe={() => transcribeVoiceNote(m)}
                         />
                       ) : m.undecryptable ? (
                         <p className="flex items-center gap-1.5 text-sm italic leading-relaxed opacity-80">
@@ -4032,7 +4199,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                 the safe area, and still on screen (disabled, with the
                 reason explained inside it) when sending is blocked.
                 It is never swapped out for a bare notice. */}
-            <div className="relative z-10 shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 pb-safe sm:px-5">
+            <div className="relative z-10 max-h-[88%] shrink-0 overflow-y-auto overscroll-contain border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 pb-safe sm:px-5">
                 <div>
                   {/* BUY PANEL — a direct conversation locked for lack
                       of a purchase shows the provider's shop right in
@@ -4040,7 +4207,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       the rest of the portfolio, each with its buy
                       button (the regular hire → checkout flow). */}
                   {purchaseBlocked && thread.data?.myRole === "client" && (
-                    <div className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5">
+                    <div className="panel-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5">
                       <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
                         <Lock size={13} aria-hidden="true" /> {t("gate.unlockTitle")}
                       </p>
@@ -4089,7 +4256,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                     </div>
                   )}
                   {!composerBlocked && panel === "offer" && (
-                    <div className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5">
+                    <div className="panel-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5">
                       <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-[var(--faint)]">
                         <Briefcase size={13} aria-hidden="true" /> {t("chat.yourServices")}
                       </p>
@@ -4120,7 +4287,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   )}
                   {!composerBlocked && panel === "charge" && (
                     <form
-                      className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5"
+                      className="panel-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5"
                       onSubmit={(e) => {
                         e.preventDefault();
                         if (chargeForm.title.trim().length >= 3 && Number(chargeForm.amount) > 0 && convKey) chargeMut.mutate();
@@ -4202,7 +4369,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                   )}
                   {!composerBlocked && panel === "location" && (
                     <form
-                      className="menu-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5"
+                      className="panel-in mb-3 rounded-3xl border border-[var(--border)] bg-[var(--bg)] p-3.5"
                       onSubmit={(e) => {
                         e.preventDefault();
                         if (!convKey) return;
@@ -4226,6 +4393,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                               mapsUrl: shell.profile!.mapsUrl,
                             });
                             setLocCoords(null);
+                            setLocError("");
                           }}
                           className="mt-2.5 w-full rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-left text-[13px] font-extrabold text-[var(--accent-strong)] transition hover:opacity-90 active:scale-[0.99] disabled:opacity-50"
                         >
@@ -4260,7 +4428,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                           <input
                             id="loc-url"
                             {...FIELDS.sendChatLocation.mapsUrl}
-                            value={locCoords ? "Ubicación actual lista para enviar" : locForm.mapsUrl}
+                            value={locCoords ? `${locCoords.lat.toFixed(6)}, ${locCoords.lng.toFixed(6)}` : locForm.mapsUrl}
                             onChange={(e) => { setLocCoords(null); setLocForm({ ...locForm, mapsUrl: e.target.value }); }}
                             placeholder={t("chat.locationUrlPh")}
                             inputMode="url"
@@ -4268,6 +4436,30 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                           />
                         </div>
                       </div>
+                      {/* LIVE GPS STATE — while searching, the panel
+                          says so; with a fix, it shows the exact point,
+                          its accuracy and the capture time that will
+                          be sent; on failure it explains, right here,
+                          what happened and how to fix it. */}
+                      {locBusy && (
+                        <p className="mt-2.5 flex items-center gap-2 rounded-xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-[13px] font-bold text-[var(--accent-strong)]" role="status">
+                          <span className="dot-ring h-2 w-2 shrink-0 rounded-full bg-[var(--accent)]" aria-hidden="true" />
+                          {t("chat.locationSearching")}
+                        </p>
+                      )}
+                      {!locBusy && locCoords && (
+                        <div className="panel-in mt-2.5 rounded-xl border border-[var(--green)] bg-[var(--green-soft)] px-3.5 py-2.5" role="status">
+                          <p className="flex items-center gap-1.5 text-[13px] font-extrabold text-[var(--text)]">
+                            <MapPin size={14} className="shrink-0 text-[var(--green)]" aria-hidden="true" /> {t("chat.locationReady")}
+                          </p>
+                          <p className="mt-1 text-xs font-semibold tabular-nums text-[var(--dim)]">
+                            {locCoords.lat.toFixed(6)}, {locCoords.lng.toFixed(6)} · {t("chat.locationAccuracy")} ±{Math.max(1, Math.round(locCoords.accuracy))} m · {new Date(locCoords.at).toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" })}
+                          </p>
+                        </div>
+                      )}
+                      {locError && (
+                        <p className="mt-2.5 rounded-xl bg-[var(--red-soft)] px-3.5 py-2.5 text-[13px] font-semibold leading-relaxed text-[var(--red)]" role="alert">{locError}</p>
+                      )}
                       <button
                         type="button"
                         disabled={locBusy}
@@ -4275,7 +4467,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         className="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-[13px] font-extrabold text-[var(--text)] transition hover:border-[var(--accent)] active:scale-95 disabled:opacity-50"
                       >
                         <MapPin size={14} className="text-[var(--accent)]" aria-hidden="true" />
-                        {locBusy ? t("chat.locationGetting") : t("chat.locationUseMine")}
+                        {locBusy ? t("chat.locationSearching") : locCoords ? t("chat.locationRefresh") : t("chat.locationUseMine")}
                       </button>
                       <button
                         type="submit"
@@ -4301,7 +4493,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       there or the note records voice-only. Nothing is
                       captured while this panel is up. */}
                   {voiceAsk && recPhase === "idle" && (
-                    <div className="menu-in rounded-[26px] border border-[var(--accent)] bg-[var(--bg)] p-4 shadow-[0_14px_36px_rgba(36,107,253,0.16)]" role="dialog" aria-label={t("chat.voiceConsentTitle")}>
+                    <div className="panel-in rounded-[26px] border border-[var(--accent)] bg-[var(--bg)] p-4 shadow-[0_14px_36px_rgba(36,107,253,0.16)]" role="dialog" aria-label={t("chat.voiceConsentTitle")}>
                       <p className="flex items-center gap-2 text-sm font-extrabold text-[var(--text)]">
                         <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-white">
                           <Mic size={16} aria-hidden="true" />
@@ -4342,7 +4534,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       dot. Discard throws the take away; send uploads
                       the clip with its transcript encrypted. */}
                   {recPhase !== "idle" && (
-                    <div className="menu-in rounded-[26px] border border-[var(--accent)] bg-[var(--bg)] p-3 shadow-[0_14px_36px_rgba(36,107,253,0.16)]" role="status" aria-label={t("chat.recording")}>
+                    <div className="panel-in rounded-[26px] border border-[var(--accent)] bg-[var(--bg)] p-3 shadow-[0_14px_36px_rgba(36,107,253,0.16)]" role="status" aria-label={t("chat.recording")}>
                       <div className="flex items-center gap-3">
                         <span className="voice-ring relative grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--red)] text-white">
                           <Mic size={19} aria-hidden="true" />
@@ -4403,7 +4595,7 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       </div>
                     </div>
                   )}
-                  <form onSubmit={submit} aria-disabled={composerBlocked || undefined} className={`${recPhase !== "idle" || voiceAsk ? "hidden" : ""} rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition ${composerBlocked ? "" : "focus-within:border-[var(--accent)]"}`}>
+                  <form onSubmit={submit} aria-disabled={composerBlocked || undefined} className={`${recPhase !== "idle" || voiceAsk ? "hidden" : ""} rounded-[26px] border border-[var(--border)] bg-[var(--bg)] p-2 shadow-[0_10px_30px_rgba(16,24,32,0.07)] transition-[border-color,box-shadow] duration-300 ${composerBlocked ? "" : "focus-within:border-[var(--accent)] focus-within:shadow-[0_14px_38px_rgba(36,107,253,0.20)]"}`}>
                     {composerBlocked && (
                       <div className={`mb-1.5 flex items-start gap-2.5 rounded-[20px] px-3.5 py-3 ${planBlocked || purchaseBlocked ? "bg-[var(--chat-blue-soft)]" : suspendedBlocked ? "bg-[var(--red-soft)]" : "bg-[var(--accent-soft)]"}`} role="status">
                         <Lock size={16} className={`mt-0.5 shrink-0 ${planBlocked || purchaseBlocked ? "text-[var(--chat-blue)]" : suspendedBlocked ? "text-[var(--red)]" : "text-[var(--accent)]"}`} aria-hidden="true" />
@@ -4441,6 +4633,16 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                       disabled={composerBlocked}
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
+                      onFocus={() => {
+                        // Re-anchor once the keyboard has settled:
+                        // the sheet shrinks with the visual viewport
+                        // and the newest message (with the composer
+                        // right under it) must stay in view.
+                        window.setTimeout(() => {
+                          const el = scrollRef.current;
+                          if (el) el.scrollTop = el.scrollHeight;
+                        }, 380);
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !e.shiftKey) {
                           e.preventDefault();
@@ -4451,9 +4653,9 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
                         }
                       }}
                       placeholder="Escribe un mensaje…"
-                      rows={2}
+                      rows={1}
                       {...FIELDS.sendMessage.body}
-                      className="max-h-32 min-h-[44px] w-full resize-none bg-transparent px-3 pt-1.5 text-sm leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--faint)] disabled:cursor-not-allowed disabled:opacity-60"
+                      className="max-h-32 min-h-[44px] w-full resize-none bg-transparent px-3 pt-2.5 text-sm leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--faint)] disabled:cursor-not-allowed disabled:opacity-60"
                     />
                     <div className="flex items-center gap-1.5 px-1 pb-0.5">
                       <input
@@ -4569,22 +4771,29 @@ export function Chat({ shell, conversationId }: { shell: Shell; conversationId?:
               {notice && <p className="mt-2.5 text-sm font-semibold text-[var(--red)]" role="alert">{notice}</p>}
             </div>
 
-            {chatCrop && (
-              <ImageCropper
-                file={chatCrop}
-                aspect={4 / 3}
-                outW={1200}
-                outH={900}
-                title={t("crop.chatTitle")}
-                hint={t("crop.hint")}
-                confirmLabel={t("crop.confirm")}
-                cancelLabel={t("crop.cancel")}
-                onCancel={() => setChatCrop(null)}
-                onDone={(img) => imageMut.mutate(img)}
-              />
-            )}
           </div>
         </div>
+      )}
+
+      {/* PHOTO CROPPER — rendered at the Chat root, NOT inside the
+          thread: the thread carries the thread-in transform
+          animation, and a transformed ancestor becomes the containing
+          block for position:fixed descendants, which squeezed this
+          dialog into the thread's box instead of the viewport
+          (part of the crop distortion bug, 2026-12-10). */}
+      {chatCrop && (
+        <ImageCropper
+          file={chatCrop}
+          aspect={4 / 3}
+          outW={1200}
+          outH={900}
+          title={t("crop.chatTitle")}
+          hint={t("crop.hint")}
+          confirmLabel={t("crop.confirm")}
+          cancelLabel={t("crop.cancel")}
+          onCancel={() => setChatCrop(null)}
+          onDone={(img) => imageMut.mutate(img)}
+        />
       )}
 
       {/* INCOMING CALL — rings over the inbox/thread until answered,
